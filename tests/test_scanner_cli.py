@@ -93,6 +93,22 @@ class ApkScanTest(unittest.TestCase):
         self.assertIn("api.example.com", http.evidence)
         self.assertNotIn("schemas.android.com", http.evidence)
 
+    def test_nsc_debug_overrides_not_flagged(self):
+        debug_nsc = b"""<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <debug-overrides>
+        <trust-anchors><certificates src="user" /></trust-anchors>
+    </debug-overrides>
+</network-security-config>
+"""
+        with tempfile.TemporaryDirectory() as td:
+            apk = Path(td) / "dbg.apk"
+            with zipfile.ZipFile(apk, "w") as zf:
+                zf.writestr("AndroidManifest.xml", build_axml(MANIFEST_TREE))
+                zf.writestr("res/xml/network_security_config.xml", debug_nsc)
+            ids = {f.rule_id for f in scan_path(apk).findings}
+            self.assertNotIn("AH071", ids)
+
     def test_no_secrets_flag(self):
         result = scan_path(self.apk, scan_secrets=False)
         self.assertNotIn("AH050", {f.rule_id for f in result.findings})
@@ -134,6 +150,28 @@ class CliTest(unittest.TestCase):
     def test_fail_on_high_exits_1(self):
         code, _ = self.run_cli("--fail-on", "high")
         self.assertEqual(code, 1)
+
+    def test_min_severity_does_not_bypass_fail_on_or_inflate_score(self):
+        # hiding everything below critical must not let --fail-on high
+        # pass, and the reported score must stay the full-findings score
+        code, out = self.run_cli("--min-severity", "critical",
+                                 "--fail-on", "high", "--format", "json")
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        full = scan_path(self.apk)
+        self.assertEqual(payload["score"], full.score)
+        self.assertEqual(payload["summary"], full.counts())
+        self.assertGreater(payload["hidden_findings"], 0)
+
+    def test_aab_friendly_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            aab = Path(td) / "app.aab"
+            with zipfile.ZipFile(aab, "w") as zf:
+                zf.writestr("base/manifest/AndroidManifest.xml", b"\x00protobuf")
+            with self.assertRaises(ValueError) as ctx:
+                scan_path(aab)
+            self.assertIn("App Bundle", str(ctx.exception))
+            self.assertEqual(main([str(aab)]), 2)
 
     def test_missing_file_exits_2(self):
         self.assertEqual(main(["/nonexistent/nope.apk"]), 2)

@@ -50,7 +50,14 @@ def scan_path(path: str | Path, *, scan_secrets: bool = True) -> ScanResult:
     if not path.is_file():
         raise FileNotFoundError(f"no such file: {path}")
     suffix = path.suffix.lower()
-    if suffix in (".apk", ".zip", ".aab"):
+    if suffix == ".aab":
+        # An .aab is a zip, but its manifest is protobuf, not AXML —
+        # opening it as an APK only produces a confusing parse error.
+        raise ValueError(
+            f"{path} is an Android App Bundle (.aab), which apkhawk "
+            "doesn't support yet (protobuf manifest). Extract the base "
+            "APK with bundletool, or point apkhawk at a built .apk.")
+    if suffix in (".apk", ".zip"):
         return _scan_apk(path, scan_secrets=scan_secrets)
     # Anything else is treated as a manifest (plain or binary XML),
     # which is handy for apktool output.
@@ -169,26 +176,43 @@ def _network_config_findings(archive: zipfile.ZipFile, names: list[str]) -> list
             continue
         if root.name != "network-security-config":
             continue
-        for node in root.walk():
-            if as_bool(node.attrs.get("cleartextTrafficPermitted")):
-                findings.append(Finding(
-                    "AH070", "high", "Network config permits cleartext",
-                    f"{name} sets cleartextTrafficPermitted=true"
-                    + (" for specific domains." if node.name == "domain-config"
-                       else " app-wide."),
-                    name,
-                    "Remove the cleartext exception or scope it tightly.",
-                ))
-            if node.name == "certificates" and str(node.attrs.get("src")) == "user":
-                findings.append(Finding(
-                    "AH071", "medium", "Network config trusts user CAs",
-                    f"{name} trusts user-installed certificates, which "
-                    "makes TLS interception trivial on a test device — "
-                    "and possible for malware with CA install access.",
-                    name,
-                    "Trust system CAs only in release builds; keep user "
-                    "CAs in a debug-only config.",
-                ))
+        # Walk with ancestry: anything under <debug-overrides> only
+        # applies to debuggable builds, so trusting user CAs there is
+        # normal dev setup, not a release finding. Dedupe per rule per
+        # file — five domain-configs with cleartext is one finding.
+        seen: set[str] = set()
+
+        def visit(node, in_debug: bool) -> None:
+            in_debug = in_debug or node.name == "debug-overrides"
+            if not in_debug:
+                if as_bool(node.attrs.get("cleartextTrafficPermitted")) and "AH070" not in seen:
+                    seen.add("AH070")
+                    findings.append(Finding(
+                        "AH070", "high", "Network config permits cleartext",
+                        f"{name} sets cleartextTrafficPermitted=true"
+                        + (" for specific domains." if node.name == "domain-config"
+                           else " app-wide."),
+                        name,
+                        "Remove the cleartext exception or scope it tightly.",
+                    ))
+                if (node.name == "certificates"
+                        and str(node.attrs.get("src")) == "user"
+                        and "AH071" not in seen):
+                    seen.add("AH071")
+                    findings.append(Finding(
+                        "AH071", "medium", "Network config trusts user CAs",
+                        f"{name} trusts user-installed certificates outside "
+                        "<debug-overrides>, which makes TLS interception "
+                        "trivial on a test device — and possible for "
+                        "malware with CA install access.",
+                        name,
+                        "Trust system CAs only in release builds; keep user "
+                        "CAs inside <debug-overrides>.",
+                    ))
+            for child in node.children:
+                visit(child, in_debug)
+
+        visit(root, False)
     return findings
 
 

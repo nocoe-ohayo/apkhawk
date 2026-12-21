@@ -61,17 +61,23 @@ SPECIAL_PERMISSIONS = {
         "medium",
         "Full-screen intents can hijack the lock screen experience.",
     ),
+}
+
+# Signature-level BIND_* permissions: meaningless in <uses-permission>
+# (never granted to third-party apps), meaningful as a service's
+# android:permission — that's how the system binds to it.
+BIND_SERVICE_PERMISSIONS = {
     "android.permission.BIND_ACCESSIBILITY_SERVICE": (
         "high",
-        "Accessibility service binding — can read screen content and inject input.",
+        "Accessibility service — can read screen content and inject input.",
     ),
     "android.permission.BIND_DEVICE_ADMIN": (
         "high",
-        "Device admin binding — can enforce policies and resist uninstall.",
+        "Device admin receiver — can enforce policies and resist uninstall.",
     ),
     "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE": (
         "high",
-        "Notification listener — sees notification content, including OTPs.",
+        "Notification listener service — sees notification content, including OTPs.",
     ),
     "android.permission.BIND_VPN_SERVICE": (
         "medium",
@@ -136,14 +142,34 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
             "Remove android:testOnly from release builds.",
         ))
     if as_bool(app.get("allowBackup")) is not False:
-        # Default is true, so absence counts too.
-        findings.append(_f(
-            "AH003", "medium", "Backups are allowed",
-            "allowBackup is true (or unset, which defaults to true): app "
-            "data can be pulled via adb backup / cloud backup rules.",
-            f"application/@allowBackup={app.get('allowBackup', '(unset)')}",
-            "Set android:allowBackup=false, or define strict backup rules.",
-        ))
+        # Default is true, so absence counts too — but declared backup
+        # rules (fullBackupContent / dataExtractionRules) can exclude the
+        # sensitive bits, and on modern targetSdk adb backup is basically
+        # dead for non-debuggable apps; cloud/device-transfer is the risk.
+        rules = app.get("fullBackupContent") or app.get("dataExtractionRules")
+        explicit = as_bool(app.get("allowBackup")) is True
+        if rules and as_bool(rules) is not True:
+            findings.append(_f(
+                "AH003", "low", "Backups allowed with declared rules",
+                "allowBackup is on but backup rules are declared; verify "
+                "they actually exclude tokens/databases, rules that include "
+                "everything are decoration.",
+                f"application backup rules={rules}",
+                "Audit the backup rules; exclude credential stores.",
+            ))
+        else:
+            findings.append(_f(
+                "AH003", "medium" if explicit else "low",
+                "Backups are allowed",
+                "allowBackup is " + ("true" if explicit else
+                "unset, which defaults to true") +
+                " with no restrictive backup rules: app data can leave "
+                "via cloud backup / device transfer"
+                + (" and adb backup on old targetSdk." if (m.target_sdk or 99) < 31
+                   else " (adb backup no longer applies at this targetSdk)."),
+                f"application/@allowBackup={app.get('allowBackup', '(unset)')}",
+                "Set android:allowBackup=false, or define strict backup rules.",
+            ))
     cleartext = as_bool(app.get("usesCleartextTraffic"))
     if cleartext:
         findings.append(_f(
@@ -152,15 +178,30 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
             "application/@usesCleartextTraffic=true",
             "Disable cleartext and move endpoints to HTTPS.",
         ))
-    elif has_internet and not app.get("networkSecurityConfig"):
+    elif (cleartext is None and has_internet
+          and not app.get("networkSecurityConfig")
+          and m.target_sdk is not None and m.target_sdk < 28):
+        # Before Android 9 cleartext was permitted by default; only an
+        # explicit false or an NSC turned it off. Flagging only the
+        # explicit true missed exactly the old apps most at risk.
         findings.append(_f(
-            "AH005", "low", "No network security config",
-            "The app uses the network but declares no "
-            "networkSecurityConfig, so platform defaults apply (no pinning, "
-            "system CAs only).",
+            "AH004", "medium", "Cleartext allowed by default (targetSdk < 28)",
+            "usesCleartextTraffic is unset and targetSdk < 28, so plain "
+            "HTTP is permitted by platform default.",
+            f"targetSdk={m.target_sdk}, no @usesCleartextTraffic, no NSC",
+            "Set usesCleartextTraffic=false and move endpoints to HTTPS.",
+        ))
+    elif has_internet and not app.get("networkSecurityConfig") and m.target_sdk is None:
+        # No NSC on a modern targetSdk is fine — platform defaults are
+        # already system-CAs-only, cleartext off. Only note it when we
+        # can't tell which defaults apply.
+        findings.append(_f(
+            "AH005", "info", "No network security config (targetSdk unknown)",
+            "No networkSecurityConfig and no targetSdk to infer platform "
+            "defaults from; on targetSdk 28+ the defaults are already safe.",
             "application has no @networkSecurityConfig",
-            "Add a network security config; consider certificate pinning "
-            "for sensitive traffic.",
+            "Declare targetSdk; add an NSC only if you need pinning or "
+            "domain exceptions.",
         ))
     if as_bool(app.get("requestLegacyExternalStorage")):
         findings.append(_f(
@@ -248,6 +289,15 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
 
     # ---- components ----------------------------------------------------------
     for comp in m.components:
+        if comp.permission in BIND_SERVICE_PERMISSIONS:
+            severity, why = BIND_SERVICE_PERMISSIONS[comp.permission]
+            findings.append(_f(
+                "AH020", severity,
+                f"Special service: {comp.name}",
+                why, f"{comp.kind} {comp.name} permission={comp.permission}",
+                "Drop it unless the feature genuinely needs it; expect "
+                "extra Play review scrutiny.",
+            ))
         exported = comp.exported_attr
         implicit = (
             exported is None

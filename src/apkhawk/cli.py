@@ -32,7 +32,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="exit 1 if any finding is at least this severe "
                              "(info|low|medium|high|critical)")
     parser.add_argument("--min-severity", choices=SEVERITIES, default="info",
-                        help="hide findings below this severity")
+                        help="hide findings below this severity in the report "
+                             "(display only: score and --fail-on still count everything)")
     parser.add_argument("--no-secrets", action="store_true",
                         help="skip the bundled-credential scan")
     parser.add_argument("--version", action="version", version=f"apkhawk {__version__}")
@@ -47,8 +48,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"apkhawk: {exc}", file=sys.stderr)
         return 2
 
-    floor = SEVERITY_RANK[args.min_severity]
-    result.findings = [f for f in result.findings if SEVERITY_RANK[f.severity] >= floor]
+    result.display_floor = args.min_severity
 
     report = _FORMATTERS[args.format](result)
     if args.output:

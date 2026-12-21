@@ -95,5 +95,46 @@ class CleanManifestTest(unittest.TestCase):
         self.assertNotIn("AH032", rule_ids(run_manifest_checks(m)))
 
 
+class RuleFixesTest(unittest.TestCase):
+    def test_ah003_backup_rules_downgrade(self):
+        m = Manifest(package="com.example.x", target_sdk=35,
+                     application={"allowBackup": True,
+                                  "dataExtractionRules": "@7f0d0002"})
+        f = [x for x in run_manifest_checks(m) if x.rule_id == "AH003"]
+        self.assertEqual(len(f), 1)
+        self.assertEqual(f[0].severity, "low")
+
+    def test_ah004_cleartext_default_old_target(self):
+        m = Manifest(package="com.example.x", target_sdk=27,
+                     application={"allowBackup": False},
+                     permissions=["android.permission.INTERNET"])
+        self.assertIn("AH004", rule_ids(run_manifest_checks(m)))
+
+    def test_no_ah005_for_modern_target_without_nsc(self):
+        # platform defaults are already safe on targetSdk 28+
+        m = Manifest(package="com.example.x", target_sdk=35,
+                     application={"allowBackup": False},
+                     permissions=["android.permission.INTERNET"])
+        self.assertNotIn("AH005", rule_ids(run_manifest_checks(m)))
+
+    def test_bind_permission_in_uses_permission_not_flagged(self):
+        # signature-level: never granted via <uses-permission>
+        m = Manifest(package="com.example.x", target_sdk=35,
+                     application={"allowBackup": False},
+                     permissions=["android.permission.BIND_ACCESSIBILITY_SERVICE"])
+        self.assertNotIn("AH020", rule_ids(run_manifest_checks(m)))
+
+    def test_bind_service_flagged_via_component_permission(self):
+        m = Manifest(package="com.example.x", target_sdk=35,
+                     application={"allowBackup": False},
+                     components=[Component(
+                         "service", ".A11yService",
+                         {"exported": True,
+                          "permission": "android.permission.BIND_ACCESSIBILITY_SERVICE"})])
+        hits = [f for f in run_manifest_checks(m) if f.rule_id == "AH020"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].severity, "high")
+
+
 if __name__ == "__main__":
     unittest.main()

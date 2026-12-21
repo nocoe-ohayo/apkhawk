@@ -110,6 +110,19 @@ class ScanResult:
     manifest: Manifest
     findings: list[Finding] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Display filter only (--min-severity). Score, counts and --fail-on
+    # always use the full findings list, otherwise hiding low findings
+    # would inflate the score and let CI pass on hidden highs.
+    display_floor: str = "info"
+
+    @property
+    def visible_findings(self) -> list[Finding]:
+        floor = SEVERITY_RANK[self.display_floor]
+        return [f for f in self.findings if SEVERITY_RANK[f.severity] >= floor]
+
+    @property
+    def hidden_count(self) -> int:
+        return len(self.findings) - len(self.visible_findings)
 
     @property
     def score(self) -> int:
@@ -135,7 +148,8 @@ class ScanResult:
             "summary": self.counts(),
             "manifest": self.manifest.to_dict(),
             "metadata": self.metadata,
-            "findings": [f.to_dict() for f in self.findings],
+            "findings": [f.to_dict() for f in self.visible_findings],
+            "hidden_findings": self.hidden_count,
         }
 
 

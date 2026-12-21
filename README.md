@@ -64,7 +64,7 @@ Yeah, that one earned its F.
 |---|---|
 | App flags | `debuggable`, `testOnly`, `allowBackup` (including the unset-defaults-to-true trap), `usesCleartextTraffic`, legacy external storage |
 | Exported components | activities/services/receivers exported without a permission, implicit export on old `targetSdk`, exported content providers, `grantUriPermissions` |
-| Permissions | special-access permissions (install packages, overlay, accessibility, device admin, notification listener…), dangerous-permission pile-ups, collect-and-exfiltrate combos like `READ_SMS + INTERNET` |
+| Permissions | special-access permissions (install packages, overlay…), BIND_* services (accessibility, device admin, notification listener — detected via the service's `android:permission`, since those signature permissions are never granted via `<uses-permission>`), dangerous-permission pile-ups, collect-and-exfiltrate combos like `READ_SMS + INTERNET` |
 | Custom permissions | `protectionLevel=normal` guarding your own stuff |
 | Network config | `cleartextTrafficPermitted=true`, trusting user-installed CAs |
 | Signing | debug certificate, v1-only (JAR) signing, no signing material |
@@ -92,7 +92,7 @@ A couple of deliberate choices, so the report stays signal-heavy:
 apkhawk app.apk --format json        # machine-readable
 apkhawk app.apk --format markdown    # paste into a PR or issue
 apkhawk app.apk --format sarif -o results.sarif   # GitHub code scanning
-apkhawk app.apk --min-severity high  # only the scary stuff
+apkhawk app.apk --min-severity high  # only show the scary stuff (score/--fail-on still count all)
 apkhawk app.apk --fail-on high       # exit 1 if anything high+ shows up
 apkhawk app.apk --no-secrets         # skip the credential scan
 ```
@@ -102,7 +102,9 @@ apkhawk app.apk --no-secrets         # skip the credential scan
 ```yaml
 - name: Scan the APK we just built
   run: |
-    pip install apkhawk
+    # not on PyPI (yet) — install from git; a bare `pip install apkhawk`
+    # would fetch an unrelated package with the same name
+    pip install git+https://github.com/nocoe-ohayo/apkhawk.git
     apkhawk app/build/outputs/apk/release/app-release.apk --fail-on high
 ```
 
@@ -145,7 +147,8 @@ manifest only references the config by resource id.
   block and debug certificates; it does not verify signatures. Use
   `apksigner verify` for that.
 - Split APKs / app bundles: point it at the base APK. `.aab` files are
-  opened as zips but their protobuf manifest won't parse — yet.
+  rejected with an explanation (protobuf manifest) — extract the base
+  APK with bundletool first.
 
 ## Roadmap
 

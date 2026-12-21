@@ -24,9 +24,9 @@ def to_text(result: ScanResult) -> str:
         + "  ".join(f"{s}={counts[s]}" for s in reversed(SEVERITIES)),
         "",
     ]
-    if not result.findings:
+    if not result.visible_findings:
         lines.append("No findings. Either it's clean, or it's very good at hiding.")
-    for f in result.findings:
+    for f in result.visible_findings:
         lines.append(f"[{f.severity.upper():8}] {f.rule_id} {f.title}")
         lines.append(f"           {f.detail}")
         if f.evidence:
@@ -34,6 +34,10 @@ def to_text(result: ScanResult) -> str:
         if f.remediation:
             lines.append(f"           fix: {f.remediation}")
         lines.append("")
+    if result.hidden_count:
+        lines.append(f"({result.hidden_count} finding(s) below "
+                     f"--min-severity {result.display_floor} hidden; "
+                     "score/counts above still include them)")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -53,11 +57,16 @@ def to_markdown(result: ScanResult) -> str:
         "| Severity | Rule | Finding | Evidence |",
         "|---|---|---|---|",
     ]
-    for f in result.findings:
+    for f in result.visible_findings:
         evidence = f.evidence.replace("|", "\\|")
         lines.append(f"| {f.severity} | {f.rule_id} | {f.title} | {evidence} |")
-    if not result.findings:
+    if not result.visible_findings:
         lines.append("| — | — | No findings | — |")
+    if result.hidden_count:
+        lines.append("")
+        lines.append(f"_{result.hidden_count} finding(s) below "
+                     f"--min-severity {result.display_floor} hidden; "
+                     "score/counts above still include them._")
     lines.append("")
     return "\n".join(lines)
 
@@ -65,7 +74,7 @@ def to_markdown(result: ScanResult) -> str:
 def to_sarif(result: ScanResult) -> str:
     rules: dict[str, dict] = {}
     results = []
-    for f in result.findings:
+    for f in result.visible_findings:
         rules.setdefault(f.rule_id, {
             "id": f.rule_id,
             "name": f.title,
