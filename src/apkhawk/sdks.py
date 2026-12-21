@@ -23,6 +23,7 @@ import fnmatch
 import json
 import re
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -280,13 +281,14 @@ def _scan_dex_stream(stream, descriptor_re, dotted_re, overlap: int,
     tail = b""
     truncated = False
     while True:
-        chunk = stream.read(_CHUNK)
+        if read_total >= budget:
+            truncated = bool(stream.read(1))
+            break
+        # cap the read itself, not just the accounting afterwards
+        chunk = stream.read(min(_CHUNK, budget - read_total))
         if not chunk:
             break
         read_total += len(chunk)
-        if read_total > budget:
-            chunk = chunk[: max(0, len(chunk) - (read_total - budget))]
-            truncated = True
         buf = tail + chunk
         for m in descriptor_re.finditer(buf):
             hits.add(m.group(1).decode().replace("/", "."))
@@ -296,8 +298,6 @@ def _scan_dex_stream(stream, descriptor_re, dotted_re, overlap: int,
             if start == 0 or not (chr(buf[start - 1]).isalnum()
                                   or buf[start - 1] in b"_$."):
                 hits.add(m.group(1).decode())
-        if truncated:
-            break
         tail = buf[-overlap:] if len(buf) > overlap else buf
     return hits, read_total, truncated
 
@@ -310,28 +310,58 @@ def detect_sdks_in_apk(path: str | Path) -> tuple[list[SdkMatch], str]:
     manifest_strings: set[str] = set()
     so_files: set[str] = set()
     dex_budget = MAX_DEX_SCAN_BYTES
-    dex_truncated = False
+    # manifest copies share ONE budget too. before, every duplicate
+    # AndroidManifest.xml got a fresh 16MB read — duplicate the entry
+    # a few thousand times and --sdks decompresses forever.
+    manifest_budget = MAX_MANIFEST_BYTES
+    dex_truncated = manifest_truncated = False
+    unreadable = 0
     with zipfile.ZipFile(path) as zf:
-        for name in zf.namelist():
+        infos = zf.infolist()
+        if len(infos) > 100_000:
+            infos = infos[:100_000]
+            dex_truncated = True
+        for info in infos:
+            name = info.filename
             base = name.rsplit("/", 1)[-1]
-            if name.startswith("lib/") and base.endswith(".so"):
-                so_files.add(base)
-            elif re.fullmatch(r"classes\d*\.dex", base):
-                if descriptor_re is None or dex_budget <= 0:
-                    dex_truncated = dex_truncated or dex_budget <= 0
-                    continue
-                with zf.open(name) as stream:
-                    hits, read_total, truncated = _scan_dex_stream(
-                        stream, descriptor_re, dotted_re, overlap, dex_budget)
-                package_hits |= hits
-                dex_budget -= read_total
-                dex_truncated = dex_truncated or truncated
-            elif base == "AndroidManifest.xml":
-                with zf.open(name) as stream:
-                    blob = stream.read(MAX_MANIFEST_BYTES + 1)
-                manifest_strings |= _manifest_strings(blob[:MAX_MANIFEST_BYTES])
+            try:
+                if name.startswith("lib/") and base.endswith(".so"):
+                    so_files.add(base)
+                elif re.fullmatch(r"classes\d*\.dex", base):
+                    if descriptor_re is None:
+                        continue
+                    if dex_budget <= 0:
+                        dex_truncated = True
+                        continue
+                    # open(info), not open(name): name lookup always
+                    # lands on the LAST duplicate copy
+                    with zf.open(info) as stream:
+                        hits, read_total, truncated = _scan_dex_stream(
+                            stream, descriptor_re, dotted_re, overlap,
+                            dex_budget)
+                    package_hits |= hits
+                    dex_budget -= read_total
+                    dex_truncated = dex_truncated or truncated
+                elif base == "AndroidManifest.xml":
+                    if manifest_budget <= 0:
+                        manifest_truncated = True
+                        continue
+                    with zf.open(info) as stream:
+                        blob = stream.read(manifest_budget + 1)
+                    if len(blob) > manifest_budget:
+                        manifest_truncated = True
+                        blob = blob[:manifest_budget]
+                    manifest_budget -= len(blob)
+                    manifest_strings |= _manifest_strings(blob)
+            except (zipfile.BadZipFile, RuntimeError, NotImplementedError,
+                    EOFError, OSError, zlib.error):
+                unreadable += 1   # corrupt copy, keep going, note it
     if dex_truncated:
         source += f" (dex scan capped at {MAX_DEX_SCAN_BYTES // (1024 * 1024)}MB)"
+    if manifest_truncated:
+        source += " (manifest scan capped)"
+    if unreadable:
+        source += f" ({unreadable} unreadable entr{'y' if unreadable == 1 else 'ies'} skipped)"
     # Feed the hits back through detect_sdks as synthetic descriptors
     # so evidence/confidence/shared-key rules stay in one place.
     dex_strings = {f"L{p.replace('.', '/')}/_;" for p in package_hits}

@@ -14,25 +14,31 @@ import json
 from typing import Any
 
 from .models import Finding, ScanResult
-from .report import clean, md_cell
+from .report import clean, md_cell, scrub_obj
 
 
 def fingerprint(finding: Finding) -> str:
-    raw = f"{finding.rule_id}|{finding.title}|{finding.evidence}"
+    # severity is in here on purpose. without it a finding that went
+    # low -> high between builds had the same fingerprint, so diff
+    # showed nothing and --fail-on-new slept through the escalation
+    # (same for baseline suppression, btw).
+    raw = (f"{finding.rule_id}|{finding.severity}|"
+           f"{finding.title}|{finding.evidence}")
     return hashlib.sha256(" ".join(raw.split()).encode()).hexdigest()
 
 
 def baseline_document(result: ScanResult) -> dict[str, Any]:
-    return {
+    # scrub_obj: titles can embed filenames/labels, see report.py
+    return scrub_obj({
         "tool": "apkhawk-baseline",
-        "version": 1,
+        "version": 2,   # v2 fingerprints include severity
         "target": result.target,
         "package": result.manifest.package,
         "findings": [
             {**f.to_dict(), "fingerprint": fingerprint(f)}
             for f in result.findings
         ],
-    }
+    })
 
 
 def load_baseline(text: str) -> set[str]:
@@ -50,7 +56,11 @@ def load_baseline(text: str) -> set[str]:
             continue
         if entry.get("fingerprint"):
             out.add(str(entry["fingerprint"]))
-        elif entry.get("rule_id"):
+        if entry.get("rule_id"):
+            # also recompute from the fields: old (v1) baseline files
+            # stored severity-less fingerprints, and those alone would
+            # never match now. recomputing keeps them working at the
+            # recorded severity — an escalation still won't match.
             out.add(fingerprint(Finding(
                 str(entry["rule_id"]), str(entry.get("severity", "info")),
                 str(entry.get("title", "")), str(entry.get("detail", "")),
@@ -93,8 +103,24 @@ def diff_results(old: ScanResult, new: ScanResult) -> dict[str, Any]:
             changed.append({"component": key, "before": before, "after": after})
     old_sdks = {s["id"]: s for s in old.sdks}
     new_sdks = {s["id"]: s for s in new.sdks}
-    old_findings = {fingerprint(f): f for f in old.findings}
-    new_findings = {fingerprint(f): f for f in new.findings}
+    # group, don't dict-by-fingerprint: two identical findings in the
+    # new build vs one in the old is still a change worth showing
+    def grouped(findings):
+        out: dict[str, list] = {}
+        for f in findings:
+            out.setdefault(fingerprint(f), []).append(f)
+        return out
+
+    old_findings = grouped(old.findings)
+    new_findings = grouped(new.findings)
+
+    def excess(mine, theirs):
+        out = []
+        for key in sorted(mine):
+            extra = len(mine[key]) - len(theirs.get(key, []))
+            if extra > 0:
+                out.extend(f.to_dict() for f in mine[key][:extra])
+        return out
     old_signing = old.metadata.get("signing", {})
     new_signing = new.metadata.get("signing", {})
     return {
@@ -134,10 +160,8 @@ def diff_results(old: ScanResult, new: ScanResult) -> dict[str, Any]:
             "changed": old_signing != new_signing,
         },
         "findings": {
-            "added": [f.to_dict() for k, f in sorted(new_findings.items())
-                      if k not in old_findings],
-            "removed": [f.to_dict() for k, f in sorted(old_findings.items())
-                        if k not in new_findings],
+            "added": excess(new_findings, old_findings),
+            "removed": excess(old_findings, new_findings),
         },
     }
 
@@ -232,4 +256,4 @@ def diff_to_markdown(diff: dict[str, Any]) -> str:
 
 
 def diff_to_json(diff: dict[str, Any]) -> str:
-    return json.dumps(diff, indent=2, ensure_ascii=False)
+    return json.dumps(scrub_obj(diff), indent=2, ensure_ascii=False)

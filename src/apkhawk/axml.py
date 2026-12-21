@@ -34,6 +34,13 @@ ANDROID_NS = "http://schemas.android.com/apk/res/android"
 _MAX_STRINGS = 1_000_000
 _MAX_DEPTH = 512
 _MAX_ATTRS = 4096
+# string-count cap alone wasn't enough btw: a million offsets can all
+# point at the same long string (or at overlapping suffixes of it)
+# and the decoder happily copies it a million times. cap the total
+# decoded chars across the whole doc, not just per pool.
+_MAX_POOL_CHARS = 8_000_000
+_MAX_STRING_CHARS = 1_000_000
+_MAX_ELEMENTS = 200_000
 
 # Typed value data types we care about
 _TYPE_REFERENCE = 0x01
@@ -92,8 +99,10 @@ def _u32(data: bytes, off: int) -> int:
     return struct.unpack_from("<I", data, off)[0]
 
 
-def _parse_string_pool(data: bytes, off: int, header_size: int) -> list[str]:
-    if off + 28 > len(data):
+def _parse_string_pool(data: bytes, off: int, header_size: int,
+                       chunk_size: int, budget: list[int]) -> list[str]:
+    # budget is a one-item list so repeat pools in one file share it
+    if header_size < 28 or off + 28 > len(data):
         raise AxmlError("truncated string pool")
     string_count = _u32(data, off + 8)
     if string_count > _MAX_STRINGS:
@@ -101,43 +110,68 @@ def _parse_string_pool(data: bytes, off: int, header_size: int) -> list[str]:
     flags = _u32(data, off + 16)
     strings_start = _u32(data, off + 20)
     utf8 = bool(flags & _UTF8_FLAG)
+    chunk_end = off + chunk_size
     offsets_at = off + header_size
-    if offsets_at + string_count * 4 > len(data):
-        raise AxmlError("string pool offsets run past end of file")
+    if offsets_at + string_count * 4 > chunk_end:
+        raise AxmlError("string pool offsets run past end of chunk")
+    if string_count and not (header_size <= strings_start < chunk_size):
+        raise AxmlError("string pool data starts outside its chunk")
     strings: list[str] = []
+    cache: dict[int, str] = {}   # same offset again? reuse, don't recopy
     for i in range(string_count):
-        rel = _u32(data, offsets_at + i * 4)
-        pos = off + strings_start + rel
-        if pos >= len(data):
-            strings.append("")
+        pos = off + strings_start + _u32(data, offsets_at + i * 4)
+        if pos in cache:
+            strings.append(cache[pos])
             continue
-        strings.append(_read_utf8_string(data, pos) if utf8 else _read_utf16_string(data, pos))
+        if not (off + strings_start <= pos < chunk_end):
+            raise AxmlError("string offset runs past end of pool")
+        s = (_read_utf8_string(data, pos, chunk_end) if utf8
+             else _read_utf16_string(data, pos, chunk_end))
+        budget[0] -= len(s)
+        if budget[0] < 0:
+            raise AxmlError("string pool decodes to too much text")
+        cache[pos] = s
+        strings.append(s)
     return strings
 
 
-def _read_utf8_string(data: bytes, pos: int) -> str:
-    # Two length fields (utf16 length, then utf8 length), each 1 or 2 bytes.
+def _read_utf8_string(data: bytes, pos: int, end: int) -> str:
+    # Two length fields (utf16 length, then utf8 length), each 1 or
+    # 2 bytes. Actually use the utf8 one — scanning for the NUL let a
+    # missing terminator drag in the rest of the file.
+    lengths = []
     for _ in range(2):
-        if pos >= len(data):
-            return ""
+        if pos >= end:
+            raise AxmlError("truncated utf8 string in pool")
         first = data[pos]
-        pos += 2 if first & 0x80 else 1
-    end = data.find(b"\x00", pos)
-    if end == -1:
-        end = len(data)
-    return data[pos:end].decode("utf-8", errors="replace")
+        if first & 0x80:
+            if pos + 1 >= end:
+                raise AxmlError("truncated utf8 string in pool")
+            lengths.append(((first & 0x7F) << 8) | data[pos + 1])
+            pos += 2
+        else:
+            lengths.append(first)
+            pos += 1
+    size = lengths[1]
+    if size > _MAX_STRING_CHARS or pos + size > end:
+        raise AxmlError("utf8 string in pool is implausibly long")
+    return data[pos:pos + size].decode("utf-8", errors="replace")
 
 
-def _read_utf16_string(data: bytes, pos: int) -> str:
-    if pos + 2 > len(data):
-        return ""
+def _read_utf16_string(data: bytes, pos: int, end: int) -> str:
+    if pos + 2 > end:
+        raise AxmlError("truncated utf16 string in pool")
     length = _u16(data, pos)
     pos += 2
     if length & 0x8000:
+        if pos + 2 > end:
+            raise AxmlError("truncated utf16 string in pool")
         length = ((length & 0x7FFF) << 16) | _u16(data, pos)
         pos += 2
-    raw = data[pos : pos + length * 2]
-    return raw.decode("utf-16-le", errors="replace")
+    if length > _MAX_STRING_CHARS or pos + length * 2 > end:
+        raise AxmlError("utf16 string in pool is implausibly long")
+    return data[pos:pos + length * 2].decode("utf-16-le",
+                                              errors="replace")
 
 
 def _typed_value(data_type: int, value: int, strings: list[str], raw_index: int):
@@ -166,6 +200,8 @@ def parse_binary_axml(data: bytes) -> ElementNode:
     resource_map: list[int] = []
     root: ElementNode | None = None
     stack: list[ElementNode] = []
+    pool_budget = [_MAX_POOL_CHARS]
+    elements = 0
 
     off = 8
     while off + 8 <= len(data):
@@ -176,11 +212,15 @@ def parse_binary_axml(data: bytes) -> ElementNode:
             raise AxmlError("malformed chunk header in binary XML")
 
         if chunk_type == _CHUNK_STRING_POOL:
-            strings = _parse_string_pool(data, off, header_size)
+            strings = _parse_string_pool(data, off, header_size,
+                                         chunk_size, pool_budget)
         elif chunk_type == _CHUNK_RESOURCE_MAP:
             count = (chunk_size - header_size) // 4
             resource_map = [_u32(data, off + header_size + i * 4) for i in range(count)]
         elif chunk_type == _CHUNK_START_ELEMENT:
+            elements += 1
+            if elements > _MAX_ELEMENTS:
+                raise AxmlError("binary XML has implausibly many elements")
             if len(stack) >= _MAX_DEPTH:
                 raise AxmlError("binary XML nested too deeply")
             node = _parse_start_element(data, off, strings, resource_map)
@@ -280,8 +320,12 @@ def parse_plain_xml(data: bytes) -> ElementNode:
 
     root_node = convert(root)
     stack: list[tuple[ET.Element, ElementNode, int]] = [(root, root_node, 0)]
+    count = 0
     while stack:
         el, node, depth = stack.pop()
+        count += 1
+        if count > _MAX_ELEMENTS:
+            raise AxmlError("XML has implausibly many elements")
         if depth > _MAX_DEPTH:
             raise AxmlError("XML nested too deeply")
         for child in el:

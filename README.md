@@ -73,7 +73,7 @@ Yeah, that one earned its F.
 | Bundled secrets | AWS / Google-Firebase / Slack / GitHub (incl. fine-grained PATs) key shapes, private key blocks, Stripe live/test secret keys (publishable `pk_` keys are *not* flagged — they ship by design), Telegram bot tokens, FCM server keys, SendGrid/Mailgun/Twilio/Square/Shopify/npm/PyPI/GitLab/Anthropic/OpenAI/Hugging Face tokens, hardcoded JWTs (header/payload must actually decode as JSON; the jwt.io demo token is ignored), Slack/Discord webhook URLs, passwords embedded in URLs, hardcoded `api_key = "..."`, and manifest `<meta-data>` keys — `*_SECRET` values are high, generic API keys medium, vendor appkeys / maps / Firebase keys in their designed-to-ship slots (manifest meta-data, `google-services.json`) low with a restrict-it note. Placeholders (`YOUR_API_KEY`, `sk_live_example...`) don't mask a real key later in the same file; evidence is always redacted |
 | Code strings | hardcoded `http://` hosts referenced from dex files |
 | Endpoint inventory (`--endpoints`) | URLs, bare hosts (with port/path) and IPs referenced in dex/assets/config, manifest meta-data and network-security-config `<domain>`s — deduped with sources, cleartext/private flagged, credentials inside URLs redacted. Inventory only: it never changes the score |
-| Bundled SDKs (`--sdks`) | 56 Chinese SDK fingerprints via [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — package names, `.so` files, meta-data keys |
+| Bundled SDKs (`--sdks`) | 63 Chinese SDK fingerprints via [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — package names, `.so` files, meta-data keys |
 | SDK levels | ancient `minSdk` / `targetSdk` and the legacy behaviours they keep alive |
 
 Every finding has a stable rule id (`AH001`, `AH032`, …), a severity, the
@@ -204,7 +204,7 @@ Bundled Chinese SDKs (2, via embedded cn-sdk-atlas snapshot (2026-12-21)):
 ```
 
 Fingerprints come from [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas)
-(56 SDKs: Umeng, JPush, Pangle, Amap, WeChat/Alipay, push channels,
+(63 SDKs: Umeng, JPush, Pangle, Amap, WeChat/Alipay, push channels,
 hardening, …). Detection uses dex class names, `lib/*.so` filenames
 and manifest meta-data keys, with the same boundary/shared-key rules
 as cn-sdk-atlas — shared meta-keys alone only ever produce
@@ -358,7 +358,7 @@ MIT — see [LICENSE](LICENSE).
 ## nocoe's Android security toolbox
 
 - [MetaXray](https://github.com/nocoe-ohayo/metaxray) — zero-upload image metadata audit/scrub in the browser, re-audit 100→0
-- [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — Chinese Android SDK fingerprint database + detector CLI, 56 SDKs
+- [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — Chinese Android SDK fingerprint database + detector CLI, 63 SDKs
 - **APKHawk** (this repo) — zero-dependency APK security scanner CLI, 34 rules, SARIF output
-- [android-vuln-hunter-skills](https://github.com/nocoe-ohayo/android-vuln-hunter-skills) — 13 agent skills that audit APKs like an Android security researcher
+- [android-vuln-hunter-skills](https://github.com/nocoe-ohayo/android-vuln-hunter-skills) — 16 agent skills that audit APKs like an Android security researcher
 - [VulnTriage MCP](https://github.com/nocoe-ohayo/vulntriage-mcp) — deterministic vuln triage MCP tools: scoring / CVSS / dedupe / Jira drafts

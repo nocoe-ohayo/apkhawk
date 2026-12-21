@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 from . import __version__
 from .models import SEVERITIES, ScanResult
+from .scanner import _redact_secret_shapes
 
 _LEVEL = {"critical": "error", "high": "error", "medium": "warning",
           "low": "note", "info": "note"}
@@ -22,8 +23,10 @@ def clean(text) -> str:
     text/markdown reports: no ANSI escapes, no control chars, no
     embedded newlines that could forge extra report lines or CI
     workflow commands (::error:: etc. only count at line start, and
-    a flattened value can no longer start a line)."""
-    out = _ANSI_RE.sub("", str(text))
+    a flattened value can no longer start a line). Credential shapes
+    get scrubbed too — a secret used as a filename or an app label
+    shouldn't ride into the report just because it's "only" a name."""
+    out = _ANSI_RE.sub("", _redact_secret_shapes(str(text)))
     out = _CONTROL_RE.sub(" ", out)
     out = out.replace("\r", " ").replace("\n", " ").replace("\t", " ")
     return _re.sub(r" {2,}", " ", out).strip()
@@ -39,8 +42,21 @@ def md_cell(text) -> str:
     return out
 
 
+def scrub_obj(obj):
+    # belt and braces for the structured formats: scrub every string
+    # in the dict, whatever field it ended up in
+    if isinstance(obj, str):
+        return _redact_secret_shapes(obj)
+    if isinstance(obj, dict):
+        return {k: scrub_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [scrub_obj(v) for v in obj]
+    return obj
+
+
 def to_json(result: ScanResult) -> str:
-    return json.dumps(result.to_dict(), indent=2, ensure_ascii=False)
+    return json.dumps(scrub_obj(result.to_dict()), indent=2,
+                      ensure_ascii=False)
 
 
 def to_text(result: ScanResult) -> str:
@@ -256,7 +272,7 @@ def to_sarif(result: ScanResult) -> str:
             "results": results,
         }],
     }
-    return json.dumps(sarif, indent=2, ensure_ascii=False)
+    return json.dumps(scrub_obj(sarif), indent=2, ensure_ascii=False)
 
 
 def _endpoint_flags(endpoint: dict) -> str:
@@ -359,7 +375,8 @@ def to_html(result: ScanResult) -> str:
     so package names and evidence are attacker-controlled strings."""
     import html as _html
 
-    esc = lambda v: _html.escape(str(v), quote=True)  # noqa: E731
+    esc = lambda v: _html.escape(  # noqa: E731
+        _redact_secret_shapes(str(v)), quote=True)
     m = result.manifest
     counts = result.counts()
     title = esc(m.package or result.target)

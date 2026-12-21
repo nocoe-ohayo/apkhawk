@@ -142,6 +142,39 @@ _WEAK_GUARD_PERMISSIONS = {
     "android.permission.DISABLE_KEYGUARD",
 } | set(DANGEROUS_PERMISSIONS) | set(SPECIAL_PERMISSIONS)
 
+# Platform perms that really are signature-level and show up as
+# component guards. Anything else under android.permission.* that we
+# don't recognise is NOT assumed signature — that was the hole:
+# android.permission.WHATEVER (or some normal perm we just hadn't
+# listed) counted as a guard and the exported component vanished
+# from the report. BIND_* included by name, not prefix, since an
+# invented BIND_FOO is exactly as made-up as any other name.
+_SIGNATURE_PLATFORM_PERMISSIONS = {
+    "android.permission.MANAGE_DOCUMENTS",
+    "android.permission.SEND_RESPOND_VIA_MESSAGE",
+    "android.permission.CALL_PRIVILEGED",
+    "android.permission.BROADCAST_SMS",
+    "android.permission.BROADCAST_WAP_PUSH",
+    "android.permission.MASTER_CLEAR",
+    "android.permission.UPDATE_DEVICE_STATS",
+    "android.permission.PACKAGE_USAGE_STATS",
+} | {
+    "android.permission.BIND_" + name for name in (
+        "ACCESSIBILITY_SERVICE", "APPWIDGET", "AUTOFILL_SERVICE",
+        "CARRIER_MESSAGING_SERVICE", "CARRIER_SERVICES",
+        "CHOOSER_TARGET_SERVICE", "COMPANION_DEVICE_SERVICE",
+        "CONDITION_PROVIDER_SERVICE", "CONTROLS",
+        "CREDENTIAL_PROVIDER_SERVICE", "DEVICE_ADMIN", "DREAM_SERVICE",
+        "EUICC_SERVICE", "INCALL_SERVICE",
+        "INPUT_METHOD", "JOB_SERVICE", "MIDI_DEVICE_SERVICE",
+        "NFC_SERVICE", "NOTIFICATION_LISTENER_SERVICE", "PRINT_SERVICE",
+        "QUICK_ACCESS_WALLET_SERVICE", "QUICK_SETTINGS_TILE",
+        "REMOTEVIEWS", "TELECOM_CONNECTION_SERVICE", "TEXT_SERVICE",
+        "TV_INPUT", "VISUAL_VOICEMAIL_SERVICE", "VOICE_INTERACTION",
+        "VPN_SERVICE", "VR_LISTENER_SERVICE", "WALLPAPER",
+    )
+}
+
 # Protected broadcasts can only be sent by the system, so a receiver that
 # only listens for these isn't really exposed even if implicitly exported.
 _PROTECTED_BROADCASTS = {
@@ -339,14 +372,19 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
     def guard_protects(permission: str) -> bool:
         """Does this android:permission actually keep other apps out?
         A normal/dangerous permission (ours or the platform's) doesn't:
-        any app can hold it. Signature-level and unknown custom
-        permissions (possibly signature, defined by another app) do."""
+        any app can hold it. Unknown *custom* perms get the benefit of
+        the doubt (another app may define them signature-level), but
+        unknown platform perms don't — android.permission.* is a
+        closed set and most of it is not signature."""
         if not permission:
             return False
         if permission in defined_levels:
             return defined_levels[permission] in ("signature", "signatureOrSystem")
         if permission in _WEAK_GUARD_PERMISSIONS:
             return False
+        if permission.startswith(("android.permission.",
+                                  "com.android.")):
+            return permission in _SIGNATURE_PLATFORM_PERMISSIONS
         return True
 
     # ---- components ----------------------------------------------------------
@@ -380,14 +418,15 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
             and (m.target_sdk is None or m.target_sdk < 31)
         )
         # Launcher exemption is narrow: a pure MAIN/LAUNCHER entry
-        # point. Adding BROWSABLE, a deep-link scheme or extra actions
-        # makes it reachable with attacker-controlled intents, and the
-        # old blanket exemption let exactly that slip through.
+        # point, and only for activities — a service/receiver wearing
+        # a LAUNCHER category is not a launcher, it's just exported.
+        # (that one slipped through before, oops)
         is_launcher_only = (
-            _LAUNCHER in comp.categories
+            comp.kind in ("activity", "activity-alias")
+            and _LAUNCHER in comp.categories
             and _BROWSABLE not in comp.categories
             and not comp.data_schemes
-            and set(comp.actions) <= {_MAIN}
+            and set(comp.actions) == {_MAIN}
         )
         if comp.kind == "provider":
             exported_provider = exported or (
@@ -474,9 +513,17 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
             if effective_permission:
                 source = ("android:permission" if comp.permission
                           else "application-level android:permission")
+                if effective_permission.startswith(
+                        ("android.permission.", "com.android.")) \
+                        and effective_permission not in \
+                        _WEAK_GUARD_PERMISSIONS:
+                    why = ("is not a known signature-level platform "
+                           "permission")
+                else:
+                    why = ("is normal/dangerous-level, so any app "
+                           "can hold it")
                 guard_note = (
-                    f" Its {source} ({effective_permission}) is "
-                    "normal/dangerous-level, so any app can hold it — "
+                    f" Its {source} ({effective_permission}) {why} — "
                     "that is not a guard.")
             else:
                 guard_note = " It declares no android:permission."

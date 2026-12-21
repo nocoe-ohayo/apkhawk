@@ -156,18 +156,35 @@ def _scan_main(argv: list[str]) -> int:
     if _refuse_overwrite(args.write_baseline, [args.target],
                          what="baseline"):
         return 2
+    # --baseline X --write-baseline X used to write today's findings
+    # into X first and then read X back as the baseline, i.e. every
+    # finding suppressed itself and --fail-on went quiet. Nope.
+    if _same_file(args.baseline, args.write_baseline):
+        print("apkhawk: --baseline and --write-baseline point at the "
+              "same file; that would just suppress itself, pick two "
+              "different files", file=sys.stderr)
+        return 2
+    if _same_file(args.output, args.write_baseline) or \
+            _same_file(args.output, args.baseline):
+        print("apkhawk: -o would clobber the baseline file; "
+              "use a different output path", file=sys.stderr)
+        return 2
     try:
         result = scan_path(args.target, scan_secrets=not args.no_secrets,
                            include_sdks=args.sdks,
                            include_endpoints=args.endpoints)
+        # read the old baseline before writing anything, just in case
+        known = None
+        if args.baseline:
+            with open(args.baseline, encoding="utf-8") as fh:
+                known = load_baseline(fh.read())
         if args.write_baseline:
             with open(args.write_baseline, "w", encoding="utf-8") as fh:
                 json.dump(baseline_document(result), fh, indent=2,
                           ensure_ascii=False)
                 fh.write("\n")
-        if args.baseline:
-            with open(args.baseline, encoding="utf-8") as fh:
-                apply_baseline(result, load_baseline(fh.read()))
+        if known is not None:
+            apply_baseline(result, known)
     except _SCAN_ERRORS as exc:
         print(f"apkhawk: {exc}", file=sys.stderr)
         return 2
