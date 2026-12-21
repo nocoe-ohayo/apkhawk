@@ -43,7 +43,15 @@ def manifest_from_tree(root: ElementNode) -> Manifest:
                 m.components.append(_component(child))
     for el in root.walk():
         if el.name == "meta-data" and el.attrs.get("name"):
-            m.meta_data.append(str(el.attrs["name"]))
+            name = str(el.attrs["name"])
+            m.meta_data.append(name)
+            value = el.attrs.get("value")
+            # Only string values: a typed int/bool meta-data is a
+            # version code or a flag, not a credential. A resource
+            # reference (android:resource=...) has no value here and
+            # can't be resolved without resources.arsc.
+            if isinstance(value, str) and value:
+                m.meta_data_entries.append({"name": name, "value": value})
     return m
 
 

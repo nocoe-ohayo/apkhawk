@@ -350,7 +350,20 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
         return True
 
     # ---- components ----------------------------------------------------------
+    # <application android:permission> is the default guard for every
+    # component that doesn't declare its own, and
+    # <application android:enabled=false> disables the lot. Ignoring
+    # either produced confident false positives on correctly guarded
+    # (or entirely switched-off) components.
+    app_permission = str(app.get("permission") or "")
+    app_enabled = as_bool(app.get("enabled")) is not False
     for comp in m.components:
+        if not app_enabled or as_bool(comp.attrs.get("enabled")) is False:
+            # A disabled component can't be invoked by other apps.
+            # (The owning app can re-enable it at runtime, but that's
+            # its own code making that call, not an exported surface.)
+            continue
+        effective_permission = comp.permission or app_permission
         if comp.permission in BIND_SERVICE_PERMISSIONS:
             severity, why = BIND_SERVICE_PERMISSIONS[comp.permission]
             findings.append(_f(
@@ -377,28 +390,71 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
             and set(comp.actions) <= {_MAIN}
         )
         if comp.kind == "provider":
-            if exported or (exported is None and (m.target_sdk or 0) < 17):
-                guarded = (guard_protects(comp.permission)
-                           or guard_protects(str(comp.attrs.get("readPermission") or ""))
-                           or guard_protects(str(comp.attrs.get("writePermission") or "")))
+            exported_provider = exported or (
+                exported is None and (m.target_sdk or 0) < 17)
+            if exported_provider:
+                # Read and write are guarded separately. The effective
+                # permission for each side is read/writePermission,
+                # falling back to the provider's android:permission,
+                # then the application-level default. A provider that
+                # only guards reads is not "unprotected" — but its
+                # writes are still open, which is a medium, not a high.
+                read_permission = str(
+                    comp.attrs.get("readPermission") or effective_permission)
+                write_permission = str(
+                    comp.attrs.get("writePermission") or effective_permission)
+                read_guarded = guard_protects(read_permission)
+                write_guarded = guard_protects(write_permission)
+                if not (read_guarded and write_guarded):
+                    if read_guarded != write_guarded:
+                        open_side = "write" if read_guarded else "read"
+                        guarded_side = "read" if read_guarded else "write"
+                        findings.append(_f(
+                            "AH030", "medium",
+                            f"Exported content provider with unguarded "
+                            f"{open_side} access: {comp.name}",
+                            f"This provider is exported and its "
+                            f"{guarded_side} side is protected by a "
+                            f"signature-level permission, but {open_side} "
+                            "access has no signature-level guard: any app "
+                            f"can {'write to' if open_side == 'write' else 'read from'} it.",
+                            f"provider {comp.name} "
+                            f"authorities={comp.attrs.get('authorities', '')} "
+                            f"readPermission={read_permission or '-'} "
+                            f"writePermission={write_permission or '-'}",
+                            f"Guard the {open_side} side too, or set "
+                            "android:exported=false.",
+                        ))
+                    else:
+                        findings.append(_f(
+                            "AH030", "high",
+                            f"Exported content provider: {comp.name}",
+                            "An exported provider exposes its data to every "
+                            "app on the device, and no signature-level "
+                            "read/write permission guards it.",
+                            f"provider {comp.name} "
+                            f"authorities={comp.attrs.get('authorities', '')}",
+                            "Set android:exported=false or guard it with a "
+                            "signature-level permission.",
+                        ))
+                # Both sides signature-guarded: exported on purpose,
+                # reachable only by same-signer apps. Not a finding.
+            if as_bool(comp.attrs.get("grantUriPermissions")) and exported_provider:
                 findings.append(_f(
-                    "AH030", "high", f"Exported content provider: {comp.name}",
-                    "An exported provider exposes its data to every app on "
-                    "the device"
-                    + ("" if guarded
-                       else ", and no signature-level read/write permission guards it") + ".",
-                    f"provider {comp.name} authorities={comp.attrs.get('authorities', '')}",
-                    "Set android:exported=false or guard it with a "
-                    "signature-level permission.",
-                ))
-            if as_bool(comp.attrs.get("grantUriPermissions")):
-                findings.append(_f(
-                    "AH031", "medium", f"Provider grants URI permissions: {comp.name}",
-                    "grantUriPermissions=true lets the provider hand out "
-                    "temporary access to its URIs; check the grant paths.",
+                    "AH031", "medium",
+                    f"Provider grants URI permissions: {comp.name}",
+                    "grantUriPermissions=true on an exported provider lets "
+                    "it hand out temporary access to its URIs on top of "
+                    "direct access; check the grant paths.",
                     f"provider {comp.name}",
-                    "Scope grants with <grant-uri-permission> path rules.",
+                    "Scope grants with <grant-uri-permission> path rules, "
+                    "or set android:exported=false.",
                 ))
+            # exported=false + grantUriPermissions=true is the standard,
+            # recommended FileProvider setup: other apps get nothing
+            # until this app explicitly grants a specific URI. Flagging
+            # it medium punished exactly the configuration Android
+            # tells you to use, so it is not a finding.
             continue
 
         protected_only = (
@@ -408,16 +464,18 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
         )
         if (
             (exported or implicit)
-            and not guard_protects(comp.permission)
+            and not guard_protects(effective_permission)
             and not is_launcher_only
             and not (implicit and protected_only)
         ):
             severity = "high" if comp.kind in ("service", "receiver") else "medium"
             how = "explicitly exported" if exported else (
                 "implicitly exported (intent-filter + targetSdk < 31)")
-            if comp.permission:
+            if effective_permission:
+                source = ("android:permission" if comp.permission
+                          else "application-level android:permission")
                 guard_note = (
-                    f" Its android:permission ({comp.permission}) is "
+                    f" Its {source} ({effective_permission}) is "
                     "normal/dangerous-level, so any app can hold it — "
                     "that is not a guard.")
             else:
@@ -428,7 +486,8 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
                 f"This {comp.kind} is {how}.{guard_note} Any app can "
                 "invoke it; check what it does with untrusted intent extras.",
                 f"{comp.kind} {comp.name} actions={comp.actions or '-'}"
-                + (f" permission={comp.permission}" if comp.permission else ""),
+                + (f" permission={effective_permission}"
+                   if effective_permission else ""),
                 "Set android:exported=false, or protect it with a "
                 "signature-level permission and validate all input.",
             ))

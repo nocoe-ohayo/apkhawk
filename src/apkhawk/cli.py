@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+from pathlib import Path
 
 from . import __version__
 from .axml import AxmlError
@@ -98,6 +100,34 @@ def build_diff_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _same_file(a: str | None, b: str | None) -> bool:
+    """True if two paths name the same file — via symlink, hardlink,
+    or just spelling (./app.apk vs app.apk)."""
+    if not a or not b:
+        return False
+    pa, pb = Path(a), Path(b)
+    try:
+        if pa.exists() and pb.exists():
+            return os.path.samefile(pa, pb)
+    except OSError:
+        pass
+    return pa.resolve() == pb.resolve()
+
+
+def _refuse_overwrite(output: str | None, inputs: list[str],
+                      what: str = "report") -> bool:
+    """-o pointing at the input APK used to truncate the very file
+    being scanned (the scan finished first, so it 'worked' — and the
+    APK was gone). Refuse before anything is read or written."""
+    for target in inputs:
+        if _same_file(output, target):
+            print(f"apkhawk: refusing to write {what} over input file "
+                  f"{target}; choose a different output path",
+                  file=sys.stderr)
+            return True
+    return False
+
+
 def _emit(report: str, output: str | None) -> int | None:
     """Write report; return an exit code on failure, None on success."""
     try:
@@ -116,6 +146,11 @@ def _emit(report: str, output: str | None) -> int | None:
 
 def _scan_main(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
+    if _refuse_overwrite(args.output, [args.target]):
+        return 2
+    if _refuse_overwrite(args.write_baseline, [args.target],
+                         what="baseline"):
+        return 2
     try:
         result = scan_path(args.target, scan_secrets=not args.no_secrets,
                            include_sdks=args.sdks)
@@ -145,6 +180,8 @@ def _scan_main(argv: list[str]) -> int:
 
 def _diff_main(argv: list[str]) -> int:
     args = build_diff_parser().parse_args(argv)
+    if _refuse_overwrite(args.output, [args.old, args.new]):
+        return 2
     try:
         old = scan_path(args.old, scan_secrets=not args.no_secrets,
                         include_sdks=not args.no_sdks)

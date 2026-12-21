@@ -83,6 +83,24 @@ _PLACEHOLDER = re.compile(
     rb"(?i)^(example|sample|test|demo|changeme|placeholder|your[_-]|"
     rb"xxxx|0000|1234|abcdef|redacted|null|none|true|false|todo)")
 
+# Manifest <meta-data> name shapes. Not every key in a manifest is a
+# leaked secret: UMENG_APPKEY / JPUSH_APPKEY / a maps API_KEY are
+# identifiers designed to ship inside the APK (the protection is
+# supposed to come from package-name/signature restrictions on the
+# vendor side), while *_SECRET / *_PASSWORD / tokens are credentials
+# that should never have left the server. Same scan, very different
+# severity — reporting every appkey as high just trains people to
+# ignore the rule.
+_META_SECRET_NAME = re.compile(
+    r"(?i)(secret|password|passwd|private[_-]?key|token)")
+_META_APPKEY_NAME = re.compile(
+    r"(?i)(app[_-]?key|appkey|app[_-]?id|client[_-]?id)")
+_META_MAPS_KEY_NAME = re.compile(
+    r"(?i)(geo|maps?|amap|baidu|google)[^ ]*(api[_-]?key|apikey)|"
+    r"(api[_-]?key|apikey)[^ ]*(geo|maps?)")
+_META_API_KEY_NAME = re.compile(r"(?i)(api[_-]?key|apikey|access[_-]?key)")
+_META_TOKEN_VALUE = re.compile(r"^[A-Za-z0-9_\-/+=.]{12,}$")
+
 # http:// endpoints: hostnames, IPv4, localhost, any case, optional port.
 _HTTP_RE = re.compile(
     rb"(?i)http://((?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,}"
@@ -125,6 +143,8 @@ def scan_path(path: str | Path, *, scan_secrets: bool = True,
     manifest = manifest_from_tree(root)
     result = ScanResult(target=str(path), manifest=manifest)
     result.findings = run_manifest_checks(manifest)
+    if scan_secrets:
+        result.findings.extend(_manifest_secret_findings(manifest))
     if include_sdks:
         from .sdks import detect_sdks_in_manifest_bytes
 
@@ -196,6 +216,11 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
         manifest = manifest_from_tree(parse_xml_bytes(manifest_blob))
         result = ScanResult(target=str(path), manifest=manifest)
         result.findings = run_manifest_checks(manifest)
+        if scan_secrets:
+            # The entry scan below skips AndroidManifest.xml (binary
+            # AXML string pools would double-report), so meta-data
+            # values are checked here, from the parsed manifest.
+            result.findings.extend(_manifest_secret_findings(manifest))
 
         dex = [n for n in names if re.fullmatch(r"classes\d*\.dex", n)]
         native: dict[str, list[str]] = {}
@@ -374,12 +399,15 @@ def _signing_info(path: Path, by_name: dict[str, zipfile.ZipInfo],
     v1 = [n for n in by_name
           if re.fullmatch(r"META-INF/[^/]+\.(RSA|DSA|EC)", n, re.IGNORECASE)]
     debug = False
+    oversized = []
     for name in v1:
         try:
             if b"Android Debug" in _read_bounded(
                     archive, by_name[name], _MAX_SIGNING_FILE_BYTES):
                 debug = True
-        except (ValueError, *_ZIP_ERRORS):
+        except ValueError:
+            oversized.append(name)  # over the read cap: not checked
+        except _ZIP_ERRORS:
             pass
     pairs = _signing_block_pairs(path)
     schemes = sorted({_SIG_SCHEMES[i] for i in pairs if i in _SIG_SCHEMES})
@@ -391,6 +419,7 @@ def _signing_info(path: Path, by_name: dict[str, zipfile.ZipInfo],
         "schemes": schemes,
         "v1_signature_files": v1,
         "debug_certificate": debug,
+        "oversized_signature_files": oversized,
     }
 
 
@@ -414,6 +443,16 @@ def _signing_findings(signing: dict) -> list[Finding]:
             ", ".join(signing["v1_signature_files"]),
             "Enable v2/v3 signing in your build.",
         ))
+    if signing.get("oversized_signature_files"):
+        findings.append(Finding(
+            "AH080", "info",
+            "Scan incomplete: oversized signature file not checked",
+            "A v1 signature file exceeded the read cap, so the "
+            "debug-certificate check did not cover it: "
+            + ", ".join(signing["oversized_signature_files"]) + ".",
+            ", ".join(signing["oversized_signature_files"]),
+            "Verify the signing certificate with apksigner.",
+        ))
     if not signing["v1_signature_files"] and not signing["v2_or_newer_block"]:
         findings.append(Finding(
             "AH062", "info", "No signing material found",
@@ -430,10 +469,19 @@ def _network_config_findings(archive: zipfile.ZipFile,
     <network-security-config> root. Good enough, and honest about it."""
     findings: list[Finding] = []
     scanned = 0
-    for name, info in by_name.items():
+    skipped_candidate = ""
+    # res/xml* first: that's where a network security config can
+    # actually live, so the file cap should spend itself there before
+    # layouts and drawables eat it.
+    ordered = sorted(
+        by_name.items(),
+        key=lambda kv: (not re.match(r"res/xml[^/]*/", kv[0]), kv[0]))
+    for name, info in ordered:
         if not (name.startswith("res/") and name.endswith(".xml")):
             continue
         if scanned >= _MAX_NSC_FILES or info.file_size > _MAX_NSC_BYTES:
+            if re.match(r"res/xml[^/]*/", name) and not skipped_candidate:
+                skipped_candidate = name
             continue
         scanned += 1
         try:
@@ -479,6 +527,18 @@ def _network_config_findings(archive: zipfile.ZipFile,
                 visit(child, in_debug)
 
         visit(root, False)
+    if skipped_candidate:
+        findings.append(Finding(
+            "AH080", "info",
+            "Scan incomplete: network config candidates skipped",
+            f"The network-security-config scan hit its cap "
+            f"({_MAX_NSC_FILES} files / "
+            f"{_MAX_NSC_BYTES // 1024} KiB each) before covering "
+            f"every res/xml candidate (first skipped: "
+            f"{skipped_candidate}), so a config may have been missed.",
+            skipped_candidate,
+            "Check res/xml network security configs manually.",
+        ))
     return findings
 
 
@@ -524,6 +584,103 @@ class _Budget:
         return allowed
 
 
+def _manifest_secret_findings(manifest) -> list[Finding]:
+    """AH050-AH055 over <meta-data> values.
+
+    The manifest is the one place SDK keys are *supposed* to live, so
+    severity follows what the name says the value is: a *_SECRET is a
+    high, a generic api_key is a medium, and a vendor appkey / maps
+    key — an identifier designed to ship — is a low that says
+    "restrict it", not "rotate it". Recognisable credential shapes
+    (AWS, GitHub, private keys...) are high under any name, except a
+    Google API key in a maps/geo slot, which is the designed-to-ship
+    case again. Evidence is redacted like every other secret rule.
+    """
+    findings: list[Finding] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in manifest.meta_data_entries:
+        name, value = entry["name"], entry["value"].strip()
+        if (name, value) in seen or len(value) < 12:
+            continue
+        seen.add((name, value))
+        # Resource refs, manifest placeholders and template values are
+        # not credentials sitting in the APK.
+        if value.startswith(("@", "?", "${")):
+            continue
+        if _PLACEHOLDER.match(value.encode("utf-8", errors="ignore")):
+            continue
+        evidence = f"meta-data {name}={_redact(value.encode())}"
+        shaped = None
+        for rule_id, label, pattern in _SECRET_PATTERNS[:5]:
+            match = pattern.search(value.encode("utf-8", errors="ignore"))
+            if match:
+                shaped = (rule_id, label, match.group(0))
+                break
+        if shaped:
+            rule_id, label, secret = shaped
+            if rule_id == "AH051" and _META_MAPS_KEY_NAME.search(name):
+                findings.append(Finding(
+                    rule_id, "low",
+                    f"Maps API key in manifest meta-data: {name}",
+                    "A Google/maps API key ships in the manifest by "
+                    "design, so this is not a leaked server secret — "
+                    "but an unrestricted key can be lifted and billed "
+                    "to you. Restrict it to this package + signing "
+                    "certificate in the vendor console.",
+                    f"meta-data {name}={_redact(secret)}",
+                    "Apply package/signature restrictions to the key.",
+                ))
+            else:
+                findings.append(Finding(
+                    rule_id, "high",
+                    f"Possible {label.lower()} in manifest meta-data: {name}",
+                    "A credential-shaped string is bundled in the "
+                    "manifest. Anything shipped in an APK is public — "
+                    "treat it as compromised. (Evidence is redacted.)",
+                    f"meta-data {name}={_redact(secret)}",
+                    "Rotate the credential and move secrets server-side.",
+                ))
+            continue
+        if not _META_TOKEN_VALUE.match(value):
+            continue  # a sentence, URL or channel name, not a key
+        if _META_SECRET_NAME.search(name):
+            findings.append(Finding(
+                "AH055", "high",
+                f"Possible hardcoded secret in manifest meta-data: {name}",
+                "A secret-named meta-data value ships inside the APK, "
+                "where anyone can extract it. (Evidence is redacted.)",
+                evidence,
+                "Rotate it and move the secret server-side; SDKs that "
+                "demand a client secret need a signing proxy.",
+            ))
+        elif _META_APPKEY_NAME.search(name) or _META_MAPS_KEY_NAME.search(name):
+            findings.append(Finding(
+                "AH055", "low",
+                f"SDK app key in manifest meta-data: {name}",
+                "Vendor app keys are identifiers designed to ship in "
+                "the APK, not server secrets — the risk is abuse of "
+                "an unrestricted key, not disclosure. Check the "
+                "vendor console restricts it to this package/signing "
+                "certificate. (Evidence is redacted.)",
+                evidence,
+                "Restrict the key to this package + signing certificate.",
+            ))
+        elif _META_API_KEY_NAME.search(name):
+            findings.append(Finding(
+                "AH055", "medium",
+                f"API key in manifest meta-data: {name}",
+                "An API key ships in the manifest. If it is a public "
+                "client identifier with package/signature "
+                "restrictions, that's fine; if it unlocks anything "
+                "server-side, anyone can extract and use it. "
+                "(Evidence is redacted.)",
+                evidence,
+                "Confirm it is a restricted client key, or move it "
+                "server-side and rotate.",
+            ))
+    return findings
+
+
 def _scan_stream(stream, name: str, *, scan_secrets: bool,
                  budget: _Budget, findings: list[Finding],
                  http_hosts: set[str], depth: int = 0) -> None:
@@ -536,7 +693,10 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
     while True:
         want = min(_CHUNK, _MAX_ENTRY_SCAN - scanned)
         if want <= 0:
-            budget.exhausted = True
+            # Only exhausted if there is actually more entry left; an
+            # entry that ends exactly at the cap was fully scanned.
+            if stream.read(1):
+                budget.exhausted = True
             break
         chunk = stream.read(want)
         if not chunk:
@@ -554,7 +714,10 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
             # Nested archive: one level, size-capped, same budget.
             if depth == 0 and chunk[:4] == b"PK\x03\x04" and \
                     name.lower().endswith((".zip", ".jar", ".apk")):
-                blob = chunk + stream.read(_MAX_NESTED_BYTES)
+                blob = chunk + stream.read(
+                    max(0, _MAX_NESTED_BYTES - len(chunk)))
+                if len(blob) >= _MAX_NESTED_BYTES and stream.read(1):
+                    budget.exhausted = True  # nested archive truncated
                 budget.take(max(0, len(blob) - len(chunk)))
                 try:
                     inner = zipfile.ZipFile(io.BytesIO(blob[:_MAX_NESTED_BYTES]))
@@ -587,23 +750,31 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
                 if key in found:
                     continue
                 for variant in variants:
-                    match = pattern.search(variant)
-                    if not match:
-                        continue
-                    secret = next((g for g in match.groups() if g),
-                                  match.group(0))
-                    if _PLACEHOLDER.match(secret):
-                        continue
-                    found.add(key)
-                    findings.append(Finding(
-                        rule_id, "high", f"Possible {label.lower()} in {name}",
-                        "A credential-shaped string is bundled in the APK. "
-                        "Anything shipped in an APK is public — treat it as "
-                        "compromised. (Evidence is redacted.)",
-                        f"{name}: {_redact(secret)}",
-                        "Rotate the credential and move secrets server-side.",
-                    ))
-                    break
+                    # Every match, not just the first: a placeholder
+                    # (YOUR_API_KEY, example-...) early in a file used
+                    # to mask a real credential later in the same file,
+                    # because the first match was checked, dismissed,
+                    # and the pattern never looked again.
+                    for match in pattern.finditer(variant):
+                        secret = next((g for g in match.groups() if g),
+                                      match.group(0))
+                        if _PLACEHOLDER.match(secret):
+                            continue
+                        found.add(key)
+                        findings.append(Finding(
+                            rule_id, "high",
+                            f"Possible {label.lower()} in {name}",
+                            "A credential-shaped string is bundled in the "
+                            "APK. Anything shipped in an APK is public — "
+                            "treat it as compromised. "
+                            "(Evidence is redacted.)",
+                            f"{name}: {_redact(secret)}",
+                            "Rotate the credential and move secrets "
+                            "server-side.",
+                        ))
+                        break
+                    if key in found:
+                        break
         if name.endswith(".dex") or "!classes" in name and name.endswith(".dex"):
             for variant in variants:
                 for match in _HTTP_RE.finditer(variant):
@@ -649,4 +820,21 @@ def _secret_findings(archive: zipfile.ZipFile,
                 f"({_MAX_TOTAL_SCAN // (1024 * 1024)} MiB total, "
                 f"{_MAX_ENTRY_SCAN // (1024 * 1024)} MiB per entry); "
                 "later entries were not scanned")
+        # A metadata note only shows up in JSON. Every other format
+        # (text/markdown/HTML/SARIF) silently presented a partial
+        # scan as a complete one, so exhaustion is a finding too —
+        # visible everywhere, counted in the score, and impossible
+        # to mistake for "clean".
+        findings.append(Finding(
+            "AH080", "medium",
+            "Scan incomplete: decompression budget exhausted",
+            f"The bundled-secrets/cleartext scan stopped early: "
+            f"{note}. Findings above are a floor, not the whole "
+            "picture — a clean-looking result here means 'not fully "
+            "scanned', not 'clean'.",
+            note,
+            "Inspect the unscanned entries separately (split APKs, "
+            "nested archives, oversized assets) before trusting "
+            "this result.",
+        ))
     return findings, note

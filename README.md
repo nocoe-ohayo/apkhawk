@@ -20,6 +20,8 @@ looks off.
 It's a first pass, not an audit. Think of it as the thing you run
 *before* deciding whether an APK deserves a proper look in jadx.
 
+![APKHawk scanning a sample APK in a terminal, listing findings by severity](docs/apkhawk-scan.png)
+
 ## Quick start
 
 ```bash
@@ -63,12 +65,12 @@ Yeah, that one earned its F.
 | Area | Examples |
 |---|---|
 | App flags | `debuggable`, `testOnly`, `allowBackup` (including the unset-defaults-to-true trap), `usesCleartextTraffic`, legacy external storage |
-| Exported components | activities/services/receivers exported without a permission, implicit export on old `targetSdk`, exported content providers, `grantUriPermissions` |
+| Exported components | activities/services/receivers exported without a signature-level permission (application-level `android:permission` counts as the guard, `enabled=false` components are skipped), implicit export on old `targetSdk`, exported content providers (read/write guards judged separately), `grantUriPermissions` on exported providers |
 | Permissions | special-access permissions (install packages, overlay…), BIND_* services (accessibility, device admin, notification listener — detected via the service's `android:permission`, since those signature permissions are never granted via `<uses-permission>`), dangerous-permission pile-ups, collect-and-exfiltrate combos like `READ_SMS + INTERNET` |
 | Custom permissions | `protectionLevel=normal` guarding your own stuff |
 | Network config | `cleartextTrafficPermitted=true`, trusting user-installed CAs |
 | Signing | debug certificate, v1-only (JAR) signing, no signing material |
-| Bundled secrets | AWS / Google / Slack / GitHub key shapes, private key blocks, hardcoded `api_key = "..."` — evidence is always redacted |
+| Bundled secrets | AWS / Google / Slack / GitHub key shapes, private key blocks, hardcoded `api_key = "..."`, and manifest `<meta-data>` keys — `*_SECRET` values are high, generic API keys medium, vendor appkeys / maps keys (designed to ship) low with a restrict-it note. Placeholders (`YOUR_API_KEY`, `example-...`) don't mask a real key later in the same file; evidence is always redacted |
 | Code strings | hardcoded `http://` hosts referenced from dex files |
 | Bundled SDKs (`--sdks`) | 56 Chinese SDK fingerprints via [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — package names, `.so` files, meta-data keys |
 | SDK levels | ancient `minSdk` / `targetSdk` and the legacy behaviours they keep alive |
@@ -84,6 +86,11 @@ A couple of deliberate choices, so the report stays signal-heavy:
 - Receivers that only listen for protected broadcasts (`BOOT_COMPLETED`
   and friends) aren't flagged for implicit export — only the system can
   send those.
+- `exported=false` + `grantUriPermissions=true` is the recommended
+  FileProvider setup, so it isn't flagged; the grant rule only fires
+  on exported providers.
+- If a scan hits its decompression budget, that's an `AH080` finding in
+  every output format — a partial scan never presents as a clean one.
 - Secret evidence is redacted to the first four characters. Your CI logs
   don't need the whole key.
 
@@ -278,8 +285,8 @@ MIT — see [LICENSE](LICENSE).
 
 ## nocoe's Android security toolbox
 
-- **MetaXray** (this repo) — zero-upload image metadata audit/scrub in the browser, re-audit 100→0
+- [MetaXray](https://github.com/nocoe-ohayo/metaxray) — zero-upload image metadata audit/scrub in the browser, re-audit 100→0
 - [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — Chinese Android SDK fingerprint database + detector CLI, 56 SDKs
-- **APKHawk** (this repo) — zero-dependency APK security scanner CLI, 30 rules, SARIF output
+- **APKHawk** (this repo) — zero-dependency APK security scanner CLI, 31 rules, SARIF output
 - [android-vuln-hunter-skills](https://github.com/nocoe-ohayo/android-vuln-hunter-skills) — 13 agent skills that audit APKs like an Android security researcher
 - [VulnTriage MCP](https://github.com/nocoe-ohayo/vulntriage-mcp) — deterministic vuln triage MCP tools: scoring / CVSS / dedupe / Jira drafts

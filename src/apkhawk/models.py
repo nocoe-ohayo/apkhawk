@@ -83,6 +83,10 @@ class Manifest:
     # android:name of every <meta-data> (application + component level);
     # SDK fingerprints key off these names.
     meta_data: list[str] = field(default_factory=list)
+    # name + string value of every <meta-data> that carries one.
+    # Kept out of to_dict(): values can be credentials, and reports
+    # must only ever show them redacted (see scanner AH050-AH055).
+    meta_data_entries: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
