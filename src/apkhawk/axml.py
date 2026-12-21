@@ -26,6 +26,15 @@ _CHUNK_CDATA = 0x0104
 _UTF8_FLAG = 0x100
 _NO_INDEX = 0xFFFFFFFF
 
+ANDROID_NS = "http://schemas.android.com/apk/res/android"
+
+# A manifest is small. These caps turn a crafted AXML (string_count
+# claiming billions, 100k nested elements) into a clean AxmlError
+# instead of a struct.error traceback or a memory blow-up.
+_MAX_STRINGS = 1_000_000
+_MAX_DEPTH = 512
+_MAX_ATTRS = 4096
+
 # Typed value data types we care about
 _TYPE_REFERENCE = 0x01
 _TYPE_ATTRIBUTE = 0x02
@@ -72,10 +81,14 @@ class AxmlError(ValueError):
 
 
 def _u16(data: bytes, off: int) -> int:
+    if off < 0 or off + 2 > len(data):
+        raise AxmlError("truncated binary XML")
     return struct.unpack_from("<H", data, off)[0]
 
 
 def _u32(data: bytes, off: int) -> int:
+    if off < 0 or off + 4 > len(data):
+        raise AxmlError("truncated binary XML")
     return struct.unpack_from("<I", data, off)[0]
 
 
@@ -83,10 +96,14 @@ def _parse_string_pool(data: bytes, off: int, header_size: int) -> list[str]:
     if off + 28 > len(data):
         raise AxmlError("truncated string pool")
     string_count = _u32(data, off + 8)
+    if string_count > _MAX_STRINGS:
+        raise AxmlError(f"implausible string pool size: {string_count}")
     flags = _u32(data, off + 16)
     strings_start = _u32(data, off + 20)
     utf8 = bool(flags & _UTF8_FLAG)
     offsets_at = off + header_size
+    if offsets_at + string_count * 4 > len(data):
+        raise AxmlError("string pool offsets run past end of file")
     strings: list[str] = []
     for i in range(string_count):
         rel = _u32(data, offsets_at + i * 4)
@@ -101,6 +118,8 @@ def _parse_string_pool(data: bytes, off: int, header_size: int) -> list[str]:
 def _read_utf8_string(data: bytes, pos: int) -> str:
     # Two length fields (utf16 length, then utf8 length), each 1 or 2 bytes.
     for _ in range(2):
+        if pos >= len(data):
+            return ""
         first = data[pos]
         pos += 2 if first & 0x80 else 1
     end = data.find(b"\x00", pos)
@@ -110,6 +129,8 @@ def _read_utf8_string(data: bytes, pos: int) -> str:
 
 
 def _read_utf16_string(data: bytes, pos: int) -> str:
+    if pos + 2 > len(data):
+        return ""
     length = _u16(data, pos)
     pos += 2
     if length & 0x8000:
@@ -151,8 +172,8 @@ def parse_binary_axml(data: bytes) -> ElementNode:
         chunk_type = _u16(data, off)
         header_size = _u16(data, off + 2)
         chunk_size = _u32(data, off + 4)
-        if chunk_size < 8 or off + chunk_size > len(data) + 8:
-            break
+        if chunk_size < 8 or header_size > chunk_size or off + chunk_size > len(data):
+            raise AxmlError("malformed chunk header in binary XML")
 
         if chunk_type == _CHUNK_STRING_POOL:
             strings = _parse_string_pool(data, off, header_size)
@@ -160,6 +181,8 @@ def parse_binary_axml(data: bytes) -> ElementNode:
             count = (chunk_size - header_size) // 4
             resource_map = [_u32(data, off + header_size + i * 4) for i in range(count)]
         elif chunk_type == _CHUNK_START_ELEMENT:
+            if len(stack) >= _MAX_DEPTH:
+                raise AxmlError("binary XML nested too deeply")
             node = _parse_start_element(data, off, strings, resource_map)
             if stack:
                 stack[-1].children.append(node)
@@ -174,7 +197,8 @@ def parse_binary_axml(data: bytes) -> ElementNode:
                 idx = _u32(data, off + 16)
                 if idx < len(strings):
                     stack[-1].text += strings[idx]
-        # namespace chunks carry nothing we need
+        # Namespace chunks need no bookkeeping: each attribute carries
+        # its namespace URI string index directly (see below).
         off += chunk_size
 
     if root is None:
@@ -192,12 +216,21 @@ def _parse_start_element(
     attr_count = _u16(data, off + 28)
     name = strings[name_index] if name_index < len(strings) else f"element_{name_index}"
 
+    if attr_count > _MAX_ATTRS:
+        raise AxmlError(f"implausible attribute count: {attr_count}")
     attrs: dict[str, object] = {}
     attrs_at = off + 16 + attr_start
     for i in range(attr_count):
         at = attrs_at + i * attr_size
         if at + 20 > len(data):
-            break
+            raise AxmlError("attribute runs past end of binary XML")
+        # Attribute layout: ns, name, rawValue, typedValue. The ns
+        # index points at the namespace URI string. Dropping it meant
+        # foo:debuggable="false" overwrote android:debuggable="true"
+        # (and a lone foo:debuggable=true false-positived). Only the
+        # android namespace (or none) gets the bare name checks look
+        # for; anything else stays qualified and inert.
+        ns_index = _u32(data, at)
         attr_name_index = _u32(data, at + 4)
         raw_index = _u32(data, at + 8)
         data_type = data[at + 15]
@@ -208,6 +241,10 @@ def _parse_start_element(
             attr_name = _ATTR_NAMES.get(resource_map[attr_name_index], f"attr_{attr_name_index}")
         else:
             attr_name = f"attr_{attr_name_index}"
+        if ns_index != _NO_INDEX:
+            uri = strings[ns_index] if ns_index < len(strings) else ""
+            if uri != ANDROID_NS:
+                attr_name = f"{{{uri}}}{attr_name}"
         attrs[attr_name] = _typed_value(data_type, value, strings, raw_index)
     return ElementNode(name=name, attrs=attrs)
 
@@ -216,21 +253,42 @@ def _strip_ns(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
+def _attr_key(key: str) -> str:
+    """Bare name only for android-namespace (or un-namespaced) attrs.
+    ET renders foo:debuggable as {foo-uri}debuggable; stripping every
+    namespace let it overwrite android:debuggable depending on order."""
+    if key.startswith("{"):
+        uri, _, local = key[1:].partition("}")
+        return local if uri == ANDROID_NS else key
+    return key
+
+
 def parse_plain_xml(data: bytes) -> ElementNode:
     try:
         root = ET.fromstring(data)
-    except ET.ParseError as exc:
+    except (ET.ParseError, ValueError, RecursionError) as exc:
         raise AxmlError(f"could not parse XML: {exc}") from exc
 
+    # Iterative conversion: deeply nested XML must hit our depth cap,
+    # not Python's recursion limit (RecursionError traceback, exit 1).
     def convert(el: ET.Element) -> ElementNode:
         return ElementNode(
             name=_strip_ns(el.tag),
-            attrs={_strip_ns(k): v for k, v in el.attrib.items()},
-            children=[convert(c) for c in el],
+            attrs={_attr_key(k): v for k, v in el.attrib.items()},
             text=(el.text or "").strip(),
         )
 
-    return convert(root)
+    root_node = convert(root)
+    stack: list[tuple[ET.Element, ElementNode, int]] = [(root, root_node, 0)]
+    while stack:
+        el, node, depth = stack.pop()
+        if depth > _MAX_DEPTH:
+            raise AxmlError("XML nested too deeply")
+        for child in el:
+            child_node = convert(child)
+            node.children.append(child_node)
+            stack.append((child, child_node, depth + 1))
+    return root_node
 
 
 def parse_xml_bytes(data: bytes) -> ElementNode:

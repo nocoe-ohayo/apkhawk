@@ -36,6 +36,10 @@ inputs:
     description: "Skip the bundled-credential scan"
     required: false
     default: "false"
+  baseline:
+    description: "Baseline file of known findings to suppress (from `apkhawk --write-baseline`); fail-on then only counts new findings"
+    required: false
+    default: ""
   upload-sarif:
     description: "Upload the SARIF report to GitHub code scanning (needs security-events: write; only applies when format=sarif; skipped on fork PRs, whose token cannot write security events)"
     required: false
@@ -78,24 +82,57 @@ runs:
         OUTPUT: ${{ inputs.output }}
         SDKS: ${{ inputs.sdks }}
         NO_SECRETS: ${{ inputs.no-secrets }}
+        UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        BASELINE: ${{ inputs.baseline }}
       run: |
         # Boolean/case inputs are strings here; normalize once so
         # `sdks: True`, `format: SARIF`, `fail-on: High` all work
-        # instead of silently doing nothing.
+        # instead of silently doing nothing. The normalized values go
+        # to step outputs because step `if:` conditions compare the
+        # raw inputs case-sensitively (`format: SARIF` used to scan
+        # fine and then silently skip the upload).
         truthy() { case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
           true|1|yes) return 0 ;; *) return 1 ;; esac; }
         FORMAT="$(printf '%s' "$FORMAT" | tr '[:upper:]' '[:lower:]')"
         MIN_SEVERITY="$(printf '%s' "$MIN_SEVERITY" | tr '[:upper:]' '[:lower:]')"
         FAIL_ON="$(printf '%s' "$FAIL_ON" | tr '[:upper:]' '[:lower:]')"
+        echo "format=$FORMAT" >> "$GITHUB_OUTPUT"
+        if truthy "$UPLOAD_SARIF"; then
+          echo "upload-sarif=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "upload-sarif=false" >> "$GITHUB_OUTPUT"
+        fi
+        # Never let `output` point at the APK itself (or a directory):
+        # the stale-report cleanup below would delete the thing being
+        # scanned. Compare canonical paths so symlinks count too.
+        apk_real="$(realpath -m -- "$APK_PATH")"
+        out_real="$(realpath -m -- "$OUTPUT")"
+        if [ "$apk_real" = "$out_real" ] || [ -d "$OUTPUT" ]; then
+          echo "::error::output ($OUTPUT) must not be the APK being scanned or a directory"
+          echo "exit-code=2" >> "$GITHUB_OUTPUT"
+          echo "report-exists=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ ! -f "$APK_PATH" ]; then
+          echo "::error::apk-path ($APK_PATH) is not a file"
+          echo "exit-code=2" >> "$GITHUB_OUTPUT"
+          echo "report-exists=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         # Delete any stale report first: if the scan errors (exit 2)
         # there must be no old SARIF left for the upload step to
         # publish as if it were fresh.
-        rm -f "$OUTPUT"
-        args=("$APK_PATH" --format "$FORMAT" --output "$OUTPUT"
-              --min-severity "$MIN_SEVERITY")
-        [ -n "$FAIL_ON" ] && args+=(--fail-on "$FAIL_ON")
+        rm -f -- "$OUTPUT"
+        # Options first, `--` before the target: an apk-path like
+        # `--version` must be treated as a filename, not parsed as a
+        # flag that exits 0 with no report and greens the pipeline.
+        args=(--format="$FORMAT" --output="$OUTPUT"
+              --min-severity="$MIN_SEVERITY")
+        [ -n "$FAIL_ON" ] && args+=(--fail-on="$FAIL_ON")
         truthy "$SDKS" && args+=(--sdks)
         truthy "$NO_SECRETS" && args+=(--no-secrets)
+        [ -n "$BASELINE" ] && args+=(--baseline="$BASELINE")
+        args+=(-- "$APK_PATH")
         set +e
         apkhawk "${args[@]}"
         code=$?
@@ -114,12 +151,12 @@ runs:
     # cannot write security events, so uploading there would turn
     # every fork PR red by default — skip with a notice instead.
     - name: Note SARIF upload skipped on fork PR
-      if: ${{ inputs.upload-sarif == 'true' && inputs.format == 'sarif' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true }}
+      if: ${{ steps.scan.outputs.upload-sarif == 'true' && steps.scan.outputs.format == 'sarif' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true }}
       shell: bash
       run: echo "::notice::Skipping SARIF upload on fork PR (token cannot write security events); findings are in the scan step output."
 
     - name: Upload SARIF to code scanning
-      if: ${{ inputs.upload-sarif == 'true' && inputs.format == 'sarif' && steps.scan.outputs.exit-code != '2' && steps.scan.outputs.report-exists == 'true' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true) }}
+      if: ${{ steps.scan.outputs.upload-sarif == 'true' && steps.scan.outputs.format == 'sarif' && steps.scan.outputs.exit-code != '2' && steps.scan.outputs.report-exists == 'true' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true) }}
       uses: github/codeql-action/upload-sarif@v3
       with:
         sarif_file: ${{ inputs.output }}

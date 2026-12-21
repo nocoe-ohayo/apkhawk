@@ -100,6 +100,30 @@ apkhawk app.apk --fail-on high       # exit 1 if anything high+ shows up
 apkhawk app.apk --no-secrets         # skip the credential scan
 ```
 
+### Diff & baseline
+
+What changed between two builds — permissions, components (incl.
+exported/permission changes), bundled SDKs, signing, score, and
+which findings are new:
+
+```bash
+apkhawk diff old.apk new.apk                       # text summary
+apkhawk diff old.apk new.apk --format markdown     # paste into the PR
+apkhawk diff old.apk new.apk --fail-on-new high    # exit 1 on new high+ findings
+```
+
+Adopting APKHawk on an app with known findings? Record them once as
+a baseline; later scans suppress exactly those (by fingerprint), so
+`--fail-on` only trips on *new* findings:
+
+```bash
+apkhawk app.apk --write-baseline baseline.json     # once, commit the file
+apkhawk app.apk --baseline baseline.json --fail-on high
+```
+
+A previous `--format json` report also works as a baseline file. The
+GitHub Action takes the same thing as its `baseline` input.
+
 `--fail-on` is the one you want in CI. There's a ready-made GitHub
 Action — it scans, uploads SARIF to code scanning, and only then fails
 the job if `--fail-on` tripped (uploading first matters: otherwise the
@@ -122,7 +146,8 @@ steps:
 
 Inputs: `apk-path` (required), `fail-on`, `min-severity`, `format`
 (default `sarif`), `output` (default `apkhawk.sarif`), `sdks`,
-`no-secrets`, `upload-sarif` (default `true`), `python-version`.
+`no-secrets`, `baseline`, `upload-sarif` (default `true`),
+`python-version`.
 Outputs: `report-file`, `exit-code`. With `sdks: true` the SDK
 inventory is included in the SARIF as `note`-level results, so it
 shows up in the Security tab alongside findings. On fork PRs the
@@ -228,10 +253,10 @@ manifest only references the config by resource id.
 
 - [ ] Resolve `resources.arsc` string references
 - [ ] `.aab` (protobuf manifest) support
-- [ ] Baseline/allowlist file for CI (`--baseline known-issues.json`)
+- [x] Baseline/allowlist file for CI (`--baseline known-issues.json`)
 - [ ] More rules: deep-link intent filters, `WebView` bridge hints from
       dex strings, `android:allowTaskReparenting`, tapjacking flags
-- [ ] Compare two APK versions and diff the findings
+- [x] Compare two APK versions and diff the findings (`apkhawk diff`)
 
 ## Development
 

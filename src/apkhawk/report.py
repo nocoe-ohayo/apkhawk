@@ -11,6 +11,33 @@ from .models import SEVERITIES, ScanResult
 _LEVEL = {"critical": "error", "high": "error", "medium": "warning",
           "low": "note", "info": "note"}
 
+import re as _re
+
+_ANSI_RE = _re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b.")
+_CONTROL_RE = _re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def clean(text) -> str:
+    """APK-derived strings are attacker-controlled. Flatten them for
+    text/markdown reports: no ANSI escapes, no control chars, no
+    embedded newlines that could forge extra report lines or CI
+    workflow commands (::error:: etc. only count at line start, and
+    a flattened value can no longer start a line)."""
+    out = _ANSI_RE.sub("", str(text))
+    out = _CONTROL_RE.sub(" ", out)
+    out = out.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    return _re.sub(r" {2,}", " ", out).strip()
+
+
+def md_cell(text) -> str:
+    """clean() + markdown table/inline escaping, so a component named
+    `x|![p](https://tracker)` can't split the table or embed a
+    tracking pixel in a PR comment."""
+    out = clean(text)
+    for ch in ("\\", "|", "`", "[", "]", "!", "<", ">"):
+        out = out.replace(ch, "\\" + ch)
+    return out
+
 
 def to_json(result: ScanResult) -> str:
     return json.dumps(result.to_dict(), indent=2, ensure_ascii=False)
@@ -20,9 +47,9 @@ def to_text(result: ScanResult) -> str:
     m = result.manifest
     counts = result.counts()
     lines = [
-        f"APKHawk scan: {result.target}",
-        f"  package : {m.package or '(unknown)'}"
-        f"  version {m.version_name or '?'} ({m.version_code or '?'})",
+        f"APKHawk scan: {clean(result.target)}",
+        f"  package : {clean(m.package) or '(unknown)'}"
+        f"  version {clean(m.version_name) or '?'} ({clean(m.version_code) or '?'})",
         f"  sdk     : min {m.min_sdk} / target {m.target_sdk}",
         f"  score   : {result.score}/100 ({result.grade})   "
         + "  ".join(f"{s}={counts[s]}" for s in reversed(SEVERITIES)),
@@ -31,13 +58,15 @@ def to_text(result: ScanResult) -> str:
     if not result.visible_findings:
         lines.append("No findings. Either it's clean, or it's very good at hiding.")
     for f in result.visible_findings:
-        lines.append(f"[{f.severity.upper():8}] {f.rule_id} {f.title}")
-        lines.append(f"           {f.detail}")
+        lines.append(f"[{f.severity.upper():8}] {f.rule_id} {clean(f.title)}")
+        lines.append(f"           {clean(f.detail)}")
         if f.evidence:
-            lines.append(f"           evidence: {f.evidence}")
+            lines.append(f"           evidence: {clean(f.evidence)}")
         if f.remediation:
-            lines.append(f"           fix: {f.remediation}")
+            lines.append(f"           fix: {clean(f.remediation)}")
         lines.append("")
+    if result.suppressed:
+        lines.append(f"({len(result.suppressed)} finding(s) suppressed by baseline)")
     if result.hidden_count:
         lines.append(f"({result.hidden_count} finding(s) below "
                      f"--min-severity {result.display_floor} hidden; "
@@ -50,12 +79,12 @@ def to_markdown(result: ScanResult) -> str:
     m = result.manifest
     counts = result.counts()
     lines = [
-        f"# APKHawk report — `{m.package or result.target}`",
+        f"# APKHawk report — `{clean(m.package or result.target).replace('`', '')}`",
         "",
         f"**Score:** {result.score}/100 ({result.grade}) · "
         + " · ".join(f"{s}: {counts[s]}" for s in reversed(SEVERITIES)),
         "",
-        f"- Version: {m.version_name or '?'} ({m.version_code or '?'})",
+        f"- Version: {md_cell(m.version_name) or '?'} ({md_cell(m.version_code) or '?'})",
         f"- SDK: min {m.min_sdk} / target {m.target_sdk}",
         f"- Permissions: {len(m.permissions)} · Components: {len(m.components)}",
         "",
@@ -63,10 +92,13 @@ def to_markdown(result: ScanResult) -> str:
         "|---|---|---|---|",
     ]
     for f in result.visible_findings:
-        evidence = f.evidence.replace("|", "\\|")
-        lines.append(f"| {f.severity} | {f.rule_id} | {f.title} | {evidence} |")
+        lines.append(f"| {f.severity} | {f.rule_id} | {md_cell(f.title)} "
+                     f"| {md_cell(f.evidence)} |")
     if not result.visible_findings:
         lines.append("| — | — | No findings | — |")
+    if result.suppressed:
+        lines.append("")
+        lines.append(f"_{len(result.suppressed)} finding(s) suppressed by baseline._")
     if result.hidden_count:
         lines.append("")
         lines.append(f"_{result.hidden_count} finding(s) below "
@@ -133,10 +165,11 @@ def to_sarif(result: ScanResult) -> str:
         results.append({
             "ruleId": f.rule_id,
             "level": _LEVEL[f.severity],
-            "message": {"text": f"{f.title}. {f.detail}"},
+            "message": {"text": _truncate(f"{clean(f.title)}. {clean(f.detail)}", 1000)},
             "locations": location(),
             "partialFingerprints": {"apkhawk/v1": fingerprint},
-            "properties": {"severity": f.severity, "evidence": f.evidence},
+            "properties": {"severity": f.severity,
+                           "evidence": _truncate(clean(f.evidence), 1000)},
         })
     # --sdks inventory belongs in SARIF too: the Action's default
     # format is sarif, so leaving SDKs out made `sdks: true` a
@@ -197,11 +230,11 @@ def _sdk_lines_text(result: ScanResult) -> list[str]:
     for sdk in result.sdks:
         name = sdk["name_zh"] or sdk["name_en"]
         lines.append(
-            f"  - {name} ({sdk['name_en']}) · {sdk['vendor']} · "
-            f"{sdk['category']} · confidence {sdk['confidence']}")
-        lines.append(f"      evidence: {', '.join(sdk['evidence'])}")
+            f"  - {clean(name)} ({clean(sdk['name_en'])}) · {clean(sdk['vendor'])} · "
+            f"{clean(sdk['category'])} · confidence {clean(sdk['confidence'])}")
+        lines.append(f"      evidence: {clean(', '.join(sdk['evidence']))}")
         if sdk["data_types"]:
-            lines.append(f"      data: {', '.join(sdk['data_types'])}")
+            lines.append(f"      data: {clean(', '.join(sdk['data_types']))}")
     lines.append("  Fingerprints: https://github.com/nocoe-ohayo/cn-sdk-atlas"
                  " — verify before compliance declarations.")
     return lines
@@ -217,11 +250,11 @@ def _sdk_lines_markdown(result: ScanResult) -> list[str]:
              "| SDK | Vendor | Category | Confidence | Evidence | Data types |",
              "|---|---|---|---|---|---|"]
     for sdk in result.sdks:
-        name = f"{sdk['name_zh']} ({sdk['name_en']})".replace("|", "\\|")
+        name = md_cell(f"{sdk['name_zh']} ({sdk['name_en']})")
         lines.append(
-            f"| {name} | {sdk['vendor']} | {sdk['category']} | "
-            f"{sdk['confidence']} | {', '.join(sdk['evidence'])} | "
-            f"{', '.join(sdk['data_types'])} |")
+            f"| {name} | {md_cell(sdk['vendor'])} | {md_cell(sdk['category'])} | "
+            f"{md_cell(sdk['confidence'])} | {md_cell(', '.join(sdk['evidence']))} | "
+            f"{md_cell(', '.join(sdk['data_types']))} |")
     lines.append("")
     return lines
 

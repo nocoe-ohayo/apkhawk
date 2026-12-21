@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 
 from . import __version__
 from .axml import AxmlError
+from .diff import (apply_baseline, baseline_document, diff_results,
+                   diff_to_json, diff_to_markdown, diff_to_text,
+                   load_baseline)
 from .models import SEVERITIES, SEVERITY_RANK
 from .report import to_html, to_json, to_markdown, to_sarif, to_text
 from .scanner import scan_path
@@ -17,13 +21,25 @@ _FORMATTERS = {
     "html": to_html,
 }
 
+_DIFF_FORMATTERS = {
+    "text": diff_to_text,
+    "json": diff_to_json,
+    "markdown": diff_to_markdown,
+}
+
+# Malformed input must exit 2 (scan error), never traceback with
+# exit 1 — CI reads 1 as "--fail-on tripped".
+_SCAN_ERRORS = (FileNotFoundError, ValueError, AxmlError, OSError,
+                RuntimeError, EOFError, NotImplementedError, RecursionError)
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="apkhawk",
         description="Static security scan for Android APKs and manifests. "
                     "No decompiler, no Java, no network — just the manifest, "
-                    "the signing block, and a suspicious eye.",
+                    "the signing block, and a suspicious eye. "
+                    "Subcommands: `apkhawk diff OLD NEW` compares two builds.",
     )
     parser.add_argument("target", help="path to an .apk (or a plain/binary AndroidManifest.xml)")
     # type=str.lower everywhere a choice is taken: `--format SARIF`
@@ -48,40 +64,114 @@ def build_parser() -> argparse.ArgumentParser:
                              "(cn-sdk-atlas data; uses an installed "
                              "cn-sdk-atlas if present, else the embedded "
                              "snapshot)")
+    parser.add_argument("--baseline", metavar="FILE",
+                        help="suppress findings recorded in this baseline "
+                             "file (or a previous --format json report); "
+                             "score and --fail-on then only count new findings")
+    parser.add_argument("--write-baseline", metavar="FILE",
+                        help="write current findings as a baseline file "
+                             "for later --baseline runs")
     parser.add_argument("--version", action="version", version=f"apkhawk {__version__}")
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_diff_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="apkhawk diff",
+        description="Compare two APKs/manifests: permissions, components, "
+                    "bundled SDKs, signing, score and new findings.",
+    )
+    parser.add_argument("old", help="path to the old .apk / manifest")
+    parser.add_argument("new", help="path to the new .apk / manifest")
+    parser.add_argument("-f", "--format", type=str.lower,
+                        choices=sorted(_DIFF_FORMATTERS), default="text",
+                        help="report format (default: text)")
+    parser.add_argument("-o", "--output", help="write the report to this file instead of stdout")
+    parser.add_argument("--fail-on-new", type=str.lower, choices=SEVERITIES,
+                        metavar="SEVERITY",
+                        help="exit 1 if the new build introduces a finding "
+                             "at least this severe")
+    parser.add_argument("--no-secrets", action="store_true",
+                        help="skip the bundled-credential scan")
+    parser.add_argument("--no-sdks", action="store_true",
+                        help="skip Chinese SDK fingerprinting (on by default for diff)")
+    return parser
+
+
+def _emit(report: str, output: str | None) -> int | None:
+    """Write report; return an exit code on failure, None on success."""
+    try:
+        if output:
+            with open(output, "w", encoding="utf-8") as fh:
+                fh.write(report if report.endswith("\n") else report + "\n")
+        else:
+            print(report, end="" if report.endswith("\n") else "\n")
+    except BrokenPipeError:
+        return 0
+    except OSError as exc:
+        print(f"apkhawk: cannot write report: {exc}", file=sys.stderr)
+        return 2
+    return None
+
+
+def _scan_main(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
     try:
         result = scan_path(args.target, scan_secrets=not args.no_secrets,
                            include_sdks=args.sdks)
-    except (FileNotFoundError, ValueError, AxmlError) as exc:
+        if args.write_baseline:
+            with open(args.write_baseline, "w", encoding="utf-8") as fh:
+                json.dump(baseline_document(result), fh, indent=2,
+                          ensure_ascii=False)
+                fh.write("\n")
+        if args.baseline:
+            with open(args.baseline, encoding="utf-8") as fh:
+                apply_baseline(result, load_baseline(fh.read()))
+    except _SCAN_ERRORS as exc:
         print(f"apkhawk: {exc}", file=sys.stderr)
         return 2
 
     result.display_floor = args.min_severity
-
-    report = _FORMATTERS[args.format](result)
-    try:
-        if args.output:
-            with open(args.output, "w", encoding="utf-8") as fh:
-                fh.write(report if report.endswith("\n") else report + "\n")
-        else:
-            print(report, end="" if report.endswith("\n") else "\n")
-    except OSError as exc:
-        # Exit 2 (scan/IO error), not a traceback with exit 1 — CI
-        # reads 1 as "--fail-on tripped" and would blame findings
-        # for what is actually an unwritable output path.
-        print(f"apkhawk: cannot write report: {exc}", file=sys.stderr)
-        return 2
+    failure = _emit(_FORMATTERS[args.format](result), args.output)
+    if failure is not None:
+        return failure
 
     if args.fail_on:
         threshold = SEVERITY_RANK[args.fail_on]
         if any(SEVERITY_RANK[f.severity] >= threshold for f in result.findings):
             return 1
     return 0
+
+
+def _diff_main(argv: list[str]) -> int:
+    args = build_diff_parser().parse_args(argv)
+    try:
+        old = scan_path(args.old, scan_secrets=not args.no_secrets,
+                        include_sdks=not args.no_sdks)
+        new = scan_path(args.new, scan_secrets=not args.no_secrets,
+                        include_sdks=not args.no_sdks)
+    except _SCAN_ERRORS as exc:
+        print(f"apkhawk: {exc}", file=sys.stderr)
+        return 2
+    diff = diff_results(old, new)
+    failure = _emit(_DIFF_FORMATTERS[args.format](diff), args.output)
+    if failure is not None:
+        return failure
+    if args.fail_on_new:
+        threshold = SEVERITY_RANK[args.fail_on_new]
+        if any(SEVERITY_RANK[f["severity"]] >= threshold
+               for f in diff["findings"]["added"]):
+            return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "diff":
+        return _diff_main(argv[1:])
+    if argv and argv[0] == "scan":
+        argv = argv[1:]
+    return _scan_main(argv)
 
 
 if __name__ == "__main__":

@@ -53,6 +53,9 @@ class Component:
     actions: list[str] = field(default_factory=list)
     categories: list[str] = field(default_factory=list)
     has_intent_filter: bool = False
+    # <data android:scheme=...> values from intent-filters; a LAUNCHER
+    # activity that also answers deep links is not just a launcher.
+    data_schemes: list[str] = field(default_factory=list)
 
     @property
     def exported_attr(self) -> bool | None:
@@ -120,6 +123,10 @@ class ScanResult:
     # Populated only with --sdks (cn-sdk-atlas fingerprints).
     sdks: list[dict[str, Any]] = field(default_factory=list)
     sdk_source: str = ""
+    # Findings suppressed by a baseline file. They are removed from
+    # `findings` (so score / --fail-on reflect only new stuff) but kept
+    # here so reports can say how many were waved through.
+    suppressed: list[Finding] = field(default_factory=list)
 
     @property
     def visible_findings(self) -> list[Finding]:
@@ -156,6 +163,7 @@ class ScanResult:
             "metadata": self.metadata,
             "findings": [f.to_dict() for f in self.visible_findings],
             "hidden_findings": self.hidden_count,
+            "baseline_suppressed": len(self.suppressed),
             "sdks": list(self.sdks),
             "sdk_source": self.sdk_source,
         }

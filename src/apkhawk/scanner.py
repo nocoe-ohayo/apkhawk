@@ -1,12 +1,19 @@
 """Top-level scanning: open the APK (it's just a zip), parse the manifest,
 run the checks, then look at the bits around the manifest — network
-security config, signing, bundled secrets."""
+security config, signing, bundled secrets.
+
+The APK is untrusted input, so every decompression path here is
+budgeted: a 200 KiB zip must not turn into gigabytes of RAM in CI.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import io
 import re
+import struct
 import zipfile
+import zlib
 from pathlib import Path
 
 from .axml import AxmlError, parse_xml_bytes
@@ -14,11 +21,35 @@ from .checks import run_manifest_checks
 from .manifest import manifest_from_tree
 from .models import Finding, ScanResult, as_bool
 
-_MAX_ENTRY_SCAN = 24 * 1024 * 1024  # don't regex a 200 MB asset, thanks
-_SKIP_SUFFIXES = (
-    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp3", ".mp4", ".ogg",
-    ".ttf", ".otf", ".woff", ".woff2", ".so", ".arsc",
-)
+# Decompression budgets. Per-entry caps alone don't stop a zip bomb
+# made of many medium entries, so the secrets/NSC scans also share a
+# running total and stop (loudly, via metadata) when it's spent.
+_MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+_MAX_NSC_BYTES = 1024 * 1024
+_MAX_NSC_FILES = 64
+_MAX_SIGNING_FILE_BYTES = 4 * 1024 * 1024
+_MAX_ENTRY_SCAN = 64 * 1024 * 1024       # per entry, streamed
+_MAX_TOTAL_SCAN = 256 * 1024 * 1024      # all entries, secrets+http
+_MAX_ENTRIES = 100_000
+_MAX_NESTED_BYTES = 8 * 1024 * 1024      # nested zip/jar/apk entry
+_CHUNK = 1024 * 1024
+_OVERLAP = 8192  # regex matches straddling a chunk boundary
+
+# Media we skip only when the magic bytes agree with the suffix —
+# a secret renamed to .png is exactly the trick this defeats.
+_MEDIA_MAGIC: list[tuple[tuple[str, ...], tuple[bytes, ...]]] = [
+    ((".png",), (b"\x89PNG\r\n\x1a\n",)),
+    ((".jpg", ".jpeg"), (b"\xff\xd8\xff",)),
+    ((".gif",), (b"GIF87a", b"GIF89a")),
+    ((".webp",), (b"RIFF",)),
+    ((".mp3",), (b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")),
+    ((".ogg",), (b"OggS",)),
+    ((".ttf",), (b"\x00\x01\x00\x00", b"true")),
+    ((".otf",), (b"OTTO",)),
+    ((".woff",), (b"wOFF",)),
+    ((".woff2",), (b"wOF2",)),
+    ((".mp4",), (b"ftyp",)),  # at offset 4, handled below
+]
 
 _SECRET_PATTERNS: list[tuple[str, str, re.Pattern[bytes]]] = [
     ("AH050", "AWS access key id", re.compile(rb"AKIA[0-9A-Z]{16}")),
@@ -29,15 +60,38 @@ _SECRET_PATTERNS: list[tuple[str, str, re.Pattern[bytes]]] = [
     (
         "AH055",
         "Hardcoded credential assignment",
+        # Covers key="v", "key": "v" (JSON), key=v (properties),
+        # key: v (YAML-ish). Value quoted or bare token.
         re.compile(
-            rb"(?i)(?:api[_-]?key|secret|passwd|password)\s*[:=]\s*[\"']"
-            rb"([A-Za-z0-9_\-]{12,})[\"']"
+            rb"(?i)[\"']?(?:api[_-]?key|secret|passwd|password|access[_-]?token)"
+            rb"[\"']?\s*[:=]\s*(?:[\"']([A-Za-z0-9_\-/+=]{12,})[\"']"
+            rb"|([A-Za-z0-9_\-/+=]{12,}))"
+        ),
+    ),
+    (
+        "AH055",
+        "Hardcoded credential element",
+        # <api_key>value</api_key> / <string name="api_key">value</string>
+        re.compile(
+            rb"(?i)<[^>]*(?:api[_-]?key|secret|password|passwd)[^>]*>"
+            rb"\s*([A-Za-z0-9_\-/+=]{12,})\s*<"
         ),
     ),
 ]
 
-_HTTP_RE = re.compile(rb"http://([A-Za-z0-9.\-]+\.[A-Za-z]{2,})")
-_HTTP_IGNORE = {"schemas.android.com", "www.w3.org", "ns.adobe.com"}
+_PLACEHOLDER = re.compile(
+    rb"(?i)^(example|sample|test|demo|changeme|placeholder|your[_-]|"
+    rb"xxxx|0000|1234|abcdef|redacted|null|none|true|false|todo)")
+
+# http:// endpoints: hostnames, IPv4, localhost, any case, optional port.
+_HTTP_RE = re.compile(
+    rb"(?i)http://((?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,}"
+    rb"|(?:\d{1,3}\.){3}\d{1,3}|localhost)(?::\d{1,5})?")
+_HTTP_IGNORE = {"schemas.android.com", "www.w3.org", "ns.adobe.com",
+                "schemas.microsoft.com", "java.sun.com"}
+
+_ZIP_ERRORS = (zipfile.BadZipFile, RuntimeError, NotImplementedError,
+               EOFError, zlib.error, OSError)
 
 
 def _redact(raw: bytes) -> str:
@@ -63,6 +117,9 @@ def scan_path(path: str | Path, *, scan_secrets: bool = True,
                          include_sdks=include_sdks)
     # Anything else is treated as a manifest (plain or binary XML),
     # which is handy for apktool output.
+    if path.stat().st_size > _MAX_MANIFEST_BYTES:
+        raise ValueError(f"{path} is too large to be a manifest "
+                         f"(> {_MAX_MANIFEST_BYTES // (1024 * 1024)} MiB)")
     blob = path.read_bytes()
     root = parse_xml_bytes(blob)
     manifest = manifest_from_tree(root)
@@ -87,66 +144,251 @@ def _sort(result: ScanResult) -> None:
     result.findings.sort(key=lambda f: (-SEVERITY_RANK[f.severity], f.rule_id, f.title))
 
 
+def _read_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo,
+                  limit: int) -> bytes:
+    """Decompress one entry, refusing anything over `limit` — checked
+    against the declared size first and again while streaming, since
+    the header can lie."""
+    if info.file_size > limit:
+        raise ValueError(
+            f"entry {info.filename} decompresses to {info.file_size} "
+            f"bytes (limit {limit})")
+    out = bytearray()
+    with archive.open(info) as fh:
+        while True:
+            chunk = fh.read(min(_CHUNK, limit + 1 - len(out)))
+            if not chunk:
+                break
+            out += chunk
+            if len(out) > limit:
+                raise ValueError(f"entry {info.filename} exceeds {limit} bytes")
+    return bytes(out)
+
+
 def _scan_apk(path: Path, *, scan_secrets: bool,
               include_sdks: bool = False) -> ScanResult:
-    data = path.read_bytes()
     try:
         archive = zipfile.ZipFile(path)
-    except zipfile.BadZipFile as exc:
+    except _ZIP_ERRORS as exc:
         raise ValueError(f"{path} is not a zip/APK: {exc}") from exc
 
-    names = archive.namelist()
-    if "AndroidManifest.xml" not in names:
-        raise ValueError("APK has no AndroidManifest.xml at its root")
+    with archive:
+        infos = archive.infolist()
+        if len(infos) > _MAX_ENTRIES:
+            raise ValueError(f"APK has {len(infos)} entries "
+                             f"(limit {_MAX_ENTRIES}); refusing to scan")
+        # Duplicate names: the installer/zip readers disagree on which
+        # copy wins, but scanning every copy is a decompression
+        # multiplier. Keep the last, like Python's own name lookup.
+        by_name: dict[str, zipfile.ZipInfo] = {}
+        for info in infos:
+            by_name[info.filename] = info
+        names = list(by_name)
 
-    manifest = manifest_from_tree(parse_xml_bytes(archive.read("AndroidManifest.xml")))
-    result = ScanResult(target=str(path), manifest=manifest)
-    result.findings = run_manifest_checks(manifest)
+        manifest_info = by_name.get("AndroidManifest.xml")
+        if manifest_info is None:
+            raise ValueError("APK has no AndroidManifest.xml at its root")
+        try:
+            manifest_blob = _read_bounded(archive, manifest_info,
+                                          _MAX_MANIFEST_BYTES)
+        except _ZIP_ERRORS as exc:
+            raise ValueError(f"cannot read AndroidManifest.xml: {exc}") from exc
+        manifest = manifest_from_tree(parse_xml_bytes(manifest_blob))
+        result = ScanResult(target=str(path), manifest=manifest)
+        result.findings = run_manifest_checks(manifest)
 
-    dex = [n for n in names if re.fullmatch(r"classes\d*\.dex", n)]
-    native: dict[str, list[str]] = {}
-    for name in names:
-        match = re.fullmatch(r"lib/([^/]+)/([^/]+\.so)", name)
-        if match:
-            native.setdefault(match.group(1), []).append(match.group(2))
+        dex = [n for n in names if re.fullmatch(r"classes\d*\.dex", n)]
+        native: dict[str, list[str]] = {}
+        for name in names:
+            match = re.fullmatch(r"lib/([^/]+)/([^/]+\.so)", name)
+            if match:
+                native.setdefault(match.group(1), []).append(match.group(2))
 
-    result.metadata = {
-        "kind": "apk",
-        "size_bytes": len(data),
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "entries": len(names),
-        "dex_files": dex,
-        "native_libraries": native,
-        "signing": _signing_info(data, names, archive),
-    }
+        sha = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(_CHUNK), b""):
+                sha.update(chunk)
 
-    result.findings.extend(_network_config_findings(archive, names))
-    result.findings.extend(_signing_findings(result.metadata["signing"]))
-    if scan_secrets:
-        result.findings.extend(_secret_findings(archive, names))
-    if include_sdks:
-        from .sdks import detect_sdks_in_apk
+        result.metadata = {
+            "kind": "apk",
+            "size_bytes": path.stat().st_size,
+            "sha256": sha.hexdigest(),
+            "entries": len(names),
+            "dex_files": dex,
+            "native_libraries": native,
+            "signing": _signing_info(path, by_name, archive),
+        }
 
-        matches, source = detect_sdks_in_apk(path)
-        result.sdks = [m.to_dict() for m in matches]
-        result.sdk_source = source
+        result.findings.extend(_network_config_findings(archive, by_name))
+        result.findings.extend(_signing_findings(result.metadata["signing"]))
+        # AH056 (http endpoints) runs even with --no-secrets; that flag
+        # is about credential-shaped strings, not cleartext hosts.
+        secret_findings, budget_note = _secret_findings(
+            archive, by_name, scan_secrets=scan_secrets)
+        result.findings.extend(secret_findings)
+        if budget_note:
+            result.metadata["scan_budget"] = budget_note
+        if include_sdks:
+            from .sdks import detect_sdks_in_apk
+
+            matches, source = detect_sdks_in_apk(path)
+            result.sdks = [m.to_dict() for m in matches]
+            result.sdk_source = source
     _sort(result)
     return result
 
 
-def _signing_info(data: bytes, names: list[str], archive: zipfile.ZipFile) -> dict:
-    v1 = [n for n in names if re.fullmatch(r"META-INF/[^/]+\.(RSA|DSA|EC)", n)]
+# ---- signing -------------------------------------------------------------
+# Parse the real APK Signing Block instead of searching the whole file
+# for its magic string: "APK Sig Block 42" inside an asset used to
+# count as v2 signing. Layout: [pairs][size u64][magic 16B] sitting
+# immediately before the zip central directory, whose offset comes
+# from the End Of Central Directory record.
+
+_SIG_MAGIC = b"APK Sig Block 42"
+_SIG_SCHEMES = {
+    0x7109871A: "v2",
+    0xF05368C0: "v3",
+    0x1B93AD61: "v3.1",
+    0x42726577: "v4",
+}
+
+
+def _central_directory_offset(fh, file_size: int) -> int | None:
+    tail_len = min(file_size, 22 + 65536)
+    fh.seek(file_size - tail_len)
+    tail = fh.read(tail_len)
+    # EOCD is the last record; scan backwards for its signature and
+    # validate the comment length so a signature inside a comment or
+    # file data doesn't win.
+    for i in range(len(tail) - 22, -1, -1):
+        if tail[i:i + 4] != b"PK\x05\x06":
+            continue
+        comment_len = struct.unpack_from("<H", tail, i + 20)[0]
+        if i + 22 + comment_len != len(tail):
+            continue
+        cd_size, cd_offset = struct.unpack_from("<II", tail, i + 12)
+        if cd_offset != 0xFFFFFFFF and cd_size != 0xFFFFFFFF:
+            return cd_offset
+        # Zip64: locator sits right before the EOCD.
+        loc = i - 20
+        if loc < 0 or tail[loc:loc + 4] != b"PK\x06\x07":
+            return None
+        zip64_off = struct.unpack_from("<Q", tail, loc + 8)[0]
+        fh.seek(zip64_off)
+        record = fh.read(56)
+        if len(record) < 56 or record[:4] != b"PK\x06\x06":
+            return None
+        return struct.unpack_from("<Q", record, 40)[0]
+    return None
+
+
+def _signing_block_pairs(path: Path) -> dict[int, bytes]:
+    """id -> value for each pair in a structurally valid signing
+    block, {} if there isn't one. Never raises on malformed input."""
+    try:
+        file_size = path.stat().st_size
+        with open(path, "rb") as fh:
+            cd_offset = _central_directory_offset(fh, file_size)
+            if cd_offset is None or cd_offset < 32 or cd_offset > file_size:
+                return {}
+            fh.seek(cd_offset - 24)
+            footer = fh.read(24)
+            if len(footer) < 24 or footer[8:] != _SIG_MAGIC:
+                return {}
+            block_size = struct.unpack_from("<Q", footer, 0)[0]
+            # block_size counts everything after the leading size field.
+            block_start = cd_offset - (block_size + 8)
+            if block_size < 24 or block_start < 0:
+                return {}
+            fh.seek(block_start)
+            header = fh.read(8)
+            if len(header) < 8 or struct.unpack("<Q", header)[0] != block_size:
+                return {}
+            pairs_end = cd_offset - 24
+            pairs: dict[int, bytes] = {}
+            pos = block_start + 8
+            while pos + 12 <= pairs_end:
+                fh.seek(pos)
+                head = fh.read(12)
+                if len(head) < 12:
+                    return {}
+                pair_len = struct.unpack_from("<Q", head, 0)[0]
+                pair_id = struct.unpack_from("<I", head, 8)[0]
+                if pair_len < 4 or pos + 8 + pair_len > pairs_end:
+                    return {}
+                # Cap what we pull into memory; scheme values we parse
+                # (certificates) are far below this.
+                value = fh.read(min(pair_len - 4, 16 * 1024 * 1024))
+                pairs.setdefault(pair_id, value)
+                pos += 8 + pair_len
+            return pairs if pos == pairs_end else {}
+    except (OSError, struct.error):
+        return {}
+
+
+def _certs_contain_debug(value: bytes) -> bool:
+    """Walk v2/v3 signer structure to the X.509 certificates and look
+    for the debug cert there — not just anywhere in the block.
+    signer: len-prefixed sequence of signers; each signer starts with
+    len-prefixed signed data; signed data = digests, certificates,
+    attributes (each len-prefixed). Best effort, fully bounds-checked."""
+    def u32(buf: bytes, off: int) -> int:
+        return struct.unpack_from("<I", buf, off)[0] if off + 4 <= len(buf) else -1
+
+    def section(buf: bytes, off: int) -> tuple[bytes, int] | None:
+        n = u32(buf, off)
+        if n < 0 or off + 4 + n > len(buf):
+            return None
+        return buf[off + 4:off + 4 + n], off + 4 + n
+
+    pos = 0
+    while pos < len(value):
+        signer = section(value, pos)
+        if signer is None:
+            return False
+        signer_bytes, pos = signer
+        signed = section(signer_bytes, 0)
+        if signed is None:
+            continue
+        signed_data, _ = signed
+        digests = section(signed_data, 0)
+        if digests is None:
+            continue
+        certs = section(signed_data, digests[1])
+        if certs is None:
+            continue
+        cert_blob, cpos = certs[0], 0
+        while cpos < len(cert_blob):
+            cert = section(cert_blob, cpos)
+            if cert is None:
+                break
+            if b"Android Debug" in cert[0]:
+                return True
+            cpos = cert[1]
+    return False
+
+
+def _signing_info(path: Path, by_name: dict[str, zipfile.ZipInfo],
+                  archive: zipfile.ZipFile) -> dict:
+    v1 = [n for n in by_name
+          if re.fullmatch(r"META-INF/[^/]+\.(RSA|DSA|EC)", n, re.IGNORECASE)]
     debug = False
     for name in v1:
         try:
-            if b"Android Debug" in archive.read(name):
+            if b"Android Debug" in _read_bounded(
+                    archive, by_name[name], _MAX_SIGNING_FILE_BYTES):
                 debug = True
-        except (KeyError, zipfile.BadZipFile):
+        except (ValueError, *_ZIP_ERRORS):
             pass
+    pairs = _signing_block_pairs(path)
+    schemes = sorted({_SIG_SCHEMES[i] for i in pairs if i in _SIG_SCHEMES})
+    if not debug:
+        debug = any(_certs_contain_debug(pairs[i])
+                    for i in pairs if i in _SIG_SCHEMES)
     return {
-        # The v2/v3 signing block sits before the central directory and
-        # ends with this magic; presence is all we claim, we don't verify.
-        "v2_or_newer_block": b"APK Sig Block 42" in data,
+        "v2_or_newer_block": bool(schemes),
+        "schemes": schemes,
         "v1_signature_files": v1,
         "debug_certificate": debug,
     }
@@ -159,7 +401,8 @@ def _signing_findings(signing: dict) -> list[Finding]:
             "AH060", "high", "Signed with a debug certificate",
             "The signing certificate says 'Android Debug'. Anyone can "
             "produce updates signed with the same well-known debug key.",
-            ", ".join(signing["v1_signature_files"]),
+            ", ".join(signing["v1_signature_files"])
+            or "APK signing block certificate",
             "Sign release builds with your own keystore.",
         ))
     if not signing["v2_or_newer_block"] and signing["v1_signature_files"]:
@@ -180,17 +423,22 @@ def _signing_findings(signing: dict) -> list[Finding]:
     return findings
 
 
-def _network_config_findings(archive: zipfile.ZipFile, names: list[str]) -> list[Finding]:
+def _network_config_findings(archive: zipfile.ZipFile,
+                             by_name: dict[str, zipfile.ZipInfo]) -> list[Finding]:
     """The manifest only references the config by resource id, so instead
     of resolving resources.arsc we just scan res/xml/*.xml for a
     <network-security-config> root. Good enough, and honest about it."""
     findings: list[Finding] = []
-    for name in names:
+    scanned = 0
+    for name, info in by_name.items():
         if not (name.startswith("res/") and name.endswith(".xml")):
             continue
+        if scanned >= _MAX_NSC_FILES or info.file_size > _MAX_NSC_BYTES:
+            continue
+        scanned += 1
         try:
-            root = parse_xml_bytes(archive.read(name))
-        except (AxmlError, KeyError, zipfile.BadZipFile):
+            root = parse_xml_bytes(_read_bounded(archive, info, _MAX_NSC_BYTES))
+        except (AxmlError, ValueError, *_ZIP_ERRORS):
             continue
         if root.name != "network-security-config":
             continue
@@ -234,36 +482,157 @@ def _network_config_findings(archive: zipfile.ZipFile, names: list[str]) -> list
     return findings
 
 
-def _secret_findings(archive: zipfile.ZipFile, names: list[str]) -> list[Finding]:
+# ---- secrets / cleartext hosts -------------------------------------------
+
+def _looks_like_media(name: str, head: bytes) -> bool:
+    lower = name.lower()
+    for suffixes, magics in _MEDIA_MAGIC:
+        if lower.endswith(suffixes):
+            if suffixes == (".mp4",):
+                return head[4:8] == b"ftyp"
+            if suffixes == (".webp",):
+                return head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+            return any(head.startswith(m) for m in magics)
+    return False
+
+
+def _utf16_variants(blob: bytes) -> bytes:
+    """If the chunk looks UTF-16 (lots of NULs), return a UTF-8
+    rendering so the same patterns apply; else b''."""
+    if len(blob) < 32 or blob.count(0) < len(blob) // 8:
+        return b""
+    for encoding in ("utf-16-le", "utf-16-be"):
+        try:
+            text = blob.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if text.isprintable() or "\n" in text:
+            return text.encode("utf-8", errors="ignore")
+    return b""
+
+
+class _Budget:
+    def __init__(self, total: int):
+        self.remaining = total
+        self.exhausted = False
+
+    def take(self, n: int) -> int:
+        allowed = max(0, min(n, self.remaining))
+        self.remaining -= allowed
+        if allowed < n:
+            self.exhausted = True
+        return allowed
+
+
+def _scan_stream(stream, name: str, *, scan_secrets: bool,
+                 budget: _Budget, findings: list[Finding],
+                 http_hosts: set[str], depth: int = 0) -> None:
+    """Stream one entry through the secret/http patterns. Findings are
+    deduped per pattern per entry; nested archives recurse one level."""
+    found: set[str] = set()
+    tail = b""
+    scanned = 0
+    first = True
+    while True:
+        want = min(_CHUNK, _MAX_ENTRY_SCAN - scanned)
+        if want <= 0:
+            budget.exhausted = True
+            break
+        chunk = stream.read(want)
+        if not chunk:
+            break
+        allowed = budget.take(len(chunk))
+        if allowed < len(chunk):
+            chunk = chunk[:allowed]
+            if not chunk:
+                break
+        scanned += len(chunk)
+        if first:
+            first = False
+            if _looks_like_media(name, chunk[:16]):
+                return
+            # Nested archive: one level, size-capped, same budget.
+            if depth == 0 and chunk[:4] == b"PK\x03\x04" and \
+                    name.lower().endswith((".zip", ".jar", ".apk")):
+                blob = chunk + stream.read(_MAX_NESTED_BYTES)
+                budget.take(max(0, len(blob) - len(chunk)))
+                try:
+                    inner = zipfile.ZipFile(io.BytesIO(blob[:_MAX_NESTED_BYTES]))
+                except _ZIP_ERRORS:
+                    inner = None
+                if inner is not None:
+                    with inner:
+                        for info in inner.infolist()[:_MAX_ENTRIES]:
+                            if info.is_dir():
+                                continue
+                            try:
+                                with inner.open(info) as fh:
+                                    _scan_stream(
+                                        fh, f"{name}!{info.filename}",
+                                        scan_secrets=scan_secrets,
+                                        budget=budget, findings=findings,
+                                        http_hosts=http_hosts, depth=1)
+                            except _ZIP_ERRORS:
+                                continue
+                    return
+        blob = tail + chunk
+        tail = blob[-_OVERLAP:]
+        variants = [blob]
+        utf16 = _utf16_variants(blob)
+        if utf16:
+            variants.append(utf16)
+        if scan_secrets:
+            for rule_id, label, pattern in _SECRET_PATTERNS:
+                key = f"{rule_id}:{label}"
+                if key in found:
+                    continue
+                for variant in variants:
+                    match = pattern.search(variant)
+                    if not match:
+                        continue
+                    secret = next((g for g in match.groups() if g),
+                                  match.group(0))
+                    if _PLACEHOLDER.match(secret):
+                        continue
+                    found.add(key)
+                    findings.append(Finding(
+                        rule_id, "high", f"Possible {label.lower()} in {name}",
+                        "A credential-shaped string is bundled in the APK. "
+                        "Anything shipped in an APK is public — treat it as "
+                        "compromised. (Evidence is redacted.)",
+                        f"{name}: {_redact(secret)}",
+                        "Rotate the credential and move secrets server-side.",
+                    ))
+                    break
+        if name.endswith(".dex") or "!classes" in name and name.endswith(".dex"):
+            for variant in variants:
+                for match in _HTTP_RE.finditer(variant):
+                    host = match.group(1).decode("ascii", errors="replace").lower()
+                    if host not in _HTTP_IGNORE:
+                        http_hosts.add(host)
+
+
+def _secret_findings(archive: zipfile.ZipFile,
+                     by_name: dict[str, zipfile.ZipInfo], *,
+                     scan_secrets: bool) -> tuple[list[Finding], str]:
     findings: list[Finding] = []
     http_hosts: set[str] = set()
-    for name in names:
-        if name.lower().endswith(_SKIP_SUFFIXES) or name == "AndroidManifest.xml":
+    budget = _Budget(_MAX_TOTAL_SCAN)
+    for name, info in by_name.items():
+        if info.is_dir() or name == "AndroidManifest.xml":
             continue
-        info = archive.getinfo(name)
-        if info.file_size > _MAX_ENTRY_SCAN:
-            continue
+        if not scan_secrets and not name.endswith(".dex"):
+            continue  # AH056 only needs dex
+        if budget.remaining <= 0:
+            budget.exhausted = True
+            break
         try:
-            blob = archive.read(name)
-        except (KeyError, zipfile.BadZipFile, RuntimeError):
+            with archive.open(info) as fh:
+                _scan_stream(fh, name, scan_secrets=scan_secrets,
+                             budget=budget, findings=findings,
+                             http_hosts=http_hosts)
+        except _ZIP_ERRORS:
             continue
-        for rule_id, label, pattern in _SECRET_PATTERNS:
-            for match in pattern.finditer(blob):
-                secret = match.group(1) if match.groups() else match.group(0)
-                findings.append(Finding(
-                    rule_id, "high", f"Possible {label.lower()} in {name}",
-                    "A credential-shaped string is bundled in the APK. "
-                    "Anything shipped in an APK is public — treat it as "
-                    "compromised. (Evidence is redacted.)",
-                    f"{name}: {_redact(secret)}",
-                    "Rotate the credential and move secrets server-side.",
-                ))
-                break  # one finding per pattern per file is plenty
-        if name.endswith(".dex"):
-            for match in _HTTP_RE.finditer(blob):
-                host = match.group(1).decode("ascii", errors="replace")
-                if host not in _HTTP_IGNORE:
-                    http_hosts.add(host)
     if http_hosts:
         sample = ", ".join(sorted(http_hosts)[:5])
         findings.append(Finding(
@@ -274,4 +643,10 @@ def _secret_findings(archive: zipfile.ZipFile, names: list[str]) -> list[Finding
             sample,
             "Move endpoints to HTTPS.",
         ))
-    return findings
+    note = ""
+    if budget.exhausted:
+        note = (f"secrets/http scan hit its decompression budget "
+                f"({_MAX_TOTAL_SCAN // (1024 * 1024)} MiB total, "
+                f"{_MAX_ENTRY_SCAN // (1024 * 1024)} MiB per entry); "
+                "later entries were not scanned")
+    return findings, note

@@ -95,6 +95,52 @@ _EXFIL_COMBOS = [
 ]
 
 _LAUNCHER = "android.intent.category.LAUNCHER"
+_MAIN = "android.intent.action.MAIN"
+_BROWSABLE = "android.intent.category.BROWSABLE"
+
+# protectionLevel as compiled by aapt is a typed int, not the string
+# from the source manifest: 0=normal, 1=dangerous, 2=signature,
+# 3=signatureOrSystem (deprecated). The low nibble is the base type;
+# higher bits are flags (privileged/development/...). Comparing the
+# raw value against "normal" meant AH023 never fired on a real APK.
+_PROTECTION_LEVELS = {0: "normal", 1: "dangerous", 2: "signature",
+                      3: "signatureOrSystem"}
+
+
+def protection_level_name(value) -> str:
+    """Normalize a protectionLevel (int from AXML, string from plain
+    XML, possibly "signature|privileged") to its base type name."""
+    if value is None:
+        return "normal"  # platform default when the attr is absent
+    if isinstance(value, bool):
+        return "normal"
+    if isinstance(value, (int, float)):
+        return _PROTECTION_LEVELS.get(int(value) & 0xF, "normal")
+    text = str(value).strip().lower()
+    if text.lstrip("-").isdigit():
+        return _PROTECTION_LEVELS.get(int(text) & 0xF, "normal")
+    base = text.split("|", 1)[0].strip()
+    return {"signatureorsystem": "signatureOrSystem"}.get(base, base or "normal")
+
+
+# Permissions any app can get (normal) or request at runtime
+# (dangerous/special): using one as a component's android:permission
+# guards nothing. INTERNET as a "guard" was the audit's example.
+_WEAK_GUARD_PERMISSIONS = {
+    "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.ACCESS_WIFI_STATE",
+    "android.permission.VIBRATE",
+    "android.permission.WAKE_LOCK",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.BLUETOOTH",
+    "android.permission.NFC",
+    "android.permission.FLASHLIGHT",
+    "android.permission.SET_WALLPAPER",
+    "android.permission.EXPAND_STATUS_BAR",
+    "android.permission.DISABLE_KEYGUARD",
+} | set(DANGEROUS_PERMISSIONS) | set(SPECIAL_PERMISSIONS)
 
 # Protected broadcasts can only be sent by the system, so a receiver that
 # only listens for these isn't really exposed even if implicitly exported.
@@ -272,9 +318,12 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
                     "over pinned HTTPS.",
                 ))
 
+    defined_levels = {}
     for defined in m.defined_permissions:
-        level = str(defined.get("protectionLevel") or "normal").lower()
+        level = protection_level_name(defined.get("protectionLevel"))
         name = defined.get("name", "(unnamed)")
+        if name and name != "(unnamed)":
+            defined_levels[name] = level
         if level in ("normal", "dangerous"):
             findings.append(_f(
                 "AH023", "medium" if level == "normal" else "low",
@@ -286,6 +335,19 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
                 "Use signature protection for anything guarding your own "
                 "components or data.",
             ))
+
+    def guard_protects(permission: str) -> bool:
+        """Does this android:permission actually keep other apps out?
+        A normal/dangerous permission (ours or the platform's) doesn't:
+        any app can hold it. Signature-level and unknown custom
+        permissions (possibly signature, defined by another app) do."""
+        if not permission:
+            return False
+        if permission in defined_levels:
+            return defined_levels[permission] in ("signature", "signatureOrSystem")
+        if permission in _WEAK_GUARD_PERMISSIONS:
+            return False
+        return True
 
     # ---- components ----------------------------------------------------------
     for comp in m.components:
@@ -304,15 +366,27 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
             and comp.has_intent_filter
             and (m.target_sdk is None or m.target_sdk < 31)
         )
-        is_launcher = _LAUNCHER in comp.categories
+        # Launcher exemption is narrow: a pure MAIN/LAUNCHER entry
+        # point. Adding BROWSABLE, a deep-link scheme or extra actions
+        # makes it reachable with attacker-controlled intents, and the
+        # old blanket exemption let exactly that slip through.
+        is_launcher_only = (
+            _LAUNCHER in comp.categories
+            and _BROWSABLE not in comp.categories
+            and not comp.data_schemes
+            and set(comp.actions) <= {_MAIN}
+        )
         if comp.kind == "provider":
             if exported or (exported is None and (m.target_sdk or 0) < 17):
+                guarded = (guard_protects(comp.permission)
+                           or guard_protects(str(comp.attrs.get("readPermission") or ""))
+                           or guard_protects(str(comp.attrs.get("writePermission") or "")))
                 findings.append(_f(
                     "AH030", "high", f"Exported content provider: {comp.name}",
                     "An exported provider exposes its data to every app on "
                     "the device"
-                    + ("" if comp.permission or comp.attrs.get("readPermission")
-                       else ", and no read/write permission guards it") + ".",
+                    + ("" if guarded
+                       else ", and no signature-level read/write permission guards it") + ".",
                     f"provider {comp.name} authorities={comp.attrs.get('authorities', '')}",
                     "Set android:exported=false or guard it with a "
                     "signature-level permission.",
@@ -334,20 +408,27 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
         )
         if (
             (exported or implicit)
-            and not comp.permission
-            and not is_launcher
+            and not guard_protects(comp.permission)
+            and not is_launcher_only
             and not (implicit and protected_only)
         ):
             severity = "high" if comp.kind in ("service", "receiver") else "medium"
             how = "explicitly exported" if exported else (
                 "implicitly exported (intent-filter + targetSdk < 31)")
+            if comp.permission:
+                guard_note = (
+                    f" Its android:permission ({comp.permission}) is "
+                    "normal/dangerous-level, so any app can hold it — "
+                    "that is not a guard.")
+            else:
+                guard_note = " It declares no android:permission."
             findings.append(_f(
                 "AH032", severity,
                 f"Exported {comp.kind} without permission: {comp.name}",
-                f"This {comp.kind} is {how} and declares no "
-                "android:permission, so any app can invoke it. Check what "
-                "it does with untrusted intent extras.",
-                f"{comp.kind} {comp.name} actions={comp.actions or '-'}",
+                f"This {comp.kind} is {how}.{guard_note} Any app can "
+                "invoke it; check what it does with untrusted intent extras.",
+                f"{comp.kind} {comp.name} actions={comp.actions or '-'}"
+                + (f" permission={comp.permission}" if comp.permission else ""),
                 "Set android:exported=false, or protect it with a "
                 "signature-level permission and validate all input.",
             ))

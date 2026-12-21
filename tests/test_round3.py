@@ -158,8 +158,8 @@ class ActionYmlRound3Test(unittest.TestCase):
         cls.text = (ROOT / "action.yml").read_text(encoding="utf-8")
 
     def test_stale_report_deleted_before_scan(self):
-        self.assertIn('rm -f "$OUTPUT"', self.text)
-        self.assertLess(self.text.index('rm -f "$OUTPUT"'),
+        self.assertIn('rm -f -- "$OUTPUT"', self.text)
+        self.assertLess(self.text.index('rm -f -- "$OUTPUT"'),
                         self.text.index('apkhawk "${args[@]}'))
 
     def test_upload_conditional_on_fresh_report(self):

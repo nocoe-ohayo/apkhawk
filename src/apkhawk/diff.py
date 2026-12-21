@@ -1,0 +1,235 @@
+"""APK diff and baseline suppression.
+
+Diff answers "what changed between these two builds?" — permissions,
+exported components, bundled SDKs, signing, score, and which findings
+are new. Baseline answers "we know, stop telling us": record today's
+findings once, suppress exactly those (by fingerprint) in CI, and
+only new findings trip --fail-on.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from .models import Finding, ScanResult
+from .report import clean, md_cell
+
+
+def fingerprint(finding: Finding) -> str:
+    raw = f"{finding.rule_id}|{finding.title}|{finding.evidence}"
+    return hashlib.sha256(" ".join(raw.split()).encode()).hexdigest()
+
+
+def baseline_document(result: ScanResult) -> dict[str, Any]:
+    return {
+        "tool": "apkhawk-baseline",
+        "version": 1,
+        "target": result.target,
+        "package": result.manifest.package,
+        "findings": [
+            {**f.to_dict(), "fingerprint": fingerprint(f)}
+            for f in result.findings
+        ],
+    }
+
+
+def load_baseline(text: str) -> set[str]:
+    """Accept a baseline file or a plain `--format json` report."""
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"baseline is not valid JSON: {exc}") from exc
+    entries = doc.get("findings") if isinstance(doc, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError("baseline has no findings list")
+    out: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("fingerprint"):
+            out.add(str(entry["fingerprint"]))
+        elif entry.get("rule_id"):
+            out.add(fingerprint(Finding(
+                str(entry["rule_id"]), str(entry.get("severity", "info")),
+                str(entry.get("title", "")), str(entry.get("detail", "")),
+                str(entry.get("evidence", "")),
+                str(entry.get("remediation", "")))))
+    return out
+
+
+def apply_baseline(result: ScanResult, fingerprints: set[str]) -> int:
+    kept, suppressed = [], []
+    for f in result.findings:
+        (suppressed if fingerprint(f) in fingerprints else kept).append(f)
+    result.findings = kept
+    result.suppressed = suppressed
+    return len(suppressed)
+
+
+def _component_key(c) -> str:
+    return f"{c.kind} {c.name}"
+
+
+def _component_state(c) -> dict[str, Any]:
+    return {
+        "exported": c.exported_attr,
+        "permission": c.permission,
+        "actions": sorted(c.actions),
+        "categories": sorted(c.categories),
+        "data_schemes": sorted(c.data_schemes),
+    }
+
+
+def diff_results(old: ScanResult, new: ScanResult) -> dict[str, Any]:
+    old_perms, new_perms = set(old.manifest.permissions), set(new.manifest.permissions)
+    old_comps = {_component_key(c): c for c in old.manifest.components}
+    new_comps = {_component_key(c): c for c in new.manifest.components}
+    changed = []
+    for key in sorted(old_comps.keys() & new_comps.keys()):
+        before, after = _component_state(old_comps[key]), _component_state(new_comps[key])
+        if before != after:
+            changed.append({"component": key, "before": before, "after": after})
+    old_sdks = {s["id"]: s for s in old.sdks}
+    new_sdks = {s["id"]: s for s in new.sdks}
+    old_findings = {fingerprint(f): f for f in old.findings}
+    new_findings = {fingerprint(f): f for f in new.findings}
+    old_signing = old.metadata.get("signing", {})
+    new_signing = new.metadata.get("signing", {})
+    return {
+        "tool": "apkhawk-diff",
+        "old": {"target": old.target, "package": old.manifest.package,
+                "version_name": old.manifest.version_name,
+                "version_code": old.manifest.version_code,
+                "score": old.score, "grade": old.grade},
+        "new": {"target": new.target, "package": new.manifest.package,
+                "version_name": new.manifest.version_name,
+                "version_code": new.manifest.version_code,
+                "score": new.score, "grade": new.grade},
+        "score_delta": new.score - old.score,
+        "package_changed": old.manifest.package != new.manifest.package,
+        "sdk_levels": {
+            "min": [old.manifest.min_sdk, new.manifest.min_sdk],
+            "target": [old.manifest.target_sdk, new.manifest.target_sdk],
+        },
+        "permissions": {
+            "added": sorted(new_perms - old_perms),
+            "removed": sorted(old_perms - new_perms),
+        },
+        "components": {
+            "added": sorted(new_comps.keys() - old_comps.keys()),
+            "removed": sorted(old_comps.keys() - new_comps.keys()),
+            "changed": changed,
+        },
+        "sdks": {
+            "added": [new_sdks[k] for k in sorted(new_sdks.keys() - old_sdks.keys())],
+            "removed": [old_sdks[k] for k in sorted(old_sdks.keys() - new_sdks.keys())],
+            "scanned": bool(old.sdks or new.sdks
+                            or old.sdk_source or new.sdk_source),
+        },
+        "signing": {
+            "before": old_signing,
+            "after": new_signing,
+            "changed": old_signing != new_signing,
+        },
+        "findings": {
+            "added": [f.to_dict() for k, f in sorted(new_findings.items())
+                      if k not in old_findings],
+            "removed": [f.to_dict() for k, f in sorted(old_findings.items())
+                        if k not in new_findings],
+        },
+    }
+
+
+def _sdk_label(sdk: dict) -> str:
+    return f"{sdk.get('name_zh') or sdk.get('name_en')} ({sdk.get('id')})"
+
+
+def diff_to_text(diff: dict[str, Any]) -> str:
+    lines = [
+        f"APKHawk diff: {clean(diff['old']['target'])} -> {clean(diff['new']['target'])}",
+        f"  package : {clean(diff['old']['package'])} -> {clean(diff['new']['package'])}"
+        + ("  (CHANGED — different app?)" if diff["package_changed"] else ""),
+        f"  version : {clean(diff['old']['version_name'])} ({clean(diff['old']['version_code'])})"
+        f" -> {clean(diff['new']['version_name'])} ({clean(diff['new']['version_code'])})",
+        f"  score   : {diff['old']['score']}/100 ({diff['old']['grade']})"
+        f" -> {diff['new']['score']}/100 ({diff['new']['grade']})"
+        f"  ({diff['score_delta']:+d})",
+        "",
+    ]
+
+    def section(title: str, added, removed, fmt=clean):
+        if not added and not removed:
+            lines.append(f"{title}: no change")
+            return
+        lines.append(f"{title}:")
+        lines.extend(f"  + {fmt(x)}" for x in added)
+        lines.extend(f"  - {fmt(x)}" for x in removed)
+
+    section("Permissions", diff["permissions"]["added"], diff["permissions"]["removed"])
+    section("Components", diff["components"]["added"], diff["components"]["removed"])
+    for change in diff["components"]["changed"]:
+        lines.append(f"  ~ {clean(change['component'])}: "
+                     f"{clean(change['before'])} -> {clean(change['after'])}")
+    if diff["sdks"]["scanned"]:
+        section("Bundled SDKs", diff["sdks"]["added"], diff["sdks"]["removed"],
+                fmt=lambda s: clean(_sdk_label(s)))
+    signing = diff["signing"]
+    if signing["changed"]:
+        lines.append(f"Signing: {clean(signing['before'])} -> {clean(signing['after'])}")
+    else:
+        lines.append("Signing: no change")
+    section("Findings",
+            [f"[{f['severity']}] {f['rule_id']} {f['title']}"
+             for f in diff["findings"]["added"]],
+            [f"[{f['severity']}] {f['rule_id']} {f['title']}"
+             for f in diff["findings"]["removed"]])
+    return "\n".join(lines) + "\n"
+
+
+def diff_to_markdown(diff: dict[str, Any]) -> str:
+    lines = [
+        f"# APKHawk diff — `{clean(diff['new']['package']).replace('`', '')}`",
+        "",
+        f"**Score:** {diff['old']['score']}/100 ({diff['old']['grade']}) → "
+        f"{diff['new']['score']}/100 ({diff['new']['grade']}) "
+        f"({diff['score_delta']:+d})",
+        "",
+    ]
+
+    def section(title: str, added, removed, fmt=md_cell):
+        lines.append(f"## {title}")
+        lines.append("")
+        if not added and not removed:
+            lines.append("_No change._")
+        lines.extend(f"- ➕ {fmt(x)}" for x in added)
+        lines.extend(f"- ➖ {fmt(x)}" for x in removed)
+        lines.append("")
+
+    section("Permissions", diff["permissions"]["added"], diff["permissions"]["removed"])
+    section("Components", diff["components"]["added"], diff["components"]["removed"])
+    for change in diff["components"]["changed"]:
+        lines.append(f"- 🔄 {md_cell(change['component'])}: "
+                     f"{md_cell(change['before'])} → {md_cell(change['after'])}")
+    if diff["components"]["changed"]:
+        lines.append("")
+    if diff["sdks"]["scanned"]:
+        section("Bundled SDKs", diff["sdks"]["added"], diff["sdks"]["removed"],
+                fmt=lambda s: md_cell(_sdk_label(s)))
+    lines.append("## Signing")
+    lines.append("")
+    lines.append("_No change._" if not diff["signing"]["changed"] else
+                 f"{md_cell(diff['signing']['before'])} → "
+                 f"{md_cell(diff['signing']['after'])}")
+    lines.append("")
+    section("Findings",
+            [f"[{f['severity']}] {f['rule_id']} {f['title']}"
+             for f in diff["findings"]["added"]],
+            [f"[{f['severity']}] {f['rule_id']} {f['title']}"
+             for f in diff["findings"]["removed"]])
+    return "\n".join(lines)
+
+
+def diff_to_json(diff: dict[str, Any]) -> str:
+    return json.dumps(diff, indent=2, ensure_ascii=False)

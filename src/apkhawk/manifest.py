@@ -61,4 +61,7 @@ def _component(el: ElementNode) -> Component:
         for category in filt.find_all("category"):
             if category.attrs.get("name"):
                 comp.categories.append(str(category.attrs["name"]))
+        for data in filt.find_all("data"):
+            if data.attrs.get("scheme"):
+                comp.data_schemes.append(str(data.attrs["scheme"]))
     return comp
