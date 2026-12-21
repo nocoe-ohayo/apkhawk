@@ -71,7 +71,9 @@ class ParseDexTest(unittest.TestCase):
         self.assertIn(
             ("Lorg/apache/http/conn/ssl/SSLSocketFactory;",
              "ALLOW_ALL_HOSTNAME_VERIFIER"), refs.fields)
-        self.assertIn("Landroid/webkit/WebView;", refs.types)
+        # only rule-interesting type descriptors are retained now;
+        # the total still shows up in type_count
+        self.assertGreaterEqual(refs.type_count, 3)
         self.assertEqual(
             refs.implements["Lcom/example/MyTrustManager;"],
             {"Ljavax/net/ssl/X509TrustManager;"})

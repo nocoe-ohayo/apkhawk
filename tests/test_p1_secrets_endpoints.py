@@ -23,7 +23,8 @@ from apkhawk.report import (to_html, to_json, to_markdown,  # noqa: E402
 
 ANDROID = "http://schemas.android.com/apk/res/android"
 CLEAN = ('<application android:allowBackup="false" '
-         'android:usesCleartextTraffic="false">{}</application>')
+         'android:usesCleartextTraffic="false" '
+         'android:networkSecurityConfig="@xml/network_security_config">{}</application>')
 
 
 def manifest_xml(body: str) -> bytes:

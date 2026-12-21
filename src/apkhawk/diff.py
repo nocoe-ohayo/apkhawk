@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from typing import Any
 
 from .models import Finding, ScanResult
@@ -41,8 +42,20 @@ def baseline_document(result: ScanResult) -> dict[str, Any]:
     })
 
 
-def load_baseline(text: str) -> set[str]:
-    """Accept a baseline file or a plain `--format json` report."""
+def load_baseline(text: str) -> Counter:
+    """Accept a baseline file or a plain `--format json` report.
+
+    Returns a Counter of fingerprints: one recorded finding
+    suppresses one occurrence. A set meant a baseline with a single
+    "secret in a.txt" entry also suppressed the second, different
+    secret that later landed in a.txt with the same redacted
+    evidence, and duplicate components rode in free."""
+    counter, _package = load_baseline_doc(text)
+    return counter
+
+
+def load_baseline_doc(text: str) -> tuple[Counter, str]:
+    """(fingerprint counter, package the baseline was recorded for)."""
     try:
         doc = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -50,29 +63,45 @@ def load_baseline(text: str) -> set[str]:
     entries = doc.get("findings") if isinstance(doc, dict) else None
     if not isinstance(entries, list):
         raise ValueError("baseline has no findings list")
-    out: set[str] = set()
+    package = ""
+    if isinstance(doc, dict):
+        package = str(doc.get("package") or "")
+        if not package and isinstance(doc.get("manifest"), dict):
+            package = str(doc["manifest"].get("package") or "")
+    out: Counter = Counter()
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("fingerprint"):
-            out.add(str(entry["fingerprint"]))
         if entry.get("rule_id"):
-            # also recompute from the fields: old (v1) baseline files
-            # stored severity-less fingerprints, and those alone would
-            # never match now. recomputing keeps them working at the
-            # recorded severity — an escalation still won't match.
-            out.add(fingerprint(Finding(
+            # Recompute from the fields, one count per entry. Old
+            # (v1) baselines stored severity-less fingerprints;
+            # recomputing keeps them working at the recorded
+            # severity, and an escalation still won't match. The
+            # stored fingerprint field is not trusted on top of the
+            # fields: an entry whose fingerprint points at a
+            # different finding used to suppress both.
+            out[fingerprint(Finding(
                 str(entry["rule_id"]), str(entry.get("severity", "info")),
                 str(entry.get("title", "")), str(entry.get("detail", "")),
                 str(entry.get("evidence", "")),
-                str(entry.get("remediation", "")))))
-    return out
+                str(entry.get("remediation", ""))))] += 1
+        elif entry.get("fingerprint"):
+            out[str(entry["fingerprint"])] += 1
+    return out, package
 
 
-def apply_baseline(result: ScanResult, fingerprints: set[str]) -> int:
+def apply_baseline(result: ScanResult, fingerprints) -> int:
+    # Counter input is consumed copy-wise; a plain set from an older
+    # caller counts once per fingerprint.
+    remaining = Counter(fingerprints)
     kept, suppressed = [], []
     for f in result.findings:
-        (suppressed if fingerprint(f) in fingerprints else kept).append(f)
+        key = fingerprint(f)
+        if remaining.get(key, 0) > 0:
+            remaining[key] -= 1
+            suppressed.append(f)
+        else:
+            kept.append(f)
     result.findings = kept
     result.suppressed = suppressed
     return len(suppressed)

@@ -32,7 +32,8 @@ from apkhawk.report import to_html, to_json, to_markdown, to_sarif, to_text  # n
 ANDROID = "http://schemas.android.com/apk/res/android"
 ROOT = Path(__file__).resolve().parents[1]
 CLEAN = ('<application android:allowBackup="false" '
-         'android:usesCleartextTraffic="false">{}</application>')
+         'android:usesCleartextTraffic="false" '
+         'android:networkSecurityConfig="@7f0d0001">{}</application>')
 
 
 def manifest_xml(body):

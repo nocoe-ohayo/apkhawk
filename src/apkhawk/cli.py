@@ -10,7 +10,7 @@ from . import __version__
 from .axml import AxmlError
 from .diff import (apply_baseline, baseline_document, diff_results,
                    diff_to_json, diff_to_markdown, diff_to_text,
-                   load_baseline)
+                   load_baseline_doc)
 from .models import SEVERITIES, SEVERITY_RANK
 from .report import to_html, to_json, to_markdown, to_sarif, to_text
 from .scanner import scan_path
@@ -184,7 +184,16 @@ def _scan_main(argv: list[str]) -> int:
         known = None
         if args.baseline:
             with open(args.baseline, encoding="utf-8") as fh:
-                known = load_baseline(fh.read())
+                known, baseline_package = load_baseline_doc(fh.read())
+            if baseline_package and result.manifest.package \
+                    and baseline_package != result.manifest.package:
+                # Not a hard error (package renames happen), but a
+                # baseline recorded for another app suppressing this
+                # one's findings should never be silent.
+                print(f"apkhawk: warning: baseline was recorded for "
+                      f"{baseline_package}, this APK is "
+                      f"{result.manifest.package}; suppressing anyway",
+                      file=sys.stderr)
         if args.write_baseline:
             with open(args.write_baseline, "w", encoding="utf-8") as fh:
                 json.dump(baseline_document(result), fh, indent=2,

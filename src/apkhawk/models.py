@@ -27,9 +27,13 @@ class ElementNode:
         return None
 
     def walk(self):
-        yield self
-        for child in self.children:
-            yield from child.walk()
+        # Iterative: AXML depth cap is 512, recursive yield-from
+        # would spend a stack frame per level for no reason.
+        stack = [self]
+        while stack:
+            node = stack.pop()
+            yield node
+            stack.extend(reversed(node.children))
 
 
 @dataclass
@@ -87,6 +91,10 @@ class Manifest:
     # Kept out of to_dict(): values can be credentials, and reports
     # must only ever show them redacted (see scanner AH050-AH055).
     meta_data_entries: list[dict[str, str]] = field(default_factory=list)
+    # Every distinct networkSecurityConfig reference across
+    # <application> copies; the merged application dict can only
+    # hold one, and the second copy's config is still a config.
+    network_security_configs: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {

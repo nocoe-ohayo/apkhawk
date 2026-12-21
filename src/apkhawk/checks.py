@@ -95,6 +95,23 @@ _EXFIL_COMBOS = [
 ]
 
 _LAUNCHER = "android.intent.category.LAUNCHER"
+# TV launcher is the same exported-by-design entry point.
+_LAUNCHER_CATEGORIES = {_LAUNCHER,
+                        "android.intent.category.LEANBACK_LAUNCHER"}
+# A BIND_* permission alone does not make a service bindable: the
+# system binds by intent action. Without the action the service is
+# just an exported service guarded by a signature permission, and
+# calling it an accessibility service is a false positive.
+_BIND_REQUIRED_ACTIONS = {
+    "android.permission.BIND_ACCESSIBILITY_SERVICE":
+        "android.accessibilityservice.AccessibilityService",
+    "android.permission.BIND_DEVICE_ADMIN":
+        "android.app.action.DEVICE_ADMIN_ENABLED",
+    "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE":
+        "android.service.notification.NotificationListenerService",
+    "android.permission.BIND_VPN_SERVICE":
+        "android.net.VpnService",
+}
 _MAIN = "android.intent.action.MAIN"
 _BROWSABLE = "android.intent.category.BROWSABLE"
 
@@ -401,8 +418,14 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
             # (The owning app can re-enable it at runtime, but that's
             # its own code making that call, not an exported surface.)
             continue
-        effective_permission = comp.permission or app_permission
-        if comp.permission in BIND_SERVICE_PERMISSIONS:
+        # "permission" in attrs (even empty) is the component's own
+        # context, injected per <application> copy by the manifest
+        # parser; only fall back to the application guard when the
+        # component never declared/inherited one.
+        effective_permission = comp.permission \
+            if "permission" in comp.attrs else app_permission
+        if comp.permission in BIND_SERVICE_PERMISSIONS and \
+                _BIND_REQUIRED_ACTIONS[comp.permission] in comp.actions:
             severity, why = BIND_SERVICE_PERMISSIONS[comp.permission]
             findings.append(_f(
                 "AH020", severity,
@@ -423,7 +446,7 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
         # (that one slipped through before, oops)
         is_launcher_only = (
             comp.kind in ("activity", "activity-alias")
-            and _LAUNCHER in comp.categories
+            and _LAUNCHER_CATEGORIES & set(comp.categories)
             and _BROWSABLE not in comp.categories
             and not comp.data_schemes
             and set(comp.actions) == {_MAIN}

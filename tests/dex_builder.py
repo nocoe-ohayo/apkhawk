@@ -32,7 +32,7 @@ def build_dex(*, methods=(), fields=(), types=(), strings=(),
     types: extra type descriptors to reference.
     strings: extra string constants.
     classes: (descriptor, superclass_descriptor, [interface, ...])
-    defined classes (only the interface list is populated)."""
+    or (..., access_flags) defined classes."""
     all_strings = {"V", "Ljava/lang/Object;"}
     all_types = {"V", "Ljava/lang/Object;"}
     for owner, name in list(methods) + list(fields):
@@ -40,7 +40,8 @@ def build_dex(*, methods=(), fields=(), types=(), strings=(),
         all_strings.add(name)
     for descriptor in types:
         all_types.add(descriptor)
-    for descriptor, superclass, interfaces in classes:
+    for entry in classes:
+        descriptor, superclass, interfaces = entry[:3]
         all_types.add(descriptor)
         all_types.add(superclass)
         all_types.update(interfaces)
@@ -61,9 +62,10 @@ def build_dex(*, methods=(), fields=(), types=(), strings=(),
         (type_index[owner], 0, string_index[name])
         for owner, name in methods)
     class_defs = sorted(
-        (type_index[descriptor], type_index[superclass],
-         [type_index[i] for i in interfaces])
-        for descriptor, superclass, interfaces in classes)
+        (type_index[entry[0]], type_index[entry[1]],
+         [type_index[i] for i in entry[2]],
+         entry[3] if len(entry) > 3 else 0x1)
+        for entry in classes)
 
     header_size = 112
     string_ids_off = header_size
@@ -82,7 +84,7 @@ def build_dex(*, methods=(), fields=(), types=(), strings=(),
         encoded = text.encode("utf-8")
         data += _uleb128(len(text)) + encoded + b"\x00"
     interface_offsets = []
-    for _descriptor, _super, interfaces in class_defs:
+    for _descriptor, _super, interfaces, _access in class_defs:
         if not interfaces:
             interface_offsets.append(0)
             continue
@@ -119,10 +121,10 @@ def build_dex(*, methods=(), fields=(), types=(), strings=(),
         body += struct.pack("<HHI", class_idx, type_idx, name_idx)
     for class_idx, proto_idx, name_idx in method_ids:
         body += struct.pack("<HHI", class_idx, proto_idx, name_idx)
-    for (class_idx, super_idx, _ifaces), interfaces_off in zip(
+    for (class_idx, super_idx, _ifaces, access), interfaces_off in zip(
             class_defs, interface_offsets):
         body += struct.pack(
-            "<IIIIIIII", class_idx, 0x1, super_idx, interfaces_off,
+            "<IIIIIIII", class_idx, access, super_idx, interfaces_off,
             0, 0, 0, 0)  # source_file, annotations, class_data, static
     assert header_size + len(body) == data_off
     blob = bytes(header) + bytes(body) + bytes(data)

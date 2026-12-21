@@ -41,6 +41,20 @@ _MAX_ATTRS = 4096
 _MAX_POOL_CHARS = 8_000_000
 _MAX_STRING_CHARS = 1_000_000
 _MAX_ELEMENTS = 200_000
+# CDATA chunks can each re-reference one long pool string; appending
+# it per chunk is quadratic copying and unbounded text from a small
+# file (5000 chunks x 60k string = 300MB from 200KB). Cap the total
+# text a document can accumulate, and join parts once at the end.
+_MAX_TEXT_CHARS = 1_000_000
+
+# Boolean attrs where, if a crafted AXML repeats the attribute, the
+# dangerous value wins. Which copy Android honours is undocumented;
+# a scanner that picks the benign one is a hiding place.
+_DANGER_TRUE_ATTRS = {
+    "debuggable", "testOnly", "usesCleartextTraffic",
+    "requestLegacyExternalStorage", "allowBackup", "exported",
+    "grantUriPermissions", "cleartextTrafficPermitted", "enabled",
+}
 
 # Typed value data types we care about
 _TYPE_REFERENCE = 0x01
@@ -177,7 +191,9 @@ def _read_utf16_string(data: bytes, pos: int, end: int) -> str:
 def _typed_value(data_type: int, value: int, strings: list[str], raw_index: int):
     if data_type == _TYPE_STRING:
         idx = value if value != _NO_INDEX else raw_index
-        return strings[idx] if 0 <= idx < len(strings) else ""
+        if not 0 <= idx < len(strings):
+            raise AxmlError("string attribute value index out of range")
+        return strings[idx]
     if data_type == _TYPE_BOOLEAN:
         return value != 0
     if data_type in (_TYPE_INT_DEC, _TYPE_INT_HEX):
@@ -196,19 +212,29 @@ def _typed_value(data_type: int, value: int, strings: list[str], raw_index: int)
 def parse_binary_axml(data: bytes) -> ElementNode:
     if len(data) < 8 or _u16(data, 0) != 0x0003:
         raise AxmlError("not a binary Android XML file")
+    # The header declares the document size; bytes past it are not
+    # part of the document Android reads, so don't scan them either
+    # (appended chunks used to fabricate/hide elements).
+    declared = _u32(data, 4)
+    if declared < 8 or declared > len(data):
+        raise AxmlError("binary XML size field does not fit the file")
+    data = data[:declared]
     strings: list[str] = []
     resource_map: list[int] = []
     root: ElementNode | None = None
     stack: list[ElementNode] = []
     pool_budget = [_MAX_POOL_CHARS]
     elements = 0
+    text_parts: dict[int, list[str]] = {}
+    text_chars = 0
 
     off = 8
     while off + 8 <= len(data):
         chunk_type = _u16(data, off)
         header_size = _u16(data, off + 2)
         chunk_size = _u32(data, off + 4)
-        if chunk_size < 8 or header_size > chunk_size or off + chunk_size > len(data):
+        if chunk_size < 8 or header_size < 8 or header_size > chunk_size \
+                or off + chunk_size > len(data):
             raise AxmlError("malformed chunk header in binary XML")
 
         if chunk_type == _CHUNK_STRING_POOL:
@@ -223,54 +249,99 @@ def parse_binary_axml(data: bytes) -> ElementNode:
                 raise AxmlError("binary XML has implausibly many elements")
             if len(stack) >= _MAX_DEPTH:
                 raise AxmlError("binary XML nested too deeply")
-            node = _parse_start_element(data, off, strings, resource_map)
+            if root is not None and not stack:
+                # A second root is not a document Android reads as
+                # one manifest; silently dropping it hid whichever
+                # copy the reader actually used.
+                raise AxmlError("binary XML has more than one root element")
+            node = _parse_start_element(data, off, header_size,
+                                        chunk_size, strings, resource_map)
             if stack:
                 stack[-1].children.append(node)
-            elif root is None:
+            else:
                 root = node
             stack.append(node)
         elif chunk_type == _CHUNK_END_ELEMENT:
-            if stack:
-                stack.pop()
+            if chunk_size < 24 or not stack:
+                raise AxmlError("unbalanced end element in binary XML")
+            name_index = _u32(data, off + 20)
+            if name_index >= len(strings) \
+                    or strings[name_index] != stack[-1].name.split("}", 1)[-1]:
+                raise AxmlError("mismatched end element in binary XML")
+            stack.pop()
         elif chunk_type == _CHUNK_CDATA:
-            if stack and off + 20 <= len(data):
-                idx = _u32(data, off + 16)
-                if idx < len(strings):
-                    stack[-1].text += strings[idx]
+            if not stack or chunk_size < 28:
+                raise AxmlError("CDATA outside an element in binary XML")
+            idx = _u32(data, off + 16)
+            if idx >= len(strings):
+                raise AxmlError("CDATA string index out of range")
+            text_chars += len(strings[idx])
+            if text_chars > _MAX_TEXT_CHARS:
+                raise AxmlError("binary XML text decodes to too much text")
+            text_parts.setdefault(id(stack[-1]), []).append(strings[idx])
         # Namespace chunks need no bookkeeping: each attribute carries
         # its namespace URI string index directly (see below).
         off += chunk_size
-
+    if off != len(data):
+        raise AxmlError("trailing partial chunk in binary XML")
+    if stack:
+        raise AxmlError("binary XML ends inside an element")
     if root is None:
         raise AxmlError("no root element found in binary XML")
+    if text_parts:
+        for node in root.walk():
+            parts = text_parts.get(id(node))
+            if parts:
+                node.text = "".join(parts)
     return root
 
 
 def _parse_start_element(
-    data: bytes, off: int, strings: list[str], resource_map: list[int]
+    data: bytes, off: int, header_size: int, chunk_size: int,
+    strings: list[str], resource_map: list[int]
 ) -> ElementNode:
     # node header (16) + attrExt: ns, name, attrStart, attrSize, attrCount...
+    # Everything must fit inside this chunk: attrs used to be read
+    # from whatever bytes followed, so a chunk declaring itself
+    # 8 bytes long could still carry a full attribute list borrowed
+    # from the next chunk.
+    if header_size < 16 or chunk_size < 36:
+        raise AxmlError("truncated start element in binary XML")
+    ns_index = _u32(data, off + 16)
     name_index = _u32(data, off + 20)
     attr_start = _u16(data, off + 24)
-    attr_size = _u16(data, off + 26) or 20
+    attr_size = _u16(data, off + 26)
     attr_count = _u16(data, off + 28)
-    name = strings[name_index] if name_index < len(strings) else f"element_{name_index}"
+    if name_index >= len(strings) or not strings[name_index]:
+        raise AxmlError("element name index out of range in binary XML")
+    name = strings[name_index]
+    if ns_index != _NO_INDEX:
+        uri = strings[ns_index] if ns_index < len(strings) else None
+        if uri is None:
+            name = f"{{unknown-namespace}}{name}"
+        elif uri and uri != ANDROID_NS:
+            name = f"{{{uri}}}{name}"
 
     if attr_count > _MAX_ATTRS:
         raise AxmlError(f"implausible attribute count: {attr_count}")
+    if attr_count:
+        if attr_size < 20 or attr_start < 20:
+            raise AxmlError("malformed attribute layout in binary XML")
+        attrs_end = 16 + attr_start + attr_count * attr_size
+        if attrs_end > chunk_size:
+            raise AxmlError("attributes run past end of element chunk")
     attrs: dict[str, object] = {}
     attrs_at = off + 16 + attr_start
     for i in range(attr_count):
         at = attrs_at + i * attr_size
-        if at + 20 > len(data):
-            raise AxmlError("attribute runs past end of binary XML")
         # Attribute layout: ns, name, rawValue, typedValue. The ns
         # index points at the namespace URI string. Dropping it meant
         # foo:debuggable="false" overwrote android:debuggable="true"
         # (and a lone foo:debuggable=true false-positived). Only the
         # android namespace (or none) gets the bare name checks look
-        # for; anything else stays qualified and inert.
-        ns_index = _u32(data, at)
+        # for; anything else stays qualified and inert. An ns index
+        # pointing outside the pool is unknown, not "android".
+        attr_ns_index = _u32(data, at)
         attr_name_index = _u32(data, at + 4)
         raw_index = _u32(data, at + 8)
         data_type = data[at + 15]
@@ -281,16 +352,38 @@ def _parse_start_element(
             attr_name = _ATTR_NAMES.get(resource_map[attr_name_index], f"attr_{attr_name_index}")
         else:
             attr_name = f"attr_{attr_name_index}"
-        if ns_index != _NO_INDEX:
-            uri = strings[ns_index] if ns_index < len(strings) else ""
-            if uri != ANDROID_NS:
+        if attr_ns_index != _NO_INDEX:
+            uri = strings[attr_ns_index] \
+                if attr_ns_index < len(strings) else None
+            if uri is None:
+                attr_name = f"{{unknown-namespace}}{attr_name}"
+            elif uri != ANDROID_NS:
                 attr_name = f"{{{uri}}}{attr_name}"
-        attrs[attr_name] = _typed_value(data_type, value, strings, raw_index)
+        new_value = _typed_value(data_type, value, strings, raw_index)
+        if attr_name in attrs:
+            # Repeated attribute: keep the dangerous reading (see
+            # _DANGER_TRUE_ATTRS), an empty permission guard over a
+            # named one, otherwise the first copy.
+            if attr_name in _DANGER_TRUE_ATTRS and (
+                    new_value is True or str(new_value).lower() == "true"):
+                attrs[attr_name] = True
+            elif attr_name in ("permission", "readPermission",
+                               "writePermission") and not str(new_value):
+                attrs[attr_name] = new_value
+            continue
+        attrs[attr_name] = new_value
     return ElementNode(name=name, attrs=attrs)
 
 
 def _strip_ns(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+    # Same rule as attributes and binary elements: only the android
+    # namespace (or none) is a manifest element. <evil:application>
+    # is not <application>, and treating it as one let a clean fake
+    # shadow the real element (or a fake debuggable false-positive).
+    if tag.startswith("{"):
+        uri, _, local = tag[1:].partition("}")
+        return local if uri == ANDROID_NS else tag
+    return tag
 
 
 def _attr_key(key: str) -> str:
@@ -304,6 +397,12 @@ def _attr_key(key: str) -> str:
 
 
 def parse_plain_xml(data: bytes) -> ElementNode:
+    # A manifest/NSC never needs a DTD. Internal entities are an
+    # expansion bomb (expat will happily turn 1KB of <!ENTITY> into
+    # megabytes of label text), so refuse them outright instead of
+    # parsing first and measuring later.
+    if b"<!ENTITY" in data or b"<!DOCTYPE" in data:
+        raise AxmlError("XML with a DOCTYPE/DTD is not a manifest")
     try:
         root = ET.fromstring(data)
     except (ET.ParseError, ValueError, RecursionError) as exc:

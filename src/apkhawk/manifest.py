@@ -1,8 +1,17 @@
 from __future__ import annotations
 
-from .models import Component, ElementNode, Manifest, as_int
+from .models import Component, ElementNode, Manifest, as_bool, as_int
 
 _COMPONENT_TAGS = ("activity", "activity-alias", "service", "receiver", "provider")
+
+# Application flags where any copy saying "true" is the reading that
+# matters when a crafted manifest repeats <application> (the first
+# copy used to win outright, so a clean first element hid a
+# debuggable second one and all its components).
+_DANGER_TRUE_APP_ATTRS = {
+    "debuggable", "testOnly", "usesCleartextTraffic",
+    "requestLegacyExternalStorage", "extractNativeLibs", "allowBackup",
+}
 
 
 def manifest_from_tree(root: ElementNode) -> Manifest:
@@ -14,33 +23,95 @@ def manifest_from_tree(root: ElementNode) -> Manifest:
         version_name=str(root.attrs.get("versionName") or ""),
     )
 
-    sdk = root.first("uses-sdk")
-    if sdk is not None:
-        m.min_sdk = as_int(sdk.attrs.get("minSdkVersion"))
-        m.target_sdk = as_int(sdk.attrs.get("targetSdkVersion"))
-        m.max_sdk = as_int(sdk.attrs.get("maxSdkVersion"))
+    # Repeated <uses-sdk>: take the oldest reading of each level.
+    # Legacy behaviour follows the lowest targetSdk anyone declared,
+    # and supported devices start at the lowest minSdk.
+    for sdk in root.find_all("uses-sdk"):
+        for attr, field in (("minSdkVersion", "min_sdk"),
+                            ("targetSdkVersion", "target_sdk")):
+            value = as_int(sdk.attrs.get(attr))
+            if value is not None:
+                current = getattr(m, field)
+                setattr(m, field, value if current is None
+                        else min(current, value))
+        max_sdk = as_int(sdk.attrs.get("maxSdkVersion"))
+        if max_sdk is not None:
+            m.max_sdk = max_sdk if m.max_sdk is None \
+                else max(m.max_sdk, max_sdk)
+    if m.target_sdk is None and m.min_sdk is not None:
+        # Platform default: targetSdkVersion defaults to
+        # minSdkVersion. Treating it as "unknown" flagged implicit
+        # exporting / exported providers / cleartext defaults on
+        # minSdk-34 apps that never had those behaviours.
+        m.target_sdk = m.min_sdk
 
     for tag in ("uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m"):
         for el in root.find_all(tag):
             name = str(el.attrs.get("name") or "")
-            if name:
+            if not name:
+                continue
+            max_sdk = as_int(el.attrs.get("maxSdkVersion"))
+            if max_sdk is not None and m.min_sdk is not None \
+                    and max_sdk < m.min_sdk:
+                # Never granted on any device this app installs on;
+                # flagging it is a false positive (the classic
+                # WRITE_EXTERNAL_STORAGE maxSdkVersion=28 pattern,
+                # once minSdk moves past it).
+                continue
+            if name not in m.permissions:
+                # Duplicates are one permission; counting a repeated
+                # CAMERA five times made AH021 fire on its own.
                 m.permissions.append(name)
-                m.permission_details.append({"name": name, **{k: str(v) for k, v in el.attrs.items()}})
+            m.permission_details.append(
+                {"name": name, **{k: str(v) for k, v in el.attrs.items()}})
 
     for el in root.find_all("permission"):
         m.defined_permissions.append({k: str(v) for k, v in el.attrs.items()})
 
     for el in root.find_all("uses-feature"):
         name = str(el.attrs.get("name") or "")
-        if name:
+        if name and name not in m.features:
             m.features.append(name)
 
-    app = root.first("application")
-    if app is not None:
-        m.application = dict(app.attrs)
+    applications = root.find_all("application")
+    for app in applications:
+        nsc = app.attrs.get("networkSecurityConfig")
+        if nsc and str(nsc) not in m.network_security_configs:
+            m.network_security_configs.append(str(nsc))
+        for key, value in app.attrs.items():
+            if key not in m.application:
+                m.application[key] = value
+            elif key in _DANGER_TRUE_APP_ATTRS \
+                    and as_bool(value) is True:
+                m.application[key] = True
+            elif key == "enabled" and as_bool(value) is True:
+                m.application[key] = True
+            elif key == "networkSecurityConfig" \
+                    and not m.application.get(key):
+                m.application[key] = value
+            elif key == "permission" and not str(value):
+                # Weakest guard wins across copies.
+                m.application[key] = value
+        app_permission = app.attrs.get("permission")
+        app_enabled = as_bool(app.attrs.get("enabled"))
         for child in app.children:
             if child.name in _COMPONENT_TAGS:
-                m.components.append(_component(child))
+                comp = _component(child)
+                # Per-copy context: a component from a disabled or
+                # permission-guarded <application> copy keeps that
+                # context even though the merged view is worst-case.
+                if "permission" not in comp.attrs:
+                    # Explicit even when empty, so checks don't fall
+                    # back to another copy's guard (see below).
+                    comp.attrs["permission"] = app_permission or ""
+                if app_enabled is False:
+                    comp.attrs["enabled"] = False
+                m.components.append(comp)
+    if len(applications) > 1:
+        # Per-component permission context was injected above; a
+        # single merged application-level guard would wrongly cover
+        # components from the unguarded copy.
+        m.application.pop("permission", None)
     for el in root.walk():
         if el.name == "meta-data" and el.attrs.get("name"):
             name = str(el.attrs["name"])

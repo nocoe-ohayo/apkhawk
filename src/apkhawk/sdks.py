@@ -327,7 +327,10 @@ def detect_sdks_in_apk(path: str | Path) -> tuple[list[SdkMatch], str]:
             try:
                 if name.startswith("lib/") and base.endswith(".so"):
                     so_files.add(base)
-                elif re.fullmatch(r"classes\d*\.dex", base):
+                elif base.lower().endswith(".dex"):
+                    # assets payload dex counts too, same as the
+                    # AH090-AH096 scan; classes*.dex-only missed an
+                    # SDK shipped as a dropped payload
                     if descriptor_re is None:
                         continue
                     if dex_budget <= 0:

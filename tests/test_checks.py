@@ -130,7 +130,9 @@ class RuleFixesTest(unittest.TestCase):
                      components=[Component(
                          "service", ".A11yService",
                          {"exported": True,
-                          "permission": "android.permission.BIND_ACCESSIBILITY_SERVICE"})])
+                          "permission": "android.permission.BIND_ACCESSIBILITY_SERVICE"},
+                         actions=["android.accessibilityservice.AccessibilityService"],
+                         has_intent_filter=True)])
         hits = [f for f in run_manifest_checks(m) if f.rule_id == "AH020"]
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0].severity, "high")

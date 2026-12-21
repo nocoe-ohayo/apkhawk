@@ -18,6 +18,7 @@ import re
 import struct
 import zipfile
 import zlib
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, NamedTuple
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
@@ -482,6 +483,7 @@ _REDACT_PATTERNS = [
 ]
 
 
+@lru_cache(maxsize=8192)
 def _redact_secret_shapes(text: str) -> str:
     """Replace every recognisable credential shape in a string with
     its redacted form. For AH059 the capture group is the secret
@@ -783,6 +785,7 @@ def _extra_manifest_findings(archive, infos, primary, scan_secrets):
     copies = [i for i in infos
               if i.filename == "AndroidManifest.xml" and i is not primary]
     findings, spent = [], 0
+    nsc_reference = None
     for n, info in enumerate(copies):
         if n >= 32 or spent + info.file_size > 32 * 1024 * 1024:
             findings.append(Finding(
@@ -809,7 +812,10 @@ def _extra_manifest_findings(archive, infos, primary, scan_secrets):
         findings.extend(run_manifest_checks(other))
         if scan_secrets:
             findings.extend(_manifest_secret_findings(other))
-    return findings
+        if nsc_reference is None:
+            nsc_reference = other.application.get(
+                "networkSecurityConfig")
+    return findings, nsc_reference
 
 
 def _scan_apk(path: Path, *, scan_secrets: bool,
@@ -856,6 +862,7 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
             # AXML string pools would double-report), so meta-data
             # values are checked here, from the parsed manifest.
             result.findings.extend(_manifest_secret_findings(manifest))
+        extra_nsc = None
         if dup_names:
             sample = ", ".join(_safe_name(n) for n in dup_names[:5])
             result.findings.append(Finding(
@@ -866,8 +873,9 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
                 "scanned and the worst result kept.",
                 sample,
                 "Rebuild the APK without duplicate entries."))
-            result.findings.extend(_extra_manifest_findings(
-                archive, infos, manifest_info, scan_secrets))
+            extra_findings, extra_nsc = _extra_manifest_findings(
+                archive, infos, manifest_info, scan_secrets)
+            result.findings.extend(extra_findings)
             result.findings = _dedupe_findings(result.findings)
 
         dex = [n for n in names if re.fullmatch(r"classes\d*\.dex", n)]
@@ -897,8 +905,12 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
         collector = _EndpointCollector() if include_endpoints else None
         if collector is not None:
             _add_meta_data_endpoints(collector, manifest)
+        nsc_reference = manifest.network_security_configs \
+            or manifest.application.get("networkSecurityConfig") \
+            or extra_nsc
         result.findings.extend(_network_config_findings(
-            archive, infos, endpoints=collector))
+            archive, infos, endpoints=collector,
+            reference=nsc_reference))
         result.findings.extend(_signing_findings(result.metadata["signing"]))
         if scan_dex:
             dex_api_findings, dex_meta = _dex_api_findings(archive, infos)
@@ -992,6 +1004,16 @@ def _dex_api_findings(archive: zipfile.ZipFile,
                     "If this is a real payload, unpack and scan it "
                     "separately."))
             continue
+        if not refs.checksum_ok:
+            findings.append(Finding(
+                "AH080", "info",
+                "Dex checksum does not match its contents",
+                f"{_safe_name(name)} parses, but its Adler-32 checksum "
+                "doesn't match the dex contents. ART rejects such a "
+                "dex; packed, patched or hand-built dex looks like "
+                "this, so treat the API findings as leads.",
+                _safe_name(name),
+                "Inspect this dex with jadx/dexdump separately."))
         # Duplicate names: keep both copies' refs, keyed apart, so a
         # clean second copy can't hide a dirty first one.
         key = name
@@ -1018,8 +1040,8 @@ def _dex_api_findings(archive: zipfile.ZipFile,
     meta = {
         "parsed": parsed[:20],
         "skipped": skipped[:20],
-        "method_refs": sum(len(r.methods) for r in per_file.values()),
-        "type_refs": sum(len(r.types) for r in per_file.values()),
+        "method_refs": sum(r.method_count for r in per_file.values()),
+        "type_refs": sum(r.type_count for r in per_file.values()),
     }
     return findings, meta
 
@@ -1113,12 +1135,17 @@ def _signing_block_pairs(path: Path) -> dict[int, bytes]:
         return {}
 
 
-def _certs_contain_debug(value: bytes) -> bool:
-    """Walk v2/v3 signer structure to the X.509 certificates and look
-    for the debug cert there — not just anywhere in the block.
-    signer: len-prefixed sequence of signers; each signer starts with
-    len-prefixed signed data; signed data = digests, certificates,
-    attributes (each len-prefixed). Best effort, fully bounds-checked."""
+def _signer_certs(value: bytes) -> tuple[bool, bool]:
+    """(valid signer with a certificate, debug cert?).
+
+    Walk v2/v3 signer structure to the X.509 certificates and look
+    for the debug cert there — not just anywhere in the block. The
+    validity half matters: a signing-block pair with the v2 id and
+    an empty/garbage value used to count as "v2 signed", silencing
+    AH061/AH062 on a completely unsigned APK. signer: len-prefixed
+    sequence of signers; each signer starts with len-prefixed signed
+    data; signed data = digests, certificates, attributes (each
+    len-prefixed). Best effort, fully bounds-checked."""
     def u32(buf: bytes, off: int) -> int:
         return struct.unpack_from("<I", buf, off)[0] if off + 4 <= len(buf) else -1
 
@@ -1128,11 +1155,12 @@ def _certs_contain_debug(value: bytes) -> bool:
             return None
         return buf[off + 4:off + 4 + n], off + 4 + n
 
+    valid = debug = False
     pos = 0
     while pos < len(value):
         signer = section(value, pos)
         if signer is None:
-            return False
+            break
         signer_bytes, pos = signer
         signed = section(signer_bytes, 0)
         if signed is None:
@@ -1147,19 +1175,24 @@ def _certs_contain_debug(value: bytes) -> bool:
         cert_blob, cpos = certs[0], 0
         while cpos < len(cert_blob):
             cert = section(cert_blob, cpos)
-            if cert is None:
+            if cert is None or not cert[0]:
                 break
+            valid = True
             if b"Android Debug" in cert[0]:
-                return True
+                debug = True
             cpos = cert[1]
-    return False
+    return valid, debug
 
 
 def _signing_info(path: Path, infos: list[zipfile.ZipInfo],
                   archive: zipfile.ZipFile) -> dict:
     v1_infos = [i for i in infos if re.fullmatch(
         r"META-INF/[^/]+\.(RSA|DSA|EC)", i.filename, re.IGNORECASE)]
-    v1 = sorted({_safe_name(i.filename) for i in v1_infos})
+    # An empty .RSA is not a signature; counting it silenced AH062.
+    v1 = sorted({_safe_name(i.filename) for i in v1_infos
+                 if i.file_size > 0})
+    empty_v1 = sorted({_safe_name(i.filename) for i in v1_infos
+                       if i.file_size == 0})
     debug = False
     oversized, unreadable, spent = [], [], 0
     for info in v1_infos:   # every copy, dupes included
@@ -1177,14 +1210,26 @@ def _signing_info(path: Path, infos: list[zipfile.ZipInfo],
         except _ZIP_ERRORS:
             unreadable.append(name)  # corrupt != clean, say so
     pairs = _signing_block_pairs(path)
-    schemes = sorted({_SIG_SCHEMES[i] for i in pairs if i in _SIG_SCHEMES})
-    if not debug:
-        debug = any(_certs_contain_debug(pairs[i])
-                    for i in pairs if i in _SIG_SCHEMES)
+    schemes, malformed = set(), set()
+    for pair_id, value in pairs.items():
+        scheme = _SIG_SCHEMES.get(pair_id)
+        if scheme is None:
+            continue
+        if scheme == "v4":
+            schemes.add(scheme)   # different layout, no signer walk
+            continue
+        valid, cert_debug = _signer_certs(value)
+        if valid:
+            schemes.add(scheme)
+            debug = debug or cert_debug
+        else:
+            malformed.add(scheme)
     return {
         "v2_or_newer_block": bool(schemes),
-        "schemes": schemes,
+        "schemes": sorted(schemes),
+        "malformed_schemes": sorted(malformed),
         "v1_signature_files": v1,
+        "empty_signature_files": empty_v1,
         "debug_certificate": debug,
         "oversized_signature_files": sorted(set(oversized)),
         "unreadable_signature_files": sorted(set(unreadable)),
@@ -1230,6 +1275,25 @@ def _signing_findings(signing: dict) -> list[Finding]:
             + ", ".join(signing["unreadable_signature_files"]) + ".",
             ", ".join(signing["unreadable_signature_files"]),
             "Verify the signing certificate with apksigner."))
+    if signing.get("malformed_schemes"):
+        findings.append(Finding(
+            "AH080", "info",
+            "Scan incomplete: malformed signing block",
+            "The APK signing block carries "
+            + "/".join(signing["malformed_schemes"])
+            + " pair(s) whose signer structure doesn't parse to a "
+            "certificate, so they don't count as signing. Android "
+            "would reject this as unsigned/invalid.",
+            "APK signing block",
+            "Verify signing with apksigner; rebuild and re-sign."))
+    if signing.get("empty_signature_files"):
+        findings.append(Finding(
+            "AH080", "info",
+            "Scan incomplete: empty signature file",
+            "A v1 signature file is empty, so it signs nothing: "
+            + ", ".join(signing["empty_signature_files"]) + ".",
+            ", ".join(signing["empty_signature_files"]),
+            "Verify signing with apksigner; rebuild and re-sign."))
     if not signing["v1_signature_files"] and not signing["v2_or_newer_block"]:
         findings.append(Finding(
             "AH062", "info", "No signing material found",
@@ -1241,11 +1305,33 @@ def _signing_findings(signing: dict) -> list[Finding]:
 
 def _network_config_findings(archive: zipfile.ZipFile,
                              infos: list[zipfile.ZipInfo],
-                             endpoints: _EndpointCollector | None = None
+                             endpoints: _EndpointCollector | None = None,
+                             reference=None
                              ) -> list[Finding]:
-    """The manifest only references the config by resource id, so instead
-    of resolving resources.arsc we just scan res/xml/*.xml for a
-    <network-security-config> root. Good enough, and honest about it."""
+    """Scan the network security config the manifest actually uses.
+
+    No android:networkSecurityConfig attribute means the platform
+    default applies and any res/xml file lying around is inactive;
+    flagging it was a high-severity false positive on apps carrying
+    an unused sample config. A plain @xml/name reference (apktool
+    manifest) names the one file. A binary resource id (@7f0d0001)
+    can't be resolved without resources.arsc, so then every res/xml
+    candidate is scanned, as before."""
+    references = reference if isinstance(reference, list) \
+        else [reference]
+    references = [r for r in references if r]
+    if not references:
+        return []
+    # Named references restrict to those files; any unresolvable
+    # (binary resource id) reference means scan every candidate.
+    ref_names = set()
+    for ref in references:
+        match = re.fullmatch(r"@(?:android:)?xml/([A-Za-z0-9_.-]+)",
+                             str(ref).strip())
+        if not match:
+            ref_names = None
+            break
+        ref_names.add(match.group(1) + ".xml")
     findings: list[Finding] = []
     scanned = spent = 0
     skipped_candidate = ""
@@ -1261,7 +1347,9 @@ def _network_config_findings(archive: zipfile.ZipFile,
     ordered = sorted(
         (i for i in infos
          if i.filename.startswith("res/")
-         and i.filename.endswith(".xml")),
+         and i.filename.endswith(".xml")
+         and (ref_names is None
+              or i.filename.rsplit("/", 1)[-1] in ref_names)),
         key=lambda i: (not re.match(r"res/xml[^/]*/", i.filename),
                        not likely(i), i.file_size, i.filename))
     for info in ordered:
@@ -1300,11 +1388,14 @@ def _network_config_findings(archive: zipfile.ZipFile,
         # normal dev setup, not a release finding. Dedupe per rule per
         # file — five domain-configs with cleartext is one finding.
 
-        def visit(node, in_debug: bool) -> None:
+        # Iterative walk (depth cap is 512; recursion spent a frame
+        # per level). Ancestry matters: debug-overrides only applies
+        # to debuggable builds.
+        stack = [(root, False)]
+        while stack:
+            node, in_debug = stack.pop()
             in_debug = in_debug or node.name == "debug-overrides"
             if endpoints is not None and node.name == "domain" and node.text:
-                # <domain>api.example.com</domain> is an endpoint the
-                # URL regexes can't see (no scheme/port/path).
                 endpoints.add(
                     _normalize_bare(node.text.strip(), None, None, "host"),
                     f"{shown} (network-security-config)")
@@ -1333,10 +1424,8 @@ def _network_config_findings(archive: zipfile.ZipFile,
                         "Trust system CAs only in release builds; keep user "
                         "CAs inside <debug-overrides>.",
                     ))
-            for child in node.children:
-                visit(child, in_debug)
-
-        visit(root, False)
+            stack.extend((child, in_debug)
+                         for child in reversed(node.children))
     if unreadable:
         names = sorted(set(unreadable))
         findings.append(Finding(
@@ -1579,8 +1668,9 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
             # The extra read is capped by what's LEFT of the budget —
             # it used to grab up to 8 MiB regardless and just note
             # the overdraft afterwards.
-            if depth == 0 and chunk[:4] == b"PK\x03\x04" and \
-                    name.lower().endswith((".zip", ".jar", ".apk")):
+            # By magic, not suffix: payload.bin holding a zip is the
+            # same hiding place as payload.zip.
+            if depth == 0 and chunk[:4] == b"PK\x03\x04":
                 extra = min(_MAX_NESTED_BYTES - len(chunk),
                             budget.remaining)
                 blob = chunk + (stream.read(extra) if extra > 0 else b"")
@@ -1669,7 +1759,7 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
                         break
                     if key in found:
                         break
-        if name.endswith(".dex") or "!classes" in name and name.endswith(".dex"):
+        if name.lower().endswith(".dex"):
             for variant in variants:
                 for match in _HTTP_RE.finditer(variant):
                     host = match.group(1).decode("ascii", errors="replace").lower()
@@ -1691,7 +1781,7 @@ def _secret_findings(archive: zipfile.ZipFile,
         if info.is_dir() or name == "AndroidManifest.xml":
             continue
         if not scan_secrets and endpoints is None \
-                and not name.endswith(".dex"):
+                and not name.lower().endswith(".dex"):
             continue  # AH056 only needs dex
         if budget.remaining <= 0:
             budget.exhausted = True

@@ -20,6 +20,8 @@ no innocent use, so they are high.
 from __future__ import annotations
 
 import struct
+import zlib
+from array import array
 from dataclasses import dataclass, field
 
 from .models import Finding
@@ -32,6 +34,38 @@ _MAX_STRING_SCAN = 8192
 # Algorithm strings ("AES/ECB/PKCS5Padding") are short. Only strings
 # this short get compared against the weak-crypto watchlist.
 _MAX_ALGO_STRING = 48
+# Descriptors/names we match are far shorter than this; a longer
+# string is never a rule hit, so don't copy it out of the blob.
+_MAX_NAME_CHARS = 1024
+# Total decoded descriptor/name chars per dex. String ids can all
+# point at overlapping suffixes of one long string, so per-string
+# caps alone still allow a small file to decode to gigabytes.
+_MAX_DECODED_CHARS = 32_000_000
+# Id-table caps. Bounds-checking against file size is not enough:
+# a 64MiB entry can declare 8M method ids and the Python set of
+# tuples for them is several hundred MB. Real dex files are orders
+# of magnitude below these (invoke indices are u16, after all).
+_MAX_STRING_IDS = 2_000_000
+_MAX_TYPE_IDS = 1_000_000
+_MAX_FIELD_IDS = 1_000_000
+_MAX_METHOD_IDS = 1_000_000
+_MAX_CLASS_DEFS = 200_000
+_NO_INDEX = 0xFFFFFFFF
+_ACC_INTERFACE = 0x200
+
+# Only method/field refs with these names can ever fire a rule, so
+# only those are retained (counts keep the totals). Retaining every
+# ref was the memory blowup above; owner resolution happens in
+# dex_findings, where the class hierarchy from every dex is known.
+_RELEVANT_METHOD_NAMES = {
+    "exec", "start", "<init>", "loadDex", "addJavascriptInterface",
+    "setJavaScriptEnabled", "setAllowUniversalAccessFromFileURLs",
+    "setAllowFileAccessFromFileURLs", "getInstance", "proceed",
+    "getDeviceId", "getImei", "getMeid", "getSubscriberId",
+    "getSimSerialNumber", "getLine1Number", "getSerial",
+    "getMacAddress", "getAddress", "readObject",
+}
+_RELEVANT_FIELD_NAMES = {"ALLOW_ALL_HOSTNAME_VERIFIER"}
 
 
 class DexError(ValueError):
@@ -40,14 +74,26 @@ class DexError(ValueError):
 
 @dataclass
 class DexRefs:
+    # Rule-relevant refs only (see _RELEVANT_METHOD_NAMES); the
+    # *_count fields keep the real table sizes for metadata.
     methods: set[tuple[str, str]] = field(default_factory=set)   # (owner, name)
     fields: set[tuple[str, str]] = field(default_factory=set)    # (owner, name)
-    types: set[str] = field(default_factory=set)                 # descriptors
-    # descriptor -> interfaces it implements (defined classes only)
+    types: set[str] = field(default_factory=set)                 # interesting descriptors
+    # descriptor -> direct interfaces (defined classes/interfaces)
     implements: dict[str, set[str]] = field(default_factory=dict)
+    # descriptor -> superclass descriptor (defined classes only).
+    # This is what lets a method ref owned by an app subclass of
+    # WebView/DexClassLoader/ObjectInputStream resolve to the
+    # dangerous API it actually invokes.
+    supers: dict[str, str] = field(default_factory=dict)
+    interface_classes: set[str] = field(default_factory=set)
     # short strings that matched the weak-crypto watchlist, verbatim
     algo_strings: set[str] = field(default_factory=set)
     string_count: int = 0
+    type_count: int = 0
+    field_count: int = 0
+    method_count: int = 0
+    checksum_ok: bool = True
 
 
 def _uleb128(blob: bytes, off: int) -> tuple[int, int]:
@@ -106,6 +152,20 @@ def parse_dex(blob: bytes) -> DexRefs:
     if file_size > len(blob):
         raise DexError(f"truncated dex (header says {file_size} bytes, "
                        f"entry has {len(blob)})")
+    if file_size < _HEADER_SIZE:
+        raise DexError(f"bad file_size {file_size}")
+    # Tables live inside the declared file_size. Bytes past it are
+    # appended junk Android never reads; scanning them fabricated
+    # refs (and hid real ones behind a second set of tables).
+    blob = blob[:file_size]
+    for what, size, cap in (
+            ("string_ids", string_ids_size, _MAX_STRING_IDS),
+            ("type_ids", type_ids_size, _MAX_TYPE_IDS),
+            ("field_ids", field_ids_size, _MAX_FIELD_IDS),
+            ("method_ids", method_ids_size, _MAX_METHOD_IDS),
+            ("class_defs", class_defs_size, _MAX_CLASS_DEFS)):
+        if size > cap:
+            raise DexError(f"{what} table implausibly large ({size})")
 
     string_ids_off = _section(blob, string_ids_size, string_ids_off, 4,
                               "string_ids")
@@ -117,53 +177,53 @@ def parse_dex(blob: bytes) -> DexRefs:
     class_defs_off = _section(blob, class_defs_size, class_defs_off, 32,
                               "class_defs")
 
-    string_offsets = struct.unpack_from(f"<{string_ids_size}I", blob,
-                                        string_ids_off) \
-        if string_ids_size else ()
+    if string_ids_size and array("I").itemsize == 4:
+        string_offsets = array(
+            "I", blob[string_ids_off:string_ids_off + 4 * string_ids_size])
+    elif string_ids_size:
+        string_offsets = struct.unpack_from(
+            f"<{string_ids_size}I", blob, string_ids_off)
+    else:
+        string_offsets = ()
 
+    # Cache by offset, not index: 50k string ids pointing at the
+    # same 8k string used to decode (and retain) 50k copies.
     cache: dict[int, str] = {}
+    decoded = [0]
 
     def string_at(idx: int) -> str:
-        if idx in cache:
-            return cache[idx]
         if idx >= len(string_offsets):
             raise DexError(f"string index {idx} out of range")
         off = string_offsets[idx]
+        if off in cache:
+            return cache[off]
         if off >= len(blob):
             raise DexError(f"string offset {off} out of bounds")
-        _utf16_len, pos = _uleb128(blob, off)
-        end = blob.find(b"\x00", pos, pos + _MAX_STRING_SCAN)
-        if end == -1:
-            # Absurdly long string: not a descriptor/name we match
-            # on. Empty string simply never matches a rule.
-            text = ""
+        utf16_len, pos = _uleb128(blob, off)
+        if utf16_len > _MAX_NAME_CHARS:
+            text = ""   # never a descriptor/name we match on
         else:
-            # MUTF-8: plain utf-8 decoding with replacement is fine
-            # for the ASCII descriptors/names we compare against.
-            text = blob[pos:end].decode("utf-8", errors="replace")
-        cache[idx] = text
+            end = blob.find(b"\x00", pos, pos + _MAX_STRING_SCAN)
+            if end == -1:
+                text = ""
+            else:
+                # MUTF-8: plain utf-8 decoding with replacement is
+                # fine for the ASCII descriptors/names we compare.
+                text = blob[pos:end].decode("utf-8", errors="replace")
+            decoded[0] += len(text)
+            if decoded[0] > _MAX_DECODED_CHARS:
+                raise DexError("dex strings decode to too much text")
+        cache[off] = text
         return text
 
-    refs = DexRefs(string_count=string_ids_size)
-
-    # Weak-crypto watchlist: compare raw bytes of short strings, no
-    # decode of the whole string table. The utf16 length prefix lets
-    # us skip long strings without even looking for the NUL.
-    for off in string_offsets:
-        if off >= len(blob):
-            raise DexError(f"string offset {off} out of bounds")
-        try:
-            utf16_len, pos = _uleb128(blob, off)
-        except DexError:
-            raise
-        if utf16_len > _MAX_ALGO_STRING:
-            continue
-        end = blob.find(b"\x00", pos, pos + _MAX_ALGO_STRING + 1)
-        if end == -1:
-            continue
-        raw = blob[pos:end]
-        if _is_weak_algo_string(raw):
-            refs.algo_strings.add(raw.decode("ascii", errors="replace"))
+    refs = DexRefs(
+        string_count=string_ids_size, type_count=type_ids_size,
+        field_count=field_ids_size, method_count=method_ids_size,
+        # ART rejects a dex whose Adler-32 doesn't match; a mismatch
+        # means tampered/packed/hand-built, worth an info finding
+        # even though the tables still parse.
+        checksum_ok=zlib.adler32(blob[12:]) & 0xFFFFFFFF
+        == struct.unpack_from("<I", blob, 8)[0])
 
     type_descriptors: list[str] = []
     for i in range(type_ids_size):
@@ -171,7 +231,9 @@ def parse_dex(blob: bytes) -> DexRefs:
             "<I", blob, type_ids_off + 4 * i)
         descriptor = string_at(descriptor_idx)
         type_descriptors.append(descriptor)
-        if descriptor:
+        if descriptor.endswith("/NoopHostnameVerifier;") or descriptor in (
+                "Ljavax/net/ssl/X509TrustManager;",
+                "Ljavax/net/ssl/HostnameVerifier;"):
             refs.types.add(descriptor)
 
     def type_at(idx: int) -> str:
@@ -182,20 +244,34 @@ def parse_dex(blob: bytes) -> DexRefs:
     for i in range(field_ids_size):
         class_idx, _type_idx, name_idx = struct.unpack_from(
             "<HHI", blob, field_ids_off + 8 * i)
-        refs.fields.add((type_at(class_idx), string_at(name_idx)))
+        name = string_at(name_idx)
+        if name in _RELEVANT_FIELD_NAMES:
+            refs.fields.add((type_at(class_idx), name))
 
     for i in range(method_ids_size):
         class_idx, _proto_idx, name_idx = struct.unpack_from(
             "<HHI", blob, method_ids_off + 8 * i)
-        refs.methods.add((type_at(class_idx), string_at(name_idx)))
+        name = string_at(name_idx)
+        if name in _RELEVANT_METHOD_NAMES:
+            refs.methods.add((type_at(class_idx), name))
 
-    # Defined classes and the interfaces they implement. This is how
-    # a custom TrustManager is spotted precisely: the type alone
+    # Defined classes: superclass + direct interfaces. This is how
+    # a custom TrustManager is spotted precisely (the type alone
     # shows up in any OkHttp app's proto table, but a class in *this*
-    # dex implementing X509TrustManager is a deliberate act.
+    # dex implementing X509TrustManager is a deliberate act), and
+    # how subclass-owned method refs resolve to their real API.
     for i in range(class_defs_size):
-        (class_idx, _access, _super_idx, interfaces_off) = \
+        (class_idx, access, super_idx, interfaces_off) = \
             struct.unpack_from("<IIII", blob, class_defs_off + 32 * i)
+        cls = type_at(class_idx)
+        if not cls:
+            continue
+        if access & _ACC_INTERFACE:
+            refs.interface_classes.add(cls)
+        if super_idx != _NO_INDEX:
+            superclass = type_at(super_idx)
+            if superclass:
+                refs.supers.setdefault(cls, superclass)
         if not interfaces_off:
             continue
         if interfaces_off + 4 > len(blob):
@@ -203,14 +279,30 @@ def parse_dex(blob: bytes) -> DexRefs:
         (count,) = struct.unpack_from("<I", blob, interfaces_off)
         if count > (len(blob) - interfaces_off - 4) // 2:
             raise DexError("interfaces list out of bounds")
-        ifaces = set()
-        for j in range(count):
-            (type_idx,) = struct.unpack_from(
-                "<H", blob, interfaces_off + 4 + 2 * j)
-            ifaces.add(type_at(type_idx))
+        ifaces = {type_at(struct.unpack_from(
+            "<H", blob, interfaces_off + 4 + 2 * j)[0])
+            for j in range(count)}
+        ifaces.discard("")
         if ifaces:
-            refs.implements.setdefault(type_at(class_idx), set()) \
-                .update(ifaces)
+            refs.implements.setdefault(cls, set()).update(ifaces)
+
+    # Weak-crypto watchlist, only when a getInstance ref exists to
+    # pair with (scanning every string in every dex was pure cost
+    # for apps with no crypto calls). Compare raw bytes of short
+    # strings; the utf16 length prefix skips long ones cheaply.
+    if any(name == "getInstance" for _owner, name in refs.methods):
+        for off in string_offsets:
+            if off >= len(blob):
+                raise DexError(f"string offset {off} out of bounds")
+            utf16_len, pos = _uleb128(blob, off)
+            if utf16_len > _MAX_ALGO_STRING:
+                continue
+            end = blob.find(b"\x00", pos, pos + _MAX_ALGO_STRING + 1)
+            if end == -1:
+                continue
+            raw = blob[pos:end]
+            if _is_weak_algo_string(raw):
+                refs.algo_strings.add(raw.decode("ascii", errors="replace"))
     return refs
 
 
@@ -312,6 +404,14 @@ _DESERIALIZE_APIS = {
 # HostnameVerifier in every app that uses it, and flagging that
 # would make AH094 fire on half the Play Store. (Verified against
 # real APKs — this was the first false positive the rule produced.)
+# The real ALLOW_ALL_HOSTNAME_VERIFIER lives on Apache HttpClient's
+# SSLSocketFactory. The same field name on an app's own constants
+# class is just a name; that used to fire high.
+_ALLOW_ALL_OWNERS = {
+    "Lorg/apache/http/conn/ssl/SSLSocketFactory;",
+    "Lorg/apache/http/conn/ssl/AllowAllHostnameVerifier;",
+}
+
 _KNOWN_GOOD_TLS_IMPLS = {
     "Lokhttp3/internal/tls/OkHostnameVerifier;",
     "Lcom/android/org/conscrypt/TrustManagerImpl;",
@@ -324,14 +424,106 @@ def _max_severity(severities) -> str:
     return max(severities, key=lambda s: _SEVERITY_RANK[s])
 
 
-def _method_rule(rule_id, title, detail, remediation, table, per_file):
+class _Hierarchy:
+    """Defined-class hierarchy merged across every dex in the APK.
+
+    Method refs name the receiver type the compiler saw, so calling
+    addJavascriptInterface on an app subclass of WebView produces a
+    method_id owned by the subclass, not by WebView. Matching only
+    the exact owner missed every such call. Walking the superclass
+    chain (defined classes only, cycle-safe) resolves it back."""
+
+    def __init__(self, per_file: dict[str, DexRefs]):
+        self.supers: dict[str, str] = {}
+        self.implements: dict[str, set[str]] = {}
+        self.interface_classes: set[str] = set()
+        for refs in per_file.values():
+            for cls, superclass in refs.supers.items():
+                self.supers.setdefault(cls, superclass)
+            for cls, ifaces in refs.implements.items():
+                self.implements.setdefault(cls, set()).update(ifaces)
+            self.interface_classes |= refs.interface_classes
+        self._tls_memo: dict[str, set[str]] = {}
+
+    def chain(self, owner: str):
+        seen = set()
+        current = owner
+        while current and current not in seen and len(seen) < 128:
+            yield current
+            seen.add(current)
+            current = self.supers.get(current, "")
+
+    def resolve(self, owner: str, name: str, table: dict) -> str | None:
+        """The table owner this ref resolves to, if any."""
+        for candidate in self.chain(owner):
+            if (candidate, name) in table:
+                return candidate
+        return None
+
+    def has_method(self, refs: DexRefs, owner: str, name: str) -> bool:
+        table = {(owner, name): None}
+        return any(self.resolve(o, n, table)
+                   for o, n in refs.methods if n == name)
+
+    def tls_interfaces(self, cls: str) -> set[str]:
+        """X509TrustManager/HostnameVerifier reachable from cls via
+        superclasses and superinterfaces, memoised so a crafted
+        100k-deep chain stays linear."""
+        relevant = {"Ljavax/net/ssl/X509TrustManager;",
+                    "Ljavax/net/ssl/HostnameVerifier;"}
+        if cls in self._tls_memo:
+            return self._tls_memo[cls]
+        # iterative post-order over supers + interface-extends
+        stack = [(cls, False)]
+        visiting = set()
+        while stack:
+            node, expanded = stack.pop()
+            if node in self._tls_memo:
+                continue
+            if not expanded:
+                if node in visiting:
+                    self._tls_memo[node] = set()
+                    continue
+                visiting.add(node)
+                stack.append((node, True))
+                parent = self.supers.get(node)
+                if parent and parent not in self._tls_memo:
+                    stack.append((parent, False))
+                for iface in self.implements.get(node, ()):
+                    if iface not in relevant \
+                            and iface not in self._tls_memo:
+                        stack.append((iface, False))
+            else:
+                visiting.discard(node)
+                found = set()
+                parent = self.supers.get(node)
+                if parent:
+                    found |= self._tls_memo.get(parent, set())
+                for iface in self.implements.get(node, ()):
+                    if iface in relevant:
+                        found.add(iface)
+                    else:
+                        found |= self._tls_memo.get(iface, set())
+                self._tls_memo[node] = found
+        return self._tls_memo.get(cls, set())
+
+
+def _evidence_api(owner: str, name: str, resolved: str) -> str:
+    if resolved == owner:
+        return _pretty(owner, name)
+    return f"{_pretty(resolved, name)} via {_pretty(owner, name)}"
+
+
+def _method_rule(rule_id, title, detail, remediation, table, per_file,
+                 hierarchy: _Hierarchy):
     hits = _Hits()
     severities = []
     for where, refs in per_file.items():
-        for (owner, name), severity in table.items():
-            if (owner, name) in refs.methods:
-                hits.add(_pretty(owner, name), where)
-                severities.append(severity)
+        for owner, name in refs.methods:
+            resolved = hierarchy.resolve(owner, name, table)
+            if resolved is not None:
+                hits.add(_evidence_api(owner, name, resolved), where)
+                severities.append(table[(resolved, name)])
     if not hits:
         return None
     return Finding(rule_id, _max_severity(severities), title, detail,
@@ -344,6 +536,7 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
     findings: list[Finding] = []
     if not per_file:
         return findings
+    hierarchy = _Hierarchy(per_file)
 
     finding = _method_rule(
         "AH090", "Command execution APIs referenced in dex",
@@ -353,7 +546,7 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
         "doesn't prove the call is reachable, so go read the call site.",
         "Avoid shelling out; if you must, never build the command "
         "from untrusted input.",
-        _EXEC_APIS, per_file)
+        _EXEC_APIS, per_file, hierarchy)
     if finding:
         findings.append(finding)
 
@@ -365,7 +558,7 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
         "frameworks do this legitimately, droppers do it too.",
         "Ship code in the APK; if you load plugins, verify their "
         "signatures before loading and never load from writable storage.",
-        _DYNLOAD_APIS, per_file)
+        _DYNLOAD_APIS, per_file, hierarchy)
     if finding:
         findings.append(finding)
 
@@ -376,18 +569,23 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
     # access setters are dangerous regardless.
     bridge, js_enabled, file_access = _Hits(), False, _Hits()
     for where, refs in per_file.items():
-        if ("Landroid/webkit/WebView;", "addJavascriptInterface") \
-                in refs.methods:
-            bridge.add("android.webkit.WebView.addJavascriptInterface",
-                       where)
-        if ("Landroid/webkit/WebSettings;", "setJavaScriptEnabled") \
-                in refs.methods:
-            js_enabled = True
-        for setter in ("setAllowUniversalAccessFromFileURLs",
-                       "setAllowFileAccessFromFileURLs"):
-            if ("Landroid/webkit/WebSettings;", setter) in refs.methods:
-                file_access.add(f"android.webkit.WebSettings.{setter}",
-                                where)
+        for owner, name in refs.methods:
+            if name == "addJavascriptInterface" and hierarchy.resolve(
+                    owner, name,
+                    {("Landroid/webkit/WebView;", name): None}):
+                bridge.add(_evidence_api(
+                    owner, name, "Landroid/webkit/WebView;"), where)
+            elif name == "setJavaScriptEnabled" and hierarchy.resolve(
+                    owner, name,
+                    {("Landroid/webkit/WebSettings;", name): None}):
+                js_enabled = True
+            elif name in ("setAllowUniversalAccessFromFileURLs",
+                          "setAllowFileAccessFromFileURLs") \
+                    and hierarchy.resolve(
+                        owner, name,
+                        {("Landroid/webkit/WebSettings;", name): None}):
+                file_access.add(_evidence_api(
+                    owner, name, "Landroid/webkit/WebSettings;"), where)
     if bridge or file_access:
         hits = _Hits()
         hits.apis.update(bridge.apis)
@@ -425,9 +623,10 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
     # MessageDigest in classes.dex is not evidence about either.
     cipher_hits, digest_hits = _Hits(), _Hits()
     for where, refs in per_file.items():
-        cipher = ("Ljavax/crypto/Cipher;", "getInstance") in refs.methods
-        digest = ("Ljava/security/MessageDigest;", "getInstance") \
-            in refs.methods
+        cipher = hierarchy.has_method(
+            refs, "Ljavax/crypto/Cipher;", "getInstance")
+        digest = hierarchy.has_method(
+            refs, "Ljava/security/MessageDigest;", "getInstance")
         # "AES" and "aes" in one dex are one piece of evidence
         seen_algos = set()
         for algo in sorted(refs.algo_strings):
@@ -469,18 +668,37 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
     # — pinning code looks exactly like trust-all code from here.
     tls_hits, tls_severities, tls_notes = _Hits(), [], []
     for where, refs in per_file.items():
-        if ("Landroid/webkit/SslErrorHandler;", "proceed") in refs.methods:
-            tls_hits.add("android.webkit.SslErrorHandler.proceed", where)
-            tls_severities.append("high")
-            tls_notes.append(
-                "SslErrorHandler.proceed() tells the WebView to load "
-                "the page despite the certificate error")
+        for owner, name in refs.methods:
+            if name == "proceed" and hierarchy.resolve(
+                    owner, name,
+                    {("Landroid/webkit/SslErrorHandler;", name): None}):
+                tls_hits.add(_evidence_api(
+                    owner, name, "Landroid/webkit/SslErrorHandler;"),
+                    where)
+                tls_severities.append("high")
+                tls_notes.append(
+                    "SslErrorHandler.proceed() tells the WebView to load "
+                    "the page despite the certificate error")
         for (owner, name) in refs.fields:
-            if name == "ALLOW_ALL_HOSTNAME_VERIFIER":
-                tls_hits.add(_pretty(owner, name), where)
+            if name != "ALLOW_ALL_HOSTNAME_VERIFIER":
+                continue
+            resolved = next(
+                (c for c in hierarchy.chain(owner)
+                 if c in _ALLOW_ALL_OWNERS), None)
+            if resolved:
+                tls_hits.add(_evidence_api(owner, name, resolved), where)
                 tls_severities.append("high")
                 tls_notes.append(
                     "ALLOW_ALL_HOSTNAME_VERIFIER accepts any hostname")
+            else:
+                # Same name, unknown class: could be an app constant
+                # that happens to share the name. Low, not high.
+                tls_hits.add(_pretty(owner, name), where)
+                tls_severities.append("low")
+                tls_notes.append(
+                    "a field named ALLOW_ALL_HOSTNAME_VERIFIER on a "
+                    "class that isn't Apache's SSLSocketFactory — "
+                    "check whether it really is a hostname verifier")
         for descriptor in refs.types:
             if descriptor.endswith("/NoopHostnameVerifier;"):
                 tls_hits.add(
@@ -488,21 +706,30 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
                 tls_severities.append("medium")
                 tls_notes.append(
                     "NoopHostnameVerifier accepts any hostname")
-        for cls, ifaces in refs.implements.items():
-            if cls in _KNOWN_GOOD_TLS_IMPLS:
-                continue
-            for iface in sorted(ifaces):
-                if iface in ("Ljavax/net/ssl/X509TrustManager;",
-                             "Ljavax/net/ssl/HostnameVerifier;"):
-                    tls_hits.add(
-                        f"{cls[1:-1].replace('/', '.')} implements "
-                        f"{iface[1:-1].replace('/', '.')}", where)
-                    tls_severities.append("low")
-                    tls_notes.append(
-                        "a custom TrustManager/HostnameVerifier is "
-                        "defined in the dex — pinning and trust-all "
-                        "look the same at reference level, read the "
-                        "implementation")
+    # Defined implementations, including via superclass or a
+    # subinterface of X509TrustManager/HostnameVerifier. Interface
+    # declarations themselves are not implementations.
+    defined = set(hierarchy.supers) | set(hierarchy.implements)
+    # attribute each class to a dex that defines it, for evidence
+    defined_in: dict[str, str] = {}
+    for where, refs in per_file.items():
+        for cls in set(refs.supers) | set(refs.implements):
+            defined_in.setdefault(cls, where)
+    for cls in sorted(defined):
+        if cls in _KNOWN_GOOD_TLS_IMPLS \
+                or cls in hierarchy.interface_classes:
+            continue
+        for iface in sorted(hierarchy.tls_interfaces(cls)):
+            tls_hits.add(
+                f"{cls[1:-1].replace('/', '.')} implements "
+                f"{iface[1:-1].replace('/', '.')}",
+                defined_in.get(cls, "classes.dex"))
+            tls_severities.append("low")
+            tls_notes.append(
+                "a custom TrustManager/HostnameVerifier is "
+                "defined in the dex — pinning and trust-all "
+                "look the same at reference level, read the "
+                "implementation")
     if tls_hits:
         findings.append(Finding(
             "AH094", _max_severity(tls_severities),
@@ -521,7 +748,7 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
         "most apps don't need them.",
         "Use an app-scoped id (or the advertising id with consent) "
         "instead of hardware identifiers.",
-        _DEVICE_ID_APIS, per_file)
+        _DEVICE_ID_APIS, per_file, hierarchy)
     if finding:
         findings.append(finding)
 
@@ -532,7 +759,7 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
         "any gadget chain is on the classpath.",
         "Don't deserialize untrusted input; use a data format "
         "(JSON/protobuf) with explicit schemas.",
-        _DESERIALIZE_APIS, per_file)
+        _DESERIALIZE_APIS, per_file, hierarchy)
     if finding:
         findings.append(finding)
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
@@ -15,10 +16,17 @@ _LEVEL = {"critical": "error", "high": "error", "medium": "warning",
 import re as _re
 
 _ANSI_RE = _re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b.")
-_CONTROL_RE = _re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_CONTROL_RE = _re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# Bidi overrides/isolates and directional marks: a package or
+# component name carrying U+202E renders reversed in terminals and
+# PR comments (trojan-source style), which is exactly where these
+# reports get pasted.
+_BIDI_RE = _re.compile(
+    "[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 
 
-def clean(text) -> str:
+@lru_cache(maxsize=8192)
+def _clean_cached(text: str) -> str:
     """APK-derived strings are attacker-controlled. Flatten them for
     text/markdown reports: no ANSI escapes, no control chars, no
     embedded newlines that could forge extra report lines or CI
@@ -26,10 +34,18 @@ def clean(text) -> str:
     a flattened value can no longer start a line). Credential shapes
     get scrubbed too — a secret used as a filename or an app label
     shouldn't ride into the report just because it's "only" a name."""
-    out = _ANSI_RE.sub("", _redact_secret_shapes(str(text)))
+    out = _ANSI_RE.sub("", _redact_secret_shapes(text))
+    out = _BIDI_RE.sub("", out)
     out = _CONTROL_RE.sub(" ", out)
     out = out.replace("\r", " ").replace("\n", " ").replace("\t", " ")
     return _re.sub(r" {2,}", " ", out).strip()
+
+
+def clean(text) -> str:
+    # Cached: a manifest with 20k exported components repeats the
+    # same detail/remediation strings 20k times, and redaction is
+    # ~30 regexes a pop. That was most of SARIF generation time.
+    return _clean_cached(str(text))
 
 
 def md_cell(text) -> str:
@@ -42,13 +58,26 @@ def md_cell(text) -> str:
     return out
 
 
+def _scrub_text(text: str) -> str:
+    out = _ANSI_RE.sub("", _redact_secret_shapes(text))
+    out = _BIDI_RE.sub("", out)
+    out = _CONTROL_RE.sub(" ", out)
+    return out.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+
+
 def scrub_obj(obj):
-    # belt and braces for the structured formats: scrub every string
-    # in the dict, whatever field it ended up in
+    # Belt and braces for the structured formats: scrub every string
+    # in the dict, whatever field it ended up in — keys included. A
+    # secret used as an attribute *name* used to ride into JSON
+    # untouched because only values were scrubbed. Control/bidi
+    # flattening too: SARIF rule names and SDK evidence are rendered
+    # by GitHub, and a newline + "::error::" in a component name is
+    # a forged workflow command waiting for a log paste.
     if isinstance(obj, str):
-        return _redact_secret_shapes(obj)
+        return _scrub_text(obj)
     if isinstance(obj, dict):
-        return {k: scrub_obj(v) for k, v in obj.items()}
+        return {_scrub_text(str(k)): scrub_obj(v)
+                for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [scrub_obj(v) for v in obj]
     return obj
@@ -140,9 +169,18 @@ def _sarif_uri(target: str) -> str:
             return quote(rel.as_posix(), safe="/")
         except ValueError:
             return quote(path.name, safe="/")
-    parts = [p for p in path.parts if p not in ("", ".")]
-    while parts and parts[0] == "..":
-        parts.pop(0)
+    # Resolve . and .. lexically anywhere in the path, not just a
+    # leading ../ chain: a/../../etc/passwd.apk used to pass through
+    # as-is and point the alert outside the repo.
+    parts: list[str] = []
+    for part in path.parts:
+        if part in ("", ".", "/"):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part)
     return quote("/".join(parts) or path.name, safe="/")
 
 
@@ -171,10 +209,10 @@ def to_sarif(result: ScanResult) -> str:
     for f in result.visible_findings:
         rules.setdefault(f.rule_id, {
             "id": f.rule_id,
-            "name": _truncate(f.title),
-            "shortDescription": {"text": _truncate(f.title)},
-            "fullDescription": {"text": f.detail},
-            "help": {"text": f.remediation or f.detail},
+            "name": _truncate(clean(f.title)),
+            "shortDescription": {"text": _truncate(clean(f.title))},
+            "fullDescription": {"text": clean(f.detail)},
+            "help": {"text": clean(f.remediation or f.detail)},
             "defaultConfiguration": {"level": _LEVEL[f.severity]},
             "properties": {"severity": f.severity, "tags": ["security", "android"]},
         })

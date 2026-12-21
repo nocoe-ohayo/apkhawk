@@ -71,7 +71,9 @@ from apk, it sniff which.
   admin/notification listener services, dangerous permission
   pile-up, combos like READ_SMS + INTERNET
 - custom permission with protectionLevel=normal guarding your stuff
-- network config: cleartext permitted, trusting user CA
+- network config: cleartext permitted, trusting user CA. only the
+  config manifest actually reference, unused sample file in res/xml
+  is not active, not flagged
 - signing: debug cert, v1-only, no signing material
 - secrets in dex/assets/manifest meta-data: AWS, Google/Firebase,
   Slack, GitHub incl fine-grained PAT, private key block, Stripe
@@ -85,8 +87,9 @@ from apk, it sniff which.
   SslErrorHandler.proceed and home-grown TrustManager, device id
   api (IMEI, serial, MAC...), ObjectInputStream.readObject.
   it parse string_ids/type_ids/field_ids/method_ids in every .dex,
-  assets payload included. exact owner+name match. a string that
-  just say "exec" don't fire
+  assets payload included. owner+name match, and subclass owner
+  resolve through class hierarchy, so MyWebView bridge still count.
+  a string that just say "exec" don't fire
 - old minSdk/targetSdk and legacy behavior they keep alive
 - if scan hit decompression budget, that's AH080 finding. partial
   scan never pretend it's clean
@@ -134,7 +137,9 @@ apkhawk app.apk --write-baseline baseline.json
 apkhawk app.apk --baseline baseline.json --fail-on high
 ```
 
-old `--format json` report also work as baseline file.
+old `--format json` report also work as baseline file. one baseline
+entry suppress one occurrence, second same-looking finding still
+show up. baseline from other package name warn, not silent.
 
 github action ready made. it scan, upload SARIF to code scanning,
 then fail job if --fail-on tripped. upload first, otherwise finding
@@ -201,7 +206,7 @@ apkhawk say ok lol
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-177 tests. they build own binary AXML and real dex fixture in temp
+204 tests. they build own binary AXML and real dex fixture in temp
 dir, no sample binary needed.
 
 false positive? open issue with manifest bit that triggered it.
