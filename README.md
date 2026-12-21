@@ -1,26 +1,27 @@
-# APKHawk
+# apkhawk
 
 [![tests](https://github.com/nocoe-ohayo/apkhawk/actions/workflows/test.yml/badge.svg)](https://github.com/nocoe-ohayo/apkhawk/actions/workflows/test.yml)
-[![python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
-[![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](pyproject.toml)
 
-A small static security scanner for Android APKs. Point it at an `.apk`,
-get a report in about a second.
+hi, i'm nocoe. this is a small python thing that takes a quick look at
+an apk and tells you what's obviously wrong with it — debuggable?
+exported components with no permission guarding them? cleartext
+allowed? an api key just sitting in the dex? that kind of stuff.
 
-I kept running into the same situation: I want a quick first look at an
-APK — is it debuggable, what's exported, does it allow cleartext, is
-there an API key sitting in the dex — but the heavyweight tools want a
-JVM, a decompiler, and ten minutes of my life. APKHawk is the opposite
-of that. Pure Python, zero dependencies, no network calls. It reads the
-binary manifest itself (yes, real AXML, not just apktool output), pokes
-at the signing block, scans for bundled credentials, and tells you what
-looks off.
+i made it because i kept wanting that first look without the whole
+MobSF setup. MobSF is great when you actually want to dig in, but
+sometimes i just have an apk file and five minutes, and i don't want
+to install a jvm + jadx + a web ui for that. so: pure python 3.10+,
+no dependencies, no network calls, done in about a second. it parses
+the binary manifest itself (real AXML, not apktool output), checks
+the signing block, and greps the dex/assets for bundled credentials.
 
-It's a first pass, not an audit. Think of it as the thing you run
-*before* deciding whether an APK deserves a proper look in jadx.
+rough edges, so you know what you're getting: there's no dex api /
+code scanning yet — it reads strings out of the dex, it doesn't
+decompile or follow what the code actually does. resource references
+aren't resolved either. it's a first pass before you open jadx, not
+an audit. a clean run means "nothing obvious", never "safe".
 
-![APKHawk scanning a sample APK in a terminal, listing findings by severity](docs/apkhawk-scan.png)
+![apkhawk scanning a sample apk in a terminal, listing findings by severity](docs/apkhawk-scan.png)
 
 ## Quick start
 
@@ -278,35 +279,22 @@ found by scanning `res/xml/*.xml` for the right root element instead of
 resolving `resources.arsc` — simpler, and it works even when the
 manifest only references the config by resource id.
 
-## How it compares (honestly)
+## vs the bigger tools
 
-APKHawk is the smallest tool in this table on purpose. If you need
-depth, use the others — several of them are what APKHawk is a
-pre-filter for, not a replacement.
+short version: this one stays small on purpose. MobSF does real static + dynamic analysis and needs a
+docker image or a python/jdk stack (plus an emulator for the dynamic
+part). apkleaks decompiles with jadx and pulls out uris/secrets.
+APKiD tells you what packer/obfuscator was used. apkhawk does none
+of that depth — manifest, signing block, secret/endpoint strings,
+exit codes + SARIF for CI, that's the deal. i run it on every build
+and as a first look at an unknown apk, then reach for the others
+when something smells.
 
-| | APKHawk | MobSF | apkleaks | APKiD |
-|---|---|---|---|---|
-| What it is | First-pass static scan: manifest, signing block, secret/endpoint strings | Full static + dynamic analysis framework (Android/iOS/Windows), web UI + REST API | URI/endpoint/secret extraction from decompiled code | Packer/obfuscator/compiler fingerprinting ("PEiD for Android") |
-| Decompiles code | No — regex over raw dex/assets strings | Yes (jadx/apktool) + code-pattern rules | Yes (jadx), then regex over the output | No — YARA rules over dex/ELF |
-| Dynamic analysis | No | Yes (emulator/device, Frida, traffic capture) | No | No |
-| Manifest/permission checks | Yes, that's the core | Yes, plus much more | No | No |
-| Secrets & endpoints | Common vendor shapes + `--endpoints` inventory, evidence redacted | Yes, from decompiled code and files | Yes — its whole job, custom pattern files supported | No |
-| Packer/obfuscator ID | No (Chinese SDK fingerprints with `--sdks`, different thing) | Some | No | Yes — its whole job |
-| Runtime needs | Python 3.10+, zero dependencies, no Java, offline | Docker image or a Python/JDK stack; dynamic needs an emulator/device | Python + jadx (Java) | Python + YARA |
-| CI fit | CLI exit codes, SARIF, baseline/diff, GitHub Action | REST API / mobsfscan for source | Text/JSON output | JSON output |
-| Speed | ~a second | Minutes | Decompile-bound | Fast |
+## what it doesn't do
 
-Rule of thumb: run APKHawk in CI on every build and as a first look
-at an unknown APK. Reach for MobSF when you want a real assessment,
-apkleaks when you want every URI/secret jadx can surface, and APKiD
-when the question is "what is this packed/obfuscated with". A clean
-APKHawk run means "nothing obvious", never "safe".
-
-## Limitations (the honest list)
-
-- **Manifest-level, not code-level.** No decompilation, no data-flow
-  analysis. An exported activity that properly validates its intents
-  will still get flagged — that's your cue to go read it, not proof
+- **Manifest-level, not code-level.** No decompilation, no dex api
+  scanning, no data-flow analysis. An exported activity that
+  properly validates its intents will still get flagged — that's your cue to go read it, not proof
   it's exploitable.
 - **Resource references aren't resolved.** `@7f0d0001` stays
   `@7f0d0001`. Labels, icons and config file names may show as ids.
@@ -326,16 +314,13 @@ APKHawk run means "nothing obvious", never "safe".
   rejected with an explanation (protobuf manifest) — extract the base
   APK with bundletool first.
 
-## Roadmap
+## stuff i might add
 
-- [ ] Resolve `resources.arsc` string references
-- [ ] `.aab` (protobuf manifest) support
-- [x] Baseline/allowlist file for CI (`--baseline known-issues.json`)
-- [ ] More rules: deep-link intent filters, `WebView` bridge hints from
-      dex strings, `android:allowTaskReparenting`, tapjacking flags
-- [x] Compare two APK versions and diff the findings (`apkhawk diff`)
-- [x] Endpoint inventory (`--endpoints`: URLs/hosts/IPs, redacted)
-- [x] Wider secret shapes (Stripe/Telegram/JWT/webhooks/vendor tokens)
+resolving `resources.arsc` strings would be nice. `.aab` support
+too (right now it just tells you to extract the base apk). more
+rules when i run into real examples — deep links, webview bridges,
+that sort of thing. no promises on timing, i work on this when i
+have an apk in front of me that annoys me.
 
 ## Development
 
@@ -343,13 +328,12 @@ APKHawk run means "nothing obvious", never "safe".
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-The tests build their own binary AXML fixtures (there's a tiny encoder
-in `tests/axml_builder.py`) and assemble a fake APK in a temp dir, so
-the suite needs no sample binaries and runs in milliseconds.
+tests build their own binary AXML fixtures (`tests/axml_builder.py`)
+and a fake apk in a temp dir, so no sample binaries needed.
 
-Issues and PRs welcome — especially new rules with a real-world example
-of the thing they catch. If APKHawk flagged something dumb in your app,
-that's a bug report I want to read.
+found a false positive? open an issue with the manifest bit that
+triggered it, that's the most useful bug report there is. new rule
+ideas with a real example welcome too.
 
 ## License
 
@@ -357,8 +341,10 @@ MIT — see [LICENSE](LICENSE).
 
 ## nocoe's Android security toolbox
 
-- [MetaXray](https://github.com/nocoe-ohayo/metaxray) — zero-upload image metadata audit/scrub in the browser, re-audit 100→0
-- [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — Chinese Android SDK fingerprint database + detector CLI, 63 SDKs
-- **APKHawk** (this repo) — zero-dependency APK security scanner CLI, 34 rules, SARIF output
-- [android-vuln-hunter-skills](https://github.com/nocoe-ohayo/android-vuln-hunter-skills) — 16 agent skills that audit APKs like an Android security researcher
-- [VulnTriage MCP](https://github.com/nocoe-ohayo/vulntriage-mcp) — deterministic vuln triage MCP tools: scoring / CVSS / dedupe / Jira drafts
+other stuff i made, same general area:
+
+- [MetaXray](https://github.com/nocoe-ohayo/metaxray) — strip/check image metadata in the browser, nothing uploaded
+- [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — fingerprints for 63 chinese android SDKs (apkhawk's `--sdks` uses this)
+- **APKHawk** (this repo) — the apk checker above, 34 rules, SARIF out
+- [android-vuln-hunter-skills](https://github.com/nocoe-ohayo/android-vuln-hunter-skills) — 16 agent skills for poking at apks
+- [VulnTriage MCP](https://github.com/nocoe-ohayo/vulntriage-mcp) — scoring/cvss/dedupe helpers for vuln reports

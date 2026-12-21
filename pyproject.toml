@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "apkhawk"
 version = "0.3.0"
-description = "Static security scanner for Android APKs — manifest, exported components, cleartext, signing, bundled secrets. Zero dependencies."
+description = "quick apk security check in python, no deps"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
