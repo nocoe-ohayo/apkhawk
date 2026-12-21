@@ -1,23 +1,26 @@
 ```
 $ PYTHONPATH=src python3 -m apkhawk examples/sketchy-manifest.xml
 APKHawk scan: examples/sketchy-manifest.xml
-  package : com.example.sketchy  version 0.7-beta (7)
+  package : com.example.quicktorch  version 3.2.1_fix2 (214)
   sdk     : min 21 / target 29
-  score   : 0/100 (F)   critical=1  high=5  medium=11  low=0  info=0
+  score   : 0/100 (F)   critical=1  high=4  medium=10  low=0  info=1
 
 [CRITICAL] AH001 App is debuggable
            android:debuggable=true lets anyone attach a debugger and read process memory on a non-rooted device.
            evidence: application/@debuggable=true
            fix: Remove debuggable from release builds.
 
-[HIGH    ] AH004 Cleartext traffic is allowed
-           usesCleartextTraffic=true permits plain HTTP for the whole app.
-           evidence: application/@usesCleartextTraffic=true
-           fix: Disable cleartext and move endpoints to HTTPS.
-...
+... cleartext, install-packages, exported provider/service, backups,
+    legacy storage, old sdks, 5 dangerous permissions, the usual pile ...
+
+[INFO    ] AH007 Native libraries are extracted
+           extractNativeLibs=true extracts .so files to disk at install time; fine, but worth knowing for tamper checks.
+           evidence: application/@extractNativeLibs=true
 ```
 
-that file is in examples/. it got 0. deserved lol. 666
+that manifest is in examples/. made-up flashlight app, nobody cleaned
+it up since 2023, debuggable TODO comment and all. it got 0. deserved
+lol. 666
 
 # apkhawk
 
