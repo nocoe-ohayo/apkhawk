@@ -209,3 +209,5 @@ other stuff i made: [MetaXray](https://github.com/nocoe-ohayo/metaxray),
 SDKs, --sdks use this),
 [android-vuln-hunter-skills](https://github.com/nocoe-ohayo/android-vuln-hunter-skills),
 [VulnTriage MCP](https://github.com/nocoe-ohayo/vulntriage-mcp)
+
+wallpaper is nachoneko. scan result still ugly tho.
