@@ -188,7 +188,7 @@ apkhawk app.apk --sdks
 
 ```
 Bundled Chinese SDKs (2, via embedded cn-sdk-atlas snapshot (2026-12-21)):
-  - 友盟统计 (Umeng Analytics) · 友盟+ (Alibaba) · analytics · confidence high
+  - Umeng Analytics · Umeng+ (Alibaba) · analytics · confidence high
       evidence: package:com.umeng.analytics, meta:UMENG_APPKEY
       data: device_id, app_usage, network
   ...
@@ -276,10 +276,10 @@ that's a bug report I want to read.
 
 MIT — see [LICENSE](LICENSE).
 
-## nocoe 的 Android 安全工具箱
+## nocoe's Android security toolbox
 
-- [MetaXray](https://github.com/nocoe-ohayo/metaxray) — 零上传图片元数据审计/清洗，浏览器本地跑，复查 100→0
-- [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — 国产 Android SDK 指纹库 + 检测 CLI，56 个 SDK
-- **APKHawk**（本仓库）— 零依赖 APK 安全扫描 CLI，30 条规则，SARIF 输出
-- [android-vuln-hunter-skills](https://github.com/nocoe-ohayo/android-vuln-hunter-skills) — 13 个 Agent Skills，让 AI 像 Android 安全研究员一样审计 APK
-- [VulnTriage MCP](https://github.com/nocoe-ohayo/vulntriage-mcp) — 确定性漏洞分级 MCP 工具：评分/CVSS/查重/Jira 草稿
+- **MetaXray** (this repo) — zero-upload image metadata audit/scrub in the browser, re-audit 100→0
+- [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — Chinese Android SDK fingerprint database + detector CLI, 56 SDKs
+- **APKHawk** (this repo) — zero-dependency APK security scanner CLI, 30 rules, SARIF output
+- [android-vuln-hunter-skills](https://github.com/nocoe-ohayo/android-vuln-hunter-skills) — 13 agent skills that audit APKs like an Android security researcher
+- [VulnTriage MCP](https://github.com/nocoe-ohayo/vulntriage-mcp) — deterministic vuln triage MCP tools: scoring / CVSS / dedupe / Jira drafts
