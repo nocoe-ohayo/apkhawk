@@ -50,8 +50,8 @@ pip install .
 apkhawk app.apk
 ```
 
-not on PyPI. don't do bare `pip install apkhawk`, that is some other
-package, not mine. in CI use
+not on PyPI yet, so bare `pip install apkhawk` won't get you this.
+in CI use
 `pip install git+https://github.com/nocoe-ohayo/apkhawk.git`.
 
 no install also ok: `PYTHONPATH=src python3 -m apkhawk app.apk`
