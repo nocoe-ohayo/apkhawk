@@ -123,13 +123,31 @@ def _component_state(c) -> dict[str, Any]:
 
 def diff_results(old: ScanResult, new: ScanResult) -> dict[str, Any]:
     old_perms, new_perms = set(old.manifest.permissions), set(new.manifest.permissions)
-    old_comps = {_component_key(c): c for c in old.manifest.components}
-    new_comps = {_component_key(c): c for c in new.manifest.components}
+    # Group, don't dict-by-key: duplicate component names (crafted
+    # manifests, split declarations) used to overwrite each other,
+    # so a second exported copy appearing/disappearing was
+    # invisible in the diff.
+    def grouped_comps(components):
+        out: dict[str, list] = {}
+        for c in components:
+            out.setdefault(_component_key(c), []).append(
+                _component_state(c))
+        for states in out.values():
+            states.sort(key=lambda s: json.dumps(s, sort_keys=True,
+                                                 default=str))
+        return out
+
+    old_comps = grouped_comps(old.manifest.components)
+    new_comps = grouped_comps(new.manifest.components)
     changed = []
     for key in sorted(old_comps.keys() & new_comps.keys()):
-        before, after = _component_state(old_comps[key]), _component_state(new_comps[key])
+        before, after = old_comps[key], new_comps[key]
         if before != after:
-            changed.append({"component": key, "before": before, "after": after})
+            changed.append({
+                "component": key,
+                "before": before[0] if len(before) == 1 else before,
+                "after": after[0] if len(after) == 1 else after,
+            })
     old_sdks = {s["id"]: s for s in old.sdks}
     new_sdks = {s["id"]: s for s in new.sdks}
     # group, don't dict-by-fingerprint: two identical findings in the

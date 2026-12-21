@@ -50,6 +50,12 @@ _MAX_TYPE_IDS = 1_000_000
 _MAX_FIELD_IDS = 1_000_000
 _MAX_METHOD_IDS = 1_000_000
 _MAX_CLASS_DEFS = 200_000
+# Interfaces per class. The file-size bound alone was a blowup:
+# every class_def can point at the same interface list, so a
+# 900KB dex with 2000 classes sharing one 400k-entry list made
+# the parser walk 800M entries. Real classes implement dozens
+# of interfaces at most; lists are also cached by offset below.
+_MAX_INTERFACES = 1024
 _NO_INDEX = 0xFFFFFFFF
 _ACC_INTERFACE = 0x200
 
@@ -64,6 +70,8 @@ _RELEVANT_METHOD_NAMES = {
     "getDeviceId", "getImei", "getMeid", "getSubscriberId",
     "getSimSerialNumber", "getLine1Number", "getSerial",
     "getMacAddress", "getAddress", "readObject",
+    "load", "setAllowFileAccess",
+    "getIccId", "getVoiceMailNumber",
 }
 _RELEVANT_FIELD_NAMES = {"ALLOW_ALL_HOSTNAME_VERIFIER"}
 
@@ -199,20 +207,23 @@ def parse_dex(blob: bytes) -> DexRefs:
             return cache[off]
         if off >= len(blob):
             raise DexError(f"string offset {off} out of bounds")
-        utf16_len, pos = _uleb128(blob, off)
-        if utf16_len > _MAX_NAME_CHARS:
-            text = ""   # never a descriptor/name we match on
+        _utf16_len, pos = _uleb128(blob, off)
+        # Don't trust the length prefix to decide whether to look:
+        # an inflated utf16_len in front of a short "exec" used to
+        # make the name invisible. The NUL-terminated bytes are
+        # what we compare, capped as before.
+        end = blob.find(b"\x00", pos, pos + _MAX_STRING_SCAN)
+        if end == -1:
+            text = ""
         else:
-            end = blob.find(b"\x00", pos, pos + _MAX_STRING_SCAN)
-            if end == -1:
-                text = ""
-            else:
-                # MUTF-8: plain utf-8 decoding with replacement is
-                # fine for the ASCII descriptors/names we compare.
-                text = blob[pos:end].decode("utf-8", errors="replace")
-            decoded[0] += len(text)
-            if decoded[0] > _MAX_DECODED_CHARS:
-                raise DexError("dex strings decode to too much text")
+            # MUTF-8: plain utf-8 decoding with replacement is
+            # fine for the ASCII descriptors/names we compare.
+            text = blob[pos:end].decode("utf-8", errors="replace")
+        decoded[0] += len(text)
+        if decoded[0] > _MAX_DECODED_CHARS:
+            raise DexError("dex strings decode to too much text")
+        if len(text) > _MAX_NAME_CHARS:
+            text = ""   # never a descriptor/name we match on
         cache[off] = text
         return text
 
@@ -260,6 +271,7 @@ def parse_dex(blob: bytes) -> DexRefs:
     # shows up in any OkHttp app's proto table, but a class in *this*
     # dex implementing X509TrustManager is a deliberate act), and
     # how subclass-owned method refs resolve to their real API.
+    iface_cache: dict[int, set[str]] = {}
     for i in range(class_defs_size):
         (class_idx, access, super_idx, interfaces_off) = \
             struct.unpack_from("<IIII", blob, class_defs_off + 32 * i)
@@ -274,15 +286,20 @@ def parse_dex(blob: bytes) -> DexRefs:
                 refs.supers.setdefault(cls, superclass)
         if not interfaces_off:
             continue
-        if interfaces_off + 4 > len(blob):
-            raise DexError("interfaces list out of bounds")
-        (count,) = struct.unpack_from("<I", blob, interfaces_off)
-        if count > (len(blob) - interfaces_off - 4) // 2:
-            raise DexError("interfaces list out of bounds")
-        ifaces = {type_at(struct.unpack_from(
-            "<H", blob, interfaces_off + 4 + 2 * j)[0])
-            for j in range(count)}
-        ifaces.discard("")
+        if interfaces_off in iface_cache:
+            ifaces = iface_cache[interfaces_off]
+        else:
+            if interfaces_off + 4 > len(blob):
+                raise DexError("interfaces list out of bounds")
+            (count,) = struct.unpack_from("<I", blob, interfaces_off)
+            if count > _MAX_INTERFACES or \
+                    count > (len(blob) - interfaces_off - 4) // 2:
+                raise DexError("interfaces list out of bounds")
+            ifaces = {type_at(struct.unpack_from(
+                "<H", blob, interfaces_off + 4 + 2 * j)[0])
+                for j in range(count)}
+            ifaces.discard("")
+            iface_cache[interfaces_off] = ifaces
         if ifaces:
             refs.implements.setdefault(cls, set()).update(ifaces)
 
@@ -294,9 +311,9 @@ def parse_dex(blob: bytes) -> DexRefs:
         for off in string_offsets:
             if off >= len(blob):
                 raise DexError(f"string offset {off} out of bounds")
-            utf16_len, pos = _uleb128(blob, off)
-            if utf16_len > _MAX_ALGO_STRING:
-                continue
+            # Length prefix not trusted here either (see string_at):
+            # an inflated prefix in front of "DES" hid the string.
+            _utf16_len, pos = _uleb128(blob, off)
             end = blob.find(b"\x00", pos, pos + _MAX_ALGO_STRING + 1)
             if end == -1:
                 continue
@@ -316,23 +333,50 @@ _CIPHER_WEAK = {
     b"DES", b"DESEDE", b"3DES", b"RC4", b"ARCFOUR", b"RC2",
     b"AES",  # bare AES -> ECB default
 }
-_CIPHER_WEAK_PREFIXES = (b"DES/", b"DESEDE/", b"RC4/", b"ARCFOUR/")
-_DIGEST_WEAK = {b"MD5", b"SHA1", b"SHA-1"}
+_CIPHER_WEAK_PREFIXES = (b"DES/", b"DESEDE/", b"RC4/", b"ARCFOUR/",
+                         b"BLOWFISH/", b"RC2/")
+# "SHA" is the JCA alias for SHA-1; MD2 is still in the provider list.
+_DIGEST_WEAK = {b"MD5", b"MD2", b"SHA1", b"SHA-1", b"SHA"}
+_MAC_WEAK = {b"HMACMD5", b"HMACSHA1", b"HMAC-SHA1", b"HMAC-MD5"}
+
+_CIPHER_OWNER = "Ljavax/crypto/Cipher;"
+_DIGEST_OWNER = "Ljava/security/MessageDigest;"
+_MAC_OWNER = "Ljavax/crypto/Mac;"
+_KDF_OWNER = "Ljavax/crypto/SecretKeyFactory;"
+_KEYGEN_OWNER = "Ljavax/crypto/KeyGenerator;"
+
+
+def _weak_algo_owners(raw: bytes) -> set[str]:
+    """getInstance owners that make this string a weak-crypto hit.
+
+    Pairing matters: KeyGenerator.getInstance("AES") is fine,
+    Cipher.getInstance("AES") defaults to ECB; "DES" is weak from
+    either Cipher or KeyGenerator; HmacMD5 only means anything
+    next to Mac, PBEWithMD5AndDES only next to SecretKeyFactory.
+    The old cipher/digest split missed Mac/KDF entirely."""
+    upper = raw.upper()
+    owners: set[str] = set()
+    if upper in _DIGEST_WEAK:
+        owners.add(_DIGEST_OWNER)
+    if upper in _MAC_WEAK:
+        owners.add(_MAC_OWNER)
+    if upper.startswith(b"PBEWITH") and (
+            b"MD5" in upper or b"SHA1" in upper):
+        # PBEWithMD5AndDES, PBEWithSHA1AndRC2_128, ... PBKDF2With*
+        # doesn't start with PBEWITH and stays out on purpose.
+        owners.add(_KDF_OWNER)
+    if upper in _CIPHER_WEAK or upper == b"BLOWFISH" \
+            or upper.startswith(_CIPHER_WEAK_PREFIXES) \
+            or (upper.startswith(b"AES/") and b"/ECB" in upper):
+        owners.add(_CIPHER_OWNER)
+        if upper in (b"DES", b"DESEDE", b"3DES", b"RC4", b"ARCFOUR",
+                     b"RC2"):
+            owners.add(_KEYGEN_OWNER)
+    return owners
 
 
 def _is_weak_algo_string(raw: bytes) -> bool:
-    upper = raw.upper()
-    if upper in _CIPHER_WEAK or upper in _DIGEST_WEAK:
-        return True
-    if upper.startswith(_CIPHER_WEAK_PREFIXES):
-        return True
-    # AES/ECB/... (but not RSA/ECB/...)
-    return upper.startswith(b"AES/") and b"/ECB" in upper
-
-
-def _classify_algo(text: str) -> str:
-    """'cipher' | 'digest' for a watchlist string."""
-    return "digest" if text.upper().encode() in _DIGEST_WEAK else "cipher"
+    return bool(_weak_algo_owners(raw))
 
 
 # ---- rules ----------------------------------------------------------------
@@ -379,9 +423,17 @@ _DYNLOAD_APIS = {
     ("Ldalvik/system/InMemoryDexClassLoader;", "<init>"): "medium",
     ("Ldalvik/system/DexFile;", "loadDex"): "medium",
     ("Ldalvik/system/DexFile;", "<init>"): "medium",
+    # A custom classloader's super(...) call lands here, not on
+    # DexClassLoader — that shape was invisible before.
+    ("Ldalvik/system/BaseDexClassLoader;", "<init>"): "medium",
     # PathClassLoader is what plugin frameworks use, but also shows
     # up in perfectly ordinary library loading. Low on its own.
     ("Ldalvik/system/PathClassLoader;", "<init>"): "low",
+    # Loading a native lib by absolute path is dynamic code too.
+    # (loadLibrary by name is in every app that ships a .so, so
+    # that one stays out — it would just be noise.)
+    ("Ljava/lang/System;", "load"): "low",
+    ("Ljava/lang/Runtime;", "load"): "low",
 }
 _DEVICE_ID_APIS = {
     ("Landroid/telephony/TelephonyManager;", "getDeviceId"): "medium",
@@ -390,6 +442,8 @@ _DEVICE_ID_APIS = {
     ("Landroid/telephony/TelephonyManager;", "getSubscriberId"): "medium",
     ("Landroid/telephony/TelephonyManager;", "getSimSerialNumber"): "medium",
     ("Landroid/telephony/TelephonyManager;", "getLine1Number"): "medium",
+    ("Landroid/telephony/TelephonyManager;", "getVoiceMailNumber"): "medium",
+    ("Landroid/telephony/SubscriptionInfo;", "getIccId"): "medium",
     ("Landroid/os/Build;", "getSerial"): "medium",
     ("Landroid/net/wifi/WifiInfo;", "getMacAddress"): "low",
     ("Landroid/bluetooth/BluetoothAdapter;", "getAddress"): "low",
@@ -568,6 +622,10 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
     # gets worse when JS is enabled in the same app; the file-url
     # access setters are dangerous regardless.
     bridge, js_enabled, file_access = _Hits(), False, _Hits()
+    # setAllowFileAccess alone is a low: plenty of apps turn it on
+    # for local content, and the reference doesn't show the boolean.
+    # It used to be invisible entirely, though.
+    plain_file_access = _Hits()
     for where, refs in per_file.items():
         for owner, name in refs.methods:
             if name == "addJavascriptInterface" and hierarchy.resolve(
@@ -586,10 +644,16 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
                         {("Landroid/webkit/WebSettings;", name): None}):
                 file_access.add(_evidence_api(
                     owner, name, "Landroid/webkit/WebSettings;"), where)
-    if bridge or file_access:
+            elif name == "setAllowFileAccess" and hierarchy.resolve(
+                    owner, name,
+                    {("Landroid/webkit/WebSettings;", name): None}):
+                plain_file_access.add(_evidence_api(
+                    owner, name, "Landroid/webkit/WebSettings;"), where)
+    if bridge or file_access or plain_file_access:
         hits = _Hits()
         hits.apis.update(bridge.apis)
         hits.apis.update(file_access.apis)
+        hits.apis.update(plain_file_access.apis)
         if file_access or (bridge and js_enabled):
             severity = "medium"
         else:
@@ -609,6 +673,11 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
             detail_bits.append(
                 "the file-URL access setters let file:// pages read "
                 "other local files / origins")
+        if plain_file_access:
+            detail_bits.append(
+                "setAllowFileAccess is referenced (the boolean isn't "
+                "visible at reference level; true lets the WebView "
+                "read file:// content)")
         findings.append(Finding(
             "AH092", severity, "Risky WebView APIs referenced in dex",
             "The dex references WebView APIs worth a second look: "
@@ -622,24 +691,28 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
     # same dex file — an "MD5" string in classes2.dex and
     # MessageDigest in classes.dex is not evidence about either.
     cipher_hits, digest_hits = _Hits(), _Hits()
+    _OWNER_LABEL = {_CIPHER_OWNER: "Cipher", _DIGEST_OWNER: "MessageDigest",
+                    _MAC_OWNER: "Mac", _KDF_OWNER: "SecretKeyFactory",
+                    _KEYGEN_OWNER: "KeyGenerator"}
     for where, refs in per_file.items():
-        cipher = hierarchy.has_method(
-            refs, "Ljavax/crypto/Cipher;", "getInstance")
-        digest = hierarchy.has_method(
-            refs, "Ljava/security/MessageDigest;", "getInstance")
+        present = {owner for owner in _OWNER_LABEL
+                   if hierarchy.has_method(refs, owner, "getInstance")}
+        if not present:
+            continue
         # "AES" and "aes" in one dex are one piece of evidence
         seen_algos = set()
         for algo in sorted(refs.algo_strings):
             if algo.upper() in seen_algos:
                 continue
             seen_algos.add(algo.upper())
-            if _classify_algo(algo) == "cipher" and cipher:
-                cipher_hits.add(
-                    f'Cipher.getInstance("{algo}")-shaped string', where)
-            elif _classify_algo(algo) == "digest" and digest:
-                digest_hits.add(
-                    f'MessageDigest.getInstance("{algo}")-shaped string',
-                    where)
+            for owner in sorted(_weak_algo_owners(algo.encode())
+                                & present):
+                hit = (f'{_OWNER_LABEL[owner]}.getInstance("{algo}")'
+                       "-shaped string")
+                if owner == _DIGEST_OWNER:
+                    digest_hits.add(hit, where)
+                else:
+                    cipher_hits.add(hit, where)
     if cipher_hits or digest_hits:
         hits = _Hits()
         hits.apis.update(cipher_hits.apis)
@@ -651,7 +724,8 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
             "getInstance before treating it as proven. ")
         if cipher_hits:
             detail += ("DES/RC4/ECB (bare \"AES\" defaults to ECB on "
-                       "Android) don't protect data. ")
+                       "Android), HmacMD5/SHA1 and MD5/SHA1-based PBE "
+                       "don't protect data. ")
         if digest_hits:
             detail += ("MD5/SHA-1 are fine for fingerprints, not for "
                        "anything security-shaped.")

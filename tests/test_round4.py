@@ -68,8 +68,32 @@ def _len_prefixed(blob: bytes) -> bytes:
     return struct.pack("<I", len(blob)) + blob
 
 
+def _der_seq(payload: bytes) -> bytes:
+    if len(payload) < 128:
+        return b"\x30" + bytes([len(payload)]) + payload
+    return b"\x30\x81" + bytes([len(payload)]) + payload
+
+
+def fake_x509(text: bytes) -> bytes:
+    # SEQUENCE { SEQUENCE { ...text... } } — DER-shaped enough
+    # for the scanner's cert check, like a real certificate.
+    return _der_seq(_der_seq(text))
+
+
+def fake_pkcs7(text: bytes) -> bytes:
+    oid = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02"
+    return _der_seq(oid + text)
+
+
+V1_ENTRIES = {
+    "META-INF/MANIFEST.MF": b"Manifest-Version: 1.0\r\n\r\n",
+    "META-INF/CERT.SF": b"Signature-Version: 1.0\r\n\r\n",
+    "META-INF/CERT.RSA": fake_pkcs7(b"real cert bytes"),
+}
+
+
 def v2_signer_value(cert: bytes) -> bytes:
-    certs = _len_prefixed(cert)
+    certs = _len_prefixed(fake_x509(cert))
     signed_data = _len_prefixed(b"") + _len_prefixed(certs) + _len_prefixed(b"")
     signer = _len_prefixed(signed_data) + _len_prefixed(b"") + _len_prefixed(b"")
     return _len_prefixed(signer)
@@ -191,8 +215,7 @@ class SigningBlockTest(unittest.TestCase):
     def test_magic_in_asset_is_not_signing(self):
         with tempfile.TemporaryDirectory() as tmp:
             apk = make_apk(Path(tmp), manifest_xml(CLEAN_APP),
-                           {"assets/note.txt": b"APK Sig Block 42",
-                            "META-INF/CERT.RSA": b"real cert bytes"})
+                           {"assets/note.txt": b"APK Sig Block 42", **V1_ENTRIES})
             result = scan_path(apk)
         self.assertFalse(result.metadata["signing"]["v2_or_newer_block"])
         self.assertIn("AH061", {f.rule_id for f in result.findings})
@@ -200,7 +223,7 @@ class SigningBlockTest(unittest.TestCase):
     def test_real_v2_block_detected(self):
         with tempfile.TemporaryDirectory() as tmp:
             apk = make_apk(Path(tmp), manifest_xml(CLEAN_APP),
-                           {"META-INF/CERT.RSA": b"real cert bytes"})
+                           dict(V1_ENTRIES))
             _insert_signing_block(apk, [(0x7109871A, v2_signer_value(b"cert"))])
             result = scan_path(apk)
         self.assertEqual(result.metadata["signing"]["schemes"], ["v2"])
@@ -218,7 +241,9 @@ class SigningBlockTest(unittest.TestCase):
     def test_lowercase_v1_suffix(self):
         with tempfile.TemporaryDirectory() as tmp:
             apk = make_apk(Path(tmp), manifest_xml(CLEAN_APP),
-                           {"META-INF/cert.rsa": b"... Android Debug ..."})
+                           {"META-INF/MANIFEST.MF": b"Manifest-Version: 1.0\r\n\r\n",
+                            "META-INF/cert.sf": b"Signature-Version: 1.0\r\n\r\n",
+                            "META-INF/cert.rsa": fake_pkcs7(b"... Android Debug ...")})
             result = scan_path(apk)
         self.assertTrue(result.metadata["signing"]["debug_certificate"])
 

@@ -413,8 +413,11 @@ def to_html(result: ScanResult) -> str:
     so package names and evidence are attacker-controlled strings."""
     import html as _html
 
+    # _scrub_text, not just redaction: bidi overrides and control
+    # chars in a component name render reversed/invisible in the
+    # browser too, same trojan-source trick as in text reports.
     esc = lambda v: _html.escape(  # noqa: E731
-        _redact_secret_shapes(str(v)), quote=True)
+        _scrub_text(str(v)), quote=True)
     m = result.manifest
     counts = result.counts()
     title = esc(m.package or result.target)

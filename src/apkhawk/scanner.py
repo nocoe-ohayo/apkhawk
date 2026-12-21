@@ -46,7 +46,11 @@ _MAX_ENTRIES = 100_000
 _MAX_NESTED_BYTES = 8 * 1024 * 1024      # nested zip/jar/apk entry
 _MAX_DEX_TOTAL = 128 * 1024 * 1024       # all dex entries, API scan
 _CHUNK = 1024 * 1024
-_OVERLAP = 8192  # regex matches straddling a chunk boundary
+# Regex matches straddling a chunk boundary. 8KiB was not enough:
+# a JWT longer than the overlap that started before the boundary
+# and ended after it matched in neither chunk. 64KiB covers any
+# realistic token; the rescan cost is ~6% of the chunk.
+_OVERLAP = 64 * 1024
 
 # Media we skip only when the magic bytes agree with the suffix —
 # a secret renamed to .png is exactly the trick this defeats.
@@ -131,9 +135,20 @@ def _valid_basic_auth_url(match: re.Match[bytes]) -> bool:
 def _valid_generic_value(match: re.Match[bytes]) -> bool:
     """AH055 values that are one repeated character or use almost no
     alphabet (aaaaaaaaaaaa, abcabcabcabc) are fixtures and masks,
-    not credentials."""
+    not credentials. Quoted values may carry symbols now, so also
+    veto the obvious non-secrets that shape lets in: URLs, dotted
+    package/class names, and config filenames."""
     secret = next((g for g in match.groups() if g), b"")
-    return len(set(secret.lower())) >= 4
+    if len(set(secret.lower())) < 4:
+        return False
+    if b"://" in secret:
+        return False
+    if re.fullmatch(rb"[a-z][a-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+",
+                    secret):
+        return False
+    return not secret.lower().endswith(
+        (b".xml", b".json", b".properties", b".yaml", b".yml",
+         b".txt", b".gradle", b".keystore", b".jks"))
 
 
 # Rule ids: AH050-AH056 are the original secret block; AH057-AH059
@@ -237,11 +252,20 @@ _SECRET_PATTERNS: list[SecretPattern] = [
     SecretPattern(
         "AH055", "Hardcoded credential assignment",
         # Covers key="v", "key": "v" (JSON), key=v (properties),
-        # key: v (YAML-ish). Value quoted or bare token.
+        # key: v (YAML-ish). Value quoted or bare token. Quoted
+        # values may carry symbols (a password with @/! in it is
+        # still a password — the old charset missed exactly the
+        # strong-looking ones); spaces still break the match, so
+        # password = "Enter your password" stays out. Names:
+        # bare token / private_key / credential used to be
+        # invisible while client_secret matched via "secret".
         re.compile(
-            rb"(?i)[\"']?(?:api[_-]?key|secret|passwd|password|access[_-]?token)"
-            rb"[\"']?\s*[:=]\s*(?:[\"']([A-Za-z0-9_\-/+=]{12,})[\"']"
-            rb"|([A-Za-z0-9_\-/+=]{12,}))"
+            rb"(?i)[\"']?(?:api[_-]?key|secret|passwd|password"
+            rb"|access[_-]?token|auth[_-]?token|refresh[_-]?token"
+            rb"|private[_-]?key|encryption[_-]?key|signing[_-]?key"
+            rb"|credential|token)"
+            rb"[\"']?\s*[:=]\s*(?:[\"']([^\s\"']{12,})[\"']"
+            rb"|([A-Za-z0-9_\-/+=.]{12,}))"
         ),
         shaped=False, validator=_valid_generic_value,
     ),
@@ -249,8 +273,9 @@ _SECRET_PATTERNS: list[SecretPattern] = [
         "AH055", "Hardcoded credential element",
         # <api_key>value</api_key> / <string name="api_key">value</string>
         re.compile(
-            rb"(?i)<[^>]*(?:api[_-]?key|secret|password|passwd)[^>]*>"
-            rb"\s*([A-Za-z0-9_\-/+=]{12,})\s*<"
+            rb"(?i)<[^>]*(?:api[_-]?key|secret|password|passwd"
+            rb"|private[_-]?key|token)[^>]*>"
+            rb"\s*([^\s<>]{12,})\s*<"
         ),
         shaped=False, validator=_valid_generic_value,
     ),
@@ -308,9 +333,12 @@ _PATTERN_MARKERS: dict[str, tuple[bytes, ...]] = {
     "Firebase database auth token in URL": (b"firebase",),
     "Password embedded in URL": (b"://",),
     "Hardcoded credential assignment":
-        (b"api", b"secret", b"passwd", b"password", b"access"),
+        (b"api", b"secret", b"passwd", b"password", b"access",
+         b"token", b"private", b"credential", b"encryption",
+         b"signing"),
     "Hardcoded credential element":
-        (b"api", b"secret", b"passwd", b"password"),
+        (b"api", b"secret", b"passwd", b"password", b"token",
+         b"private"),
     # Twilio (SK + 32 hex) has no marker longer than "sk", which is
     # present in almost any large blob; its regex just runs.
 }
@@ -370,10 +398,23 @@ _URL_RE = re.compile(rb"(?i)\b(https?|wss?|ftp)://[^\s\"'<>\\^`{|}]{4,600}")
 _BARE_HOST_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_.\-/@])"
     rb"((?:[a-z0-9\-]+\.)+"
-    rb"(?:com|net|org|io|dev|app|cn|co|me|tv|info|biz|xyz|top|site|"
-    rb"online|cloud|ai|gg|cc|us|uk|de|jp|kr|tw|hk|sg|in|br|ru|fr|it|"
-    rb"es|nl|au|ca|ch|se|no|fi|dk|pl|be|at|nz|za|mx|ar|cl|pe|id|th|"
-    rb"vn|ph|my))"
+    # Any 2-letter TLD (ccTLDs are a closed-ish set and a bare
+    # host still needs a port/path to count) plus the common
+    # gTLDs. The old hand list missed .tech/.store/.edu/.gov
+    # and most ccTLDs, so api.example.tech:8443 was invisible.
+    rb"(?:[a-z]{2}|com|net|org|info|biz|xyz|top|site|online|"
+    rb"cloud|tech|store|website|fun|live|pro|name|mobi|asia|"
+    rb"travel|money|finance|health|digital|network|systems|"
+    rb"company|solutions|services|global|world|today|life|"
+    rb"group|center|agency|media|news|blog|shop|market|land|"
+    rb"zone|works|design|studio|games|video|audio|email|chat|"
+    rb"social|dev|app|edu|gov|mil|int|museum|aero|jobs|"
+    rb"xxx|adult|casino|bet|poker|download|host|press|space|"
+    rb"click|link|one|vip|club|icu|best|"
+    rb"quest|bond|cfd|sbs|hair|beauty|skin|makeup|salon))"
+    # TLD must end the label: without this, [a-z]{2} happily
+    # matches the "ne" of ".net" and the real host is lost.
+    rb"(?![a-z0-9-])"
     rb"(?::([0-9]{1,5}))?(/[^\s\"'<>\\^`{|}]*)?")
 _BARE_IP_RE = re.compile(
     rb"(?<![0-9./@])((?:[0-9]{1,3}\.){3}[0-9]{1,3})"
@@ -472,7 +513,8 @@ def _redact_url(raw: str) -> str:
 
 _SENSITIVE_ASSIGN_RE = re.compile(
     rb"(?i)\b(key|pwd|pass|sig|token|secret|password|passwd|"
-    rb"api[_-]?key|access[_-]?token)\s*[:=]\s*([^\s&;,'\"<>\]]{4,})")
+    rb"api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|"
+    rb"credential)\s*[:=]\s*([^\s&;,'\"<>\]]{4,})")
 
 # redaction variants of the secret patterns with the lookbehinds
 # stripped: detection wants word boundaries, redaction doesn't —
@@ -541,21 +583,22 @@ def _normalize_url(raw: str) -> dict | None:
         return None
     display_port = None if port == _DEFAULT_PORTS[scheme] else port
     path = "" if parts.path == "/" else parts.path
+    # Rebuild from normalized parts, userinfo included (redacted
+    # by _redact_url below). The old code kept the raw spelling
+    # for userinfo URLs, so HTTP://User:pw@EXAMPLE.com:80/a and
+    # http://user:pw@example.com/a were two endpoints, and the
+    # default port / query order never normalized.
+    userinfo = ""
+    if "@" in parts.netloc:
+        raw_userinfo = parts.netloc.rpartition("@")[0]
+        userinfo = raw_userinfo + "@"
     rebuilt = urlunsplit((
         scheme,
-        (f"[{host}]" if ":" in host else host)
+        userinfo
+        + (f"[{host}]" if ":" in host else host)
         + (f":{display_port}" if display_port else ""),
         path, parts.query, ""))
-    # Userinfo is re-attached (redacted) by _redact_url via the raw
-    # string; simpler: redact the raw URL, then re-normalize its
-    # scheme/host/port spelling through the same path.
-    redacted = _redact_url(raw)
-    if "@" in redacted.split("://", 1)[-1].split("/", 1)[0]:
-        endpoint = redacted
-        # Still normalize a trailing bare "/" and default port.
-        endpoint = re.sub(r"://([^/]+)/($|\?)", r"://\1\2", endpoint)
-    else:
-        endpoint = _redact_url(rebuilt)
+    endpoint = _redact_url(rebuilt)
     return {
         "endpoint": endpoint,
         "scheme": scheme,
@@ -1091,48 +1134,106 @@ def _central_directory_offset(fh, file_size: int) -> int | None:
     return None
 
 
-def _signing_block_pairs(path: Path) -> dict[int, bytes]:
-    """id -> value for each pair in a structurally valid signing
-    block, {} if there isn't one. Never raises on malformed input."""
+def _der_sequence_total(blob: bytes, off: int = 0) -> int | None:
+    """Total length of the DER SEQUENCE at `off`, or None. Just
+    enough ASN.1 to tell a certificate/PKCS#7 blob from arbitrary
+    bytes wearing the right filename."""
+    if off + 2 > len(blob) or blob[off] != 0x30:
+        return None
+    first = blob[off + 1]
+    if first < 0x80:
+        header, length = 2, first
+    elif first == 0x80 or first > 0x84:
+        return None   # indefinite / absurd length-of-length
+    else:
+        n = first & 0x7F
+        if off + 2 + n > len(blob):
+            return None
+        header = 2 + n
+        length = int.from_bytes(blob[off + 2:off + 2 + n], "big")
+    total = header + length
+    return total if off + total <= len(blob) else None
+
+
+def _looks_like_x509(cert: bytes) -> bool:
+    """Certificate ::= SEQUENCE { tbsCertificate SEQUENCE, ... }
+    filling the whole blob. A 1-byte or 'AAAA...' "cert" in a
+    v2 signer used to count as signed."""
+    total = _der_sequence_total(cert)
+    if total is None or total != len(cert):
+        return False
+    # first inner element (tbsCertificate) is itself a SEQUENCE
+    return _der_sequence_total(cert, _der_header_len(cert)) is not None
+
+
+def _der_header_len(blob: bytes) -> int:
+    first = blob[1] if len(blob) > 1 else 0
+    return 2 if first < 0x80 else 2 + (first & 0x7F)
+
+
+def _looks_like_pkcs7(blob: bytes) -> bool:
+    """v1 .RSA/.DSA/.EC files are PKCS#7 SignedData: a DER
+    SEQUENCE whose first element is the signedData OID
+    (1.2.840.113549.1.7.2). Plain text in CERT.RSA used to
+    count as v1 signing."""
+    blob = blob.rstrip(b"\r\n")
+    total = _der_sequence_total(blob)
+    if total is None or total != len(blob):
+        return False
+    oid = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02"
+    return blob[_der_header_len(blob):_der_header_len(blob) + len(oid)] == oid
+
+
+def _signing_block_pairs(path: Path) -> tuple[dict[int, bytes], set[int]]:
+    """(id -> value, duplicate ids) for a structurally valid
+    signing block, ({}, set()) if there isn't one. Never raises
+    on malformed input. Duplicate scheme ids are reported
+    separately: first-copy-wins let a valid v2 pair in front of
+    a junk one (or the reverse) count as signed, while Android
+    rejects a block with duplicate entries."""
     try:
         file_size = path.stat().st_size
         with open(path, "rb") as fh:
             cd_offset = _central_directory_offset(fh, file_size)
             if cd_offset is None or cd_offset < 32 or cd_offset > file_size:
-                return {}
+                return {}, set()
             fh.seek(cd_offset - 24)
             footer = fh.read(24)
             if len(footer) < 24 or footer[8:] != _SIG_MAGIC:
-                return {}
+                return {}, set()
             block_size = struct.unpack_from("<Q", footer, 0)[0]
             # block_size counts everything after the leading size field.
             block_start = cd_offset - (block_size + 8)
             if block_size < 24 or block_start < 0:
-                return {}
+                return {}, set()
             fh.seek(block_start)
             header = fh.read(8)
             if len(header) < 8 or struct.unpack("<Q", header)[0] != block_size:
-                return {}
+                return {}, set()
             pairs_end = cd_offset - 24
             pairs: dict[int, bytes] = {}
+            duplicates: set[int] = set()
             pos = block_start + 8
             while pos + 12 <= pairs_end:
                 fh.seek(pos)
                 head = fh.read(12)
                 if len(head) < 12:
-                    return {}
+                    return {}, set()
                 pair_len = struct.unpack_from("<Q", head, 0)[0]
                 pair_id = struct.unpack_from("<I", head, 8)[0]
                 if pair_len < 4 or pos + 8 + pair_len > pairs_end:
-                    return {}
+                    return {}, set()
                 # Cap what we pull into memory; scheme values we parse
                 # (certificates) are far below this.
                 value = fh.read(min(pair_len - 4, 16 * 1024 * 1024))
-                pairs.setdefault(pair_id, value)
+                if pair_id in pairs:
+                    duplicates.add(pair_id)
+                else:
+                    pairs[pair_id] = value
                 pos += 8 + pair_len
-            return pairs if pos == pairs_end else {}
+            return (pairs, duplicates) if pos == pairs_end else ({}, set())
     except (OSError, struct.error):
-        return {}
+        return {}, set()
 
 
 def _signer_certs(value: bytes) -> tuple[bool, bool]:
@@ -1177,9 +1278,13 @@ def _signer_certs(value: bytes) -> tuple[bool, bool]:
             cert = section(cert_blob, cpos)
             if cert is None or not cert[0]:
                 break
-            valid = True
-            if b"Android Debug" in cert[0]:
-                debug = True
+            # The cert has to at least be DER-shaped X.509; any
+            # non-empty blob used to count, so a signer wrapping
+            # b"X" silenced AH061/AH062 on an unsigned APK.
+            if _looks_like_x509(cert[0]):
+                valid = True
+                if b"Android Debug" in cert[0]:
+                    debug = True
             cpos = cert[1]
     return valid, debug
 
@@ -1188,13 +1293,18 @@ def _signing_info(path: Path, infos: list[zipfile.ZipInfo],
                   archive: zipfile.ZipFile) -> dict:
     v1_infos = [i for i in infos if re.fullmatch(
         r"META-INF/[^/]+\.(RSA|DSA|EC)", i.filename, re.IGNORECASE)]
-    # An empty .RSA is not a signature; counting it silenced AH062.
-    v1 = sorted({_safe_name(i.filename) for i in v1_infos
-                 if i.file_size > 0})
+    # v1 signing is a set: MANIFEST.MF + <name>.SF + <name>.RSA
+    # (PKCS#7). An empty .RSA is not a signature (counting it
+    # silenced AH062), and neither is a text file with the right
+    # name, or an .RSA whose .SF/MANIFEST.MF are missing — Android
+    # can't verify any of those as v1.
+    entry_names = {i.filename.upper() for i in infos}
+    has_manifest_mf = "META-INF/MANIFEST.MF" in entry_names
     empty_v1 = sorted({_safe_name(i.filename) for i in v1_infos
                        if i.file_size == 0})
     debug = False
-    oversized, unreadable, spent = [], [], 0
+    oversized, unreadable, malformed_v1, spent = [], [], [], 0
+    v1: set[str] = set()
     for info in v1_infos:   # every copy, dupes included
         name = _safe_name(info.filename)
         if spent + info.file_size > 16 * 1024 * 1024:
@@ -1202,21 +1312,40 @@ def _signing_info(path: Path, infos: list[zipfile.ZipInfo],
             continue
         spent += info.file_size
         try:
-            if b"Android Debug" in _read_bounded(
-                    archive, info, _MAX_SIGNING_FILE_BYTES):
-                debug = True
+            blob = _read_bounded(archive, info,
+                                 _MAX_SIGNING_FILE_BYTES)
         except ValueError:
             oversized.append(name)  # over the read cap: not checked
+            continue
         except _ZIP_ERRORS:
             unreadable.append(name)  # corrupt != clean, say so
-    pairs = _signing_block_pairs(path)
+            continue
+        if not blob:
+            continue   # empty: reported via empty_v1
+        stem = info.filename.rsplit(".", 1)[0].upper()
+        if _looks_like_pkcs7(blob) and has_manifest_mf \
+                and f"{stem}.SF" in entry_names:
+            v1.add(name)
+            if b"Android Debug" in blob:
+                debug = True
+        else:
+            malformed_v1.append(name)
+    pairs, duplicate_ids = _signing_block_pairs(path)
     schemes, malformed = set(), set()
     for pair_id, value in pairs.items():
         scheme = _SIG_SCHEMES.get(pair_id)
         if scheme is None:
             continue
+        if pair_id in duplicate_ids:
+            malformed.add(scheme)
+            continue
         if scheme == "v4":
-            schemes.add(scheme)   # different layout, no signer walk
+            # v4 is a detached .idsig scheme; a v4 pair alone in
+            # the block does not sign the APK (it needs v2/v3 in
+            # the APK itself). Counting it silenced AH061/AH062
+            # on an unsigned APK with a junk v4 pair. List it,
+            # but it doesn't make v2_or_newer_block true.
+            schemes.add(scheme)
             continue
         valid, cert_debug = _signer_certs(value)
         if valid:
@@ -1225,11 +1354,12 @@ def _signing_info(path: Path, infos: list[zipfile.ZipInfo],
         else:
             malformed.add(scheme)
     return {
-        "v2_or_newer_block": bool(schemes),
+        "v2_or_newer_block": bool(schemes - {"v4"}),
         "schemes": sorted(schemes),
         "malformed_schemes": sorted(malformed),
-        "v1_signature_files": v1,
+        "v1_signature_files": sorted(v1),
         "empty_signature_files": empty_v1,
+        "malformed_signature_files": sorted(set(malformed_v1)),
         "debug_certificate": debug,
         "oversized_signature_files": sorted(set(oversized)),
         "unreadable_signature_files": sorted(set(unreadable)),
@@ -1286,6 +1416,16 @@ def _signing_findings(signing: dict) -> list[Finding]:
             "would reject this as unsigned/invalid.",
             "APK signing block",
             "Verify signing with apksigner; rebuild and re-sign."))
+    if signing.get("malformed_signature_files"):
+        findings.append(Finding(
+            "AH080", "info",
+            "Scan incomplete: malformed v1 signature file",
+            "A v1 signature file is not a PKCS#7 blob, or its "
+            ".SF / MANIFEST.MF companions are missing, so it "
+            "doesn't count as v1 signing: "
+            + ", ".join(signing["malformed_signature_files"]) + ".",
+            ", ".join(signing["malformed_signature_files"]),
+            "Verify signing with apksigner; rebuild and re-sign."))
     if signing.get("empty_signature_files"):
         findings.append(Finding(
             "AH080", "info",
@@ -1324,19 +1464,27 @@ def _network_config_findings(archive: zipfile.ZipFile,
         return []
     # Named references restrict to those files; any unresolvable
     # (binary resource id) reference means scan every candidate.
+    # @android:xml/... is a platform config, not a file in this
+    # APK — scanning a same-named res/xml file for it (or calling
+    # it missing) is wrong either way.
     ref_names = set()
     for ref in references:
-        match = re.fullmatch(r"@(?:android:)?xml/([A-Za-z0-9_.-]+)",
-                             str(ref).strip())
+        text = str(ref).strip()
+        if text.startswith("@android:"):
+            continue
+        match = re.fullmatch(r"@xml/([A-Za-z0-9_.-]+)", text)
         if not match:
             ref_names = None
             break
         ref_names.add(match.group(1) + ".xml")
+    if ref_names is not None and not ref_names:
+        return []   # only platform references
     findings: list[Finding] = []
     scanned = spent = 0
+    found_nsc = False
     skipped_candidate = ""
     unreadable: list[str] = []
-    reported: set[tuple[str, str]] = set()  # (rule, name), dup copies
+    reported: set[tuple] = set()  # (rule, name[, severity]), dup copies
 
     def likely(info) -> bool:
         base = info.filename.rsplit("/", 1)[-1].lower()
@@ -1383,6 +1531,7 @@ def _network_config_findings(archive: zipfile.ZipFile,
             continue
         if root.name != "network-security-config":
             continue
+        found_nsc = True
         # Walk with ancestry: anything under <debug-overrides> only
         # applies to debuggable builds, so trusting user CAs there is
         # normal dev setup, not a release finding. Dedupe per rule per
@@ -1400,16 +1549,41 @@ def _network_config_findings(archive: zipfile.ZipFile,
                     _normalize_bare(node.text.strip(), None, None, "host"),
                     f"{shown} (network-security-config)")
             if not in_debug:
-                if as_bool(node.attrs.get("cleartextTrafficPermitted")) and ("AH070", name) not in reported:
-                    reported.add(("AH070", name))
-                    findings.append(Finding(
-                        "AH070", "high", "Network config permits cleartext",
-                        f"{shown} sets cleartextTrafficPermitted=true"
-                        + (" for specific domains." if node.name == "domain-config"
-                           else " app-wide."),
-                        shown,
-                        "Remove the cleartext exception or scope it tightly.",
-                    ))
+                if as_bool(node.attrs.get("cleartextTrafficPermitted")):
+                    # Cleartext only to loopback / the emulator
+                    # host is normal dev setup, not a high. But a
+                    # loopback exception in the same file must not
+                    # mask a real-domain one, so dedupe is
+                    # severity-aware: low first, high still fires.
+                    domains = [d.text.strip().lower()
+                               for d in node.walk()
+                               if d.name == "domain" and d.text]
+                    loopback_only = (
+                        node.name == "domain-config" and domains
+                        and all(d in ("localhost", "127.0.0.1", "::1",
+                                      "10.0.2.2", "10.0.3.2")
+                                for d in domains))
+                    severity = "low" if loopback_only else "high"
+                    key = ("AH070", name, severity)
+                    if key not in reported and not (
+                            severity == "low"
+                            and ("AH070", name, "high") in reported):
+                        reported.add(key)
+                        findings.append(Finding(
+                            "AH070", severity,
+                            "Network config permits cleartext"
+                            + (" to loopback only" if loopback_only
+                               else ""),
+                            f"{shown} sets cleartextTrafficPermitted=true"
+                            + (f" for {', '.join(domains)} only."
+                               if loopback_only else
+                               " for specific domains."
+                               if node.name == "domain-config"
+                               else " app-wide."),
+                            shown,
+                            "Remove the cleartext exception or scope "
+                            "it tightly.",
+                        ))
                 if (node.name == "certificates"
                         and str(node.attrs.get("src")) == "user"
                         and ("AH071", name) not in reported):
@@ -1426,6 +1600,20 @@ def _network_config_findings(archive: zipfile.ZipFile,
                     ))
             stack.extend((child, in_debug)
                          for child in reversed(node.children))
+    if not found_nsc and not unreadable and not skipped_candidate:
+        # The manifest references an NSC but no res/xml file in
+        # the APK is one. Silence here meant a referenced config
+        # that went completely unchecked looked like a safe one.
+        findings.append(Finding(
+            "AH080", "info",
+            "Scan incomplete: referenced network config not found",
+            "The manifest declares a networkSecurityConfig, but "
+            "no res/xml entry in this APK parses as a "
+            "network-security-config, so its cleartext/trust "
+            "settings went unchecked.",
+            ", ".join(_safe_name(str(r)) for r in references[:3]),
+            "Check the network security config manually; a real "
+            "build should ship it under res/xml/."))
     if unreadable:
         names = sorted(set(unreadable))
         findings.append(Finding(
@@ -1467,18 +1655,64 @@ def _looks_like_media(name: str, head: bytes) -> bool:
     return False
 
 
+_UTF16_MARKERS = ("http", "api", "secret", "token", "password",
+                  "passwd", "private", "credential", "auth",
+                  "bearer", "sk_", "akia", "ghp_", "aiza",
+                  "begin", ".com", ".net", ".org", "www.")
+
+
 def _utf16_variants(blob: bytes) -> bytes:
-    """If the chunk looks UTF-16 (lots of NULs), return a UTF-8
-    rendering so the same patterns apply; else b''."""
-    if len(blob) < 32 or blob.count(0) < len(blob) // 8:
+    """If the chunk looks UTF-16, return a UTF-8 rendering so the
+    same patterns apply; else b''.
+
+    The old test (NULs >= 1/8 of bytes) missed UTF-16 files that
+    are mostly CJK text: Chinese characters have no NUL byte in
+    either half, so an ASCII secret sitting in a Chinese config
+    file never got a UTF-8 rendering. NUL parity (ASCII chars put
+    the NUL on one side) is a better first guess, but CJK chars
+    like U+4E00 put a NUL on the "wrong" side too, so parity
+    alone can pick the wrong endianness. So: parity orders the
+    candidates, then a decode only wins if it contains a
+    secret/endpoint marker, or (parity-strong only) actually
+    looks like ASCII-ish text. Binary dex chunks (NULs on both
+    parities, lots of them) skip all of this."""
+    if len(blob) < 32:
         return b""
-    for encoding in ("utf-16-le", "utf-16-be"):
+    even_nuls = blob[0::2].count(0)
+    odd_nuls = blob[1::2].count(0)
+    parity_strong = True
+    if odd_nuls > even_nuls * 4 and odd_nuls >= 16:
+        order = ("utf-16-le", "utf-16-be")
+    elif even_nuls > odd_nuls * 4 and even_nuls >= 16:
+        order = ("utf-16-be", "utf-16-le")
+    elif 16 <= even_nuls + odd_nuls < len(blob) // 8:
+        # Some NULs but no parity winner: could be CJK UTF-16.
+        # Marker-gated decode of both, below.
+        parity_strong = False
+        order = ("utf-16-le", "utf-16-be")
+    else:
+        return b""
+    for index, encoding in enumerate(order):
         try:
             text = blob.decode(encoding)
         except UnicodeDecodeError:
             continue
-        if text.isprintable() or "\n" in text:
+        lowered = text.lower()
+        if any(marker in lowered for marker in _UTF16_MARKERS):
             return text.encode("utf-8", errors="ignore")
+        if index == 0 and parity_strong:
+            head = text[:4096]
+            if head:
+                ascii_ratio = sum(ord(ch) < 128 for ch in head) \
+                    / len(head)
+                printable = sum(
+                    ch.isprintable() or ch in "\r\n\t"
+                    for ch in head) / len(head)
+                if ascii_ratio > 0.5 and printable > 0.85:
+                    return text.encode("utf-8", errors="ignore")
+            # Parity said one thing, the decode doesn't look like
+            # text in that encoding — try the other endianness
+            # (marker-gated) before giving up.
     return b""
 
 
@@ -1636,7 +1870,9 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
                  endpoints: _EndpointCollector | None = None,
                  unreadable: list[str] | None = None) -> None:
     """Stream one entry through the secret/http patterns. Findings are
-    deduped per pattern per entry; nested archives recurse one level."""
+    deduped per pattern per entry; nested archives recurse a few
+    levels (zip-in-zip used to be a silent hiding place: the inner
+    archive was scanned as compressed bytes and nothing said so)."""
     if unreadable is None:
         unreadable = []
     found: set[str] = set()
@@ -1664,13 +1900,20 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
             first = False
             if _looks_like_media(name, chunk[:16]):
                 return
-            # Nested archive: one level, size-capped, same budget.
+            # Nested archive: a few levels deep, size-capped, same
+            # shared budget at every level, so depth can't turn
+            # into a decompression multiplier. Past the depth cap
+            # the entry is reported unreadable (AH080) instead of
+            # silently scanned as compressed bytes.
             # The extra read is capped by what's LEFT of the budget —
             # it used to grab up to 8 MiB regardless and just note
             # the overdraft afterwards.
             # By magic, not suffix: payload.bin holding a zip is the
             # same hiding place as payload.zip.
-            if depth == 0 and chunk[:4] == b"PK\x03\x04":
+            if chunk[:4] == b"PK\x03\x04" and depth >= 3:
+                unreadable.append(name)
+                return
+            if depth < 3 and chunk[:4] == b"PK\x03\x04":
                 extra = min(_MAX_NESTED_BYTES - len(chunk),
                             budget.remaining)
                 blob = chunk + (stream.read(extra) if extra > 0 else b"")
@@ -1703,7 +1946,8 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
                                         fh, f"{name}!{info.filename}",
                                         scan_secrets=scan_secrets,
                                         budget=budget, findings=findings,
-                                        http_hosts=http_hosts, depth=1,
+                                        http_hosts=http_hosts,
+                                        depth=depth + 1,
                                         endpoints=endpoints,
                                         unreadable=unreadable)
                             except _ZIP_ERRORS:
@@ -1804,8 +2048,9 @@ def _secret_findings(archive: zipfile.ZipFile,
             "AH080", "medium",
             "Scan incomplete: unreadable entries",
             f"{len(unreadable)} entr{'y' if len(unreadable) == 1 else 'ies'} "
-            "could not be read (corrupt, encrypted, or unsupported "
-            "compression), so their contents went unscanned: "
+            "could not be read (corrupt, encrypted, unsupported "
+            "compression, or nested archives past the depth cap), "
+            "so their contents went unscanned: "
             + ", ".join(names[:5]) + ".",
             ", ".join(names[:5]),
             "Inspect those entries separately before trusting "

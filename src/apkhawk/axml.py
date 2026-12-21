@@ -220,6 +220,8 @@ def parse_binary_axml(data: bytes) -> ElementNode:
         raise AxmlError("binary XML size field does not fit the file")
     data = data[:declared]
     strings: list[str] = []
+    seen_string_pool = False
+    seen_resource_map = False
     resource_map: list[int] = []
     root: ElementNode | None = None
     stack: list[ElementNode] = []
@@ -238,9 +240,21 @@ def parse_binary_axml(data: bytes) -> ElementNode:
             raise AxmlError("malformed chunk header in binary XML")
 
         if chunk_type == _CHUNK_STRING_POOL:
+            # One pool per document. A second pool mid-document
+            # used to silently replace the first, so elements
+            # after it resolved names/values through strings
+            # Android (which reads one pool) never sees — a clean
+            # first half hiding a debuggable second half, or the
+            # reverse. Refuse instead of guessing which pool wins.
+            if seen_string_pool:
+                raise AxmlError("binary XML has more than one string pool")
+            seen_string_pool = True
             strings = _parse_string_pool(data, off, header_size,
                                          chunk_size, pool_budget)
         elif chunk_type == _CHUNK_RESOURCE_MAP:
+            if seen_resource_map:
+                raise AxmlError("binary XML has more than one resource map")
+            seen_resource_map = True
             count = (chunk_size - header_size) // 4
             resource_map = [_u32(data, off + header_size + i * 4) for i in range(count)]
         elif chunk_type == _CHUNK_START_ELEMENT:
@@ -396,12 +410,47 @@ def _attr_key(key: str) -> str:
     return key
 
 
+def _xml_text_candidates(data: bytes) -> list[str]:
+    """Decodings expat might apply, for the DOCTYPE check below.
+    Checking only the raw bytes missed UTF-16/32 documents: the
+    ASCII needle never appears in UTF-16 bytes, so an entity
+    bomb encoded as UTF-16 sailed through and expanded."""
+    candidates = [data.decode("utf-8", errors="ignore")]
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        candidates.append(data.decode("utf-32", errors="ignore"))
+    elif data.startswith((b"\xff\xfe", b"\xfe\xff")) \
+            or data[:4] == b"<\x00?\x00":
+        candidates.append(data.decode("utf-16", errors="ignore"))
+    elif data[:4] == b"\x00<\x00?":
+        candidates.append(data.decode("utf-16-be", errors="ignore"))
+    elif b"\x00" in data[:64]:
+        # No BOM but NULs up front: expat sniffs UTF-16 from the
+        # <?xml pattern, try both endiannesses.
+        candidates.append(data.decode("utf-16-le", errors="ignore"))
+        candidates.append(data.decode("utf-16-be", errors="ignore"))
+    return candidates
+
+
+def _has_doctype(data: bytes) -> bool:
+    import re
+
+    for text in _xml_text_candidates(data):
+        # A DOCTYPE mentioned inside a comment or CDATA is not a
+        # DOCTYPE; rejecting those was a plain false positive on
+        # manifests that merely talk about one.
+        stripped = re.sub(r"<!--.*?-->|<!\[CDATA\[.*?\]\]>", "",
+                          text, flags=re.DOTALL)
+        if "<!ENTITY" in stripped or "<!DOCTYPE" in stripped:
+            return True
+    return False
+
+
 def parse_plain_xml(data: bytes) -> ElementNode:
     # A manifest/NSC never needs a DTD. Internal entities are an
     # expansion bomb (expat will happily turn 1KB of <!ENTITY> into
     # megabytes of label text), so refuse them outright instead of
     # parsing first and measuring later.
-    if b"<!ENTITY" in data or b"<!DOCTYPE" in data:
+    if _has_doctype(data):
         raise AxmlError("XML with a DOCTYPE/DTD is not a manifest")
     try:
         root = ET.fromstring(data)

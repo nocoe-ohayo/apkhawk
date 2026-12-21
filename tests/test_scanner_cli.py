@@ -50,7 +50,16 @@ def make_apk(directory: Path) -> Path:
                     + b" http://api.example.com/v1 http://schemas.android.com/apk/res/android")
         zf.writestr("res/xml/network_security_config.xml", NETWORK_CONFIG)
         zf.writestr("lib/arm64-v8a/libnative.so", b"\x7fELF fake")
-        zf.writestr("META-INF/CERT.RSA", b"... Android Debug ...")
+        # v1 set: MANIFEST.MF + CERT.SF + PKCS#7-shaped CERT.RSA
+        # carrying the debug cert text.
+        pkcs7_body = (b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02"
+                      b"... Android Debug ...")
+        zf.writestr("META-INF/MANIFEST.MF",
+                    b"Manifest-Version: 1.0\r\n\r\n")
+        zf.writestr("META-INF/CERT.SF",
+                    b"Signature-Version: 1.0\r\n\r\n")
+        zf.writestr("META-INF/CERT.RSA",
+                    b"\x30" + bytes([len(pkcs7_body)]) + pkcs7_body)
     return apk
 
 

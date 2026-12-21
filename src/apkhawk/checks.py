@@ -29,6 +29,27 @@ DANGEROUS_PERMISSIONS = {
     "android.permission.GET_ACCOUNTS": "enumerates accounts",
     "android.permission.CALL_PHONE": "places phone calls",
     "android.permission.PROCESS_OUTGOING_CALLS": "sees outgoing calls",
+    # These were missing entirely, so an app asking for coarse
+    # location + phone state + calendar + media video scored the
+    # same as one asking for nothing.
+    "android.permission.ACCESS_COARSE_LOCATION": "approximate location",
+    "android.permission.READ_PHONE_STATE": "phone state / device identifiers",
+    "android.permission.READ_PHONE_NUMBERS": "phone numbers",
+    "android.permission.READ_CALENDAR": "reads calendar",
+    "android.permission.WRITE_CALENDAR": "writes calendar",
+    "android.permission.WRITE_CONTACTS": "writes contacts",
+    "android.permission.WRITE_CALL_LOG": "writes the call log",
+    "android.permission.READ_MEDIA_VIDEO": "reads videos",
+    "android.permission.READ_MEDIA_AUDIO": "reads audio files",
+    "android.permission.ACCESS_MEDIA_LOCATION": "photo location metadata",
+    "android.permission.BLUETOOTH_CONNECT": "connects to Bluetooth devices",
+    "android.permission.BLUETOOTH_SCAN": "scans for Bluetooth devices",
+    "android.permission.BLUETOOTH_ADVERTISE": "advertises over Bluetooth",
+    "android.permission.NEARBY_WIFI_DEVICES": "nearby Wi-Fi devices",
+    "android.permission.ANSWER_PHONE_CALLS": "answers phone calls",
+    "android.permission.ACCEPT_HANDOVER": "accepts call handovers",
+    "android.permission.USE_SIP": "SIP calls",
+    "android.permission.ADD_VOICEMAIL": "adds voicemail",
 }
 
 # Special-access permissions: each one is a headline on its own.
@@ -242,9 +263,21 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
         # rules (fullBackupContent / dataExtractionRules) can exclude the
         # sensitive bits, and on modern targetSdk adb backup is basically
         # dead for non-debuggable apps; cloud/device-transfer is the risk.
-        rules = app.get("fullBackupContent") or app.get("dataExtractionRules")
+        _rule_values = [app[k] for k in
+                        ("fullBackupContent", "dataExtractionRules")
+                        if app.get(k) is not None]
+        # fullBackupContent governs old Android, dataExtractionRules
+        # new; the permissive one is the one that matters.
+        rules = next((v for v in _rule_values
+                      if as_bool(v) is not False),
+                     _rule_values[0] if _rule_values else None)
         explicit = as_bool(app.get("allowBackup")) is True
-        if rules and as_bool(rules) is not True:
+        if rules is not None and as_bool(rules) is False:
+            # fullBackupContent=false means "back up nothing";
+            # treating the string "false" as declared rules
+            # flagged exactly the safe configuration.
+            pass
+        elif rules and as_bool(rules) is not True:
             findings.append(_f(
                 "AH003", "low", "Backups allowed with declared rules",
                 "allowBackup is on but backup rules are declared; verify "
@@ -267,7 +300,26 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
                 "Set android:allowBackup=false, or define strict backup rules.",
             ))
     cleartext = as_bool(app.get("usesCleartextTraffic"))
-    if cleartext:
+    if cleartext and app.get("networkSecurityConfig"):
+        # With an NSC present the NSC wins over this attribute
+        # (platform behaviour), so flagging the attribute high
+        # next to a safe NSC was a false positive; AH070 covers
+        # an NSC that actually permits cleartext, and a missing
+        # NSC file is AH080 in the scanner. Low, not silence:
+        # in bare-manifest mode the NSC itself isn't visible.
+        findings.append(_f(
+            "AH004", "low",
+            "Cleartext attribute set, network config overrides it",
+            "usesCleartextTraffic=true, but a networkSecurityConfig "
+            "is declared and the NSC takes precedence over this "
+            "attribute. Verify the NSC doesn't permit cleartext "
+            "(AH070 fires when it does, in APK scans).",
+            "application/@usesCleartextTraffic=true + "
+            "@networkSecurityConfig",
+            "Remove the attribute to avoid confusion; keep cleartext "
+            "off in the NSC.",
+        ))
+    elif cleartext:
         findings.append(_f(
             "AH004", "high", "Cleartext traffic is allowed",
             "usesCleartextTraffic=true permits plain HTTP for the whole app.",
@@ -369,11 +421,19 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
                 ))
 
     defined_levels = {}
+    _level_rank = {"normal": 0, "dangerous": 1, "signature": 2,
+                   "signatureOrSystem": 2}
     for defined in m.defined_permissions:
         level = protection_level_name(defined.get("protectionLevel"))
         name = defined.get("name", "(unnamed)")
         if name and name != "(unnamed)":
-            defined_levels[name] = level
+            # Duplicate definitions: weakest wins. Last-wins let
+            # a second signature-level copy hide the normal-level
+            # first copy that other apps can actually obtain.
+            current = defined_levels.get(name)
+            if current is None or _level_rank.get(level, 0) \
+                    < _level_rank.get(current, 0):
+                defined_levels[name] = level
         if level in ("normal", "dangerous"):
             findings.append(_f(
                 "AH023", "medium" if level == "normal" else "low",

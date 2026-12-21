@@ -83,7 +83,7 @@ from apk, it sniff which.
   don't hide a real key later in same file
 - dex api references AH090-AH096: Runtime.exec / ProcessBuilder,
   DexClassLoader and friends, WebView addJavascriptInterface,
-  weak crypto DES/RC4/AES-ECB/MD5/SHA-1, TLS shortcut like
+  weak crypto DES/RC4/AES-ECB/MD5/SHA-1/HmacMD5/PBE, TLS shortcut like
   SslErrorHandler.proceed and home-grown TrustManager, device id
   api (IMEI, serial, MAC...), ObjectInputStream.readObject.
   it parse string_ids/type_ids/field_ids/method_ids in every .dex,
@@ -206,7 +206,7 @@ apkhawk say ok lol
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-204 tests. they build own binary AXML and real dex fixture in temp
+237 tests. they build own binary AXML and real dex fixture in temp
 dir, no sample binary needed.
 
 false positive? open issue with manifest bit that triggered it.
