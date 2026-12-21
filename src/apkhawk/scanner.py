@@ -45,7 +45,8 @@ def _redact(raw: bytes) -> str:
     return text[:4] + "***" if len(text) > 4 else "***"
 
 
-def scan_path(path: str | Path, *, scan_secrets: bool = True) -> ScanResult:
+def scan_path(path: str | Path, *, scan_secrets: bool = True,
+              include_sdks: bool = False) -> ScanResult:
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"no such file: {path}")
@@ -58,13 +59,22 @@ def scan_path(path: str | Path, *, scan_secrets: bool = True) -> ScanResult:
             "doesn't support yet (protobuf manifest). Extract the base "
             "APK with bundletool, or point apkhawk at a built .apk.")
     if suffix in (".apk", ".zip"):
-        return _scan_apk(path, scan_secrets=scan_secrets)
+        return _scan_apk(path, scan_secrets=scan_secrets,
+                         include_sdks=include_sdks)
     # Anything else is treated as a manifest (plain or binary XML),
     # which is handy for apktool output.
-    root = parse_xml_bytes(path.read_bytes())
+    blob = path.read_bytes()
+    root = parse_xml_bytes(blob)
     manifest = manifest_from_tree(root)
     result = ScanResult(target=str(path), manifest=manifest)
     result.findings = run_manifest_checks(manifest)
+    if include_sdks:
+        from .sdks import detect_sdks_in_manifest_bytes
+
+        matches, source = detect_sdks_in_manifest_bytes(
+            blob, [c.name for c in manifest.components])
+        result.sdks = [m.to_dict() for m in matches]
+        result.sdk_source = source
     result.metadata = {"kind": "manifest", "size_bytes": path.stat().st_size}
     _sort(result)
     return result
@@ -76,7 +86,8 @@ def _sort(result: ScanResult) -> None:
     result.findings.sort(key=lambda f: (-SEVERITY_RANK[f.severity], f.rule_id, f.title))
 
 
-def _scan_apk(path: Path, *, scan_secrets: bool) -> ScanResult:
+def _scan_apk(path: Path, *, scan_secrets: bool,
+              include_sdks: bool = False) -> ScanResult:
     data = path.read_bytes()
     try:
         archive = zipfile.ZipFile(path)
@@ -112,6 +123,12 @@ def _scan_apk(path: Path, *, scan_secrets: bool) -> ScanResult:
     result.findings.extend(_signing_findings(result.metadata["signing"]))
     if scan_secrets:
         result.findings.extend(_secret_findings(archive, names))
+    if include_sdks:
+        from .sdks import detect_sdks_in_apk
+
+        matches, source = detect_sdks_in_apk(path)
+        result.sdks = [m.to_dict() for m in matches]
+        result.sdk_source = source
     _sort(result)
     return result
 

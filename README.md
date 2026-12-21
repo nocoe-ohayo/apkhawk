@@ -70,6 +70,7 @@ Yeah, that one earned its F.
 | Signing | debug certificate, v1-only (JAR) signing, no signing material |
 | Bundled secrets | AWS / Google / Slack / GitHub key shapes, private key blocks, hardcoded `api_key = "..."` — evidence is always redacted |
 | Code strings | hardcoded `http://` hosts referenced from dex files |
+| Bundled SDKs (`--sdks`) | 56 Chinese SDK fingerprints via [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — package names, `.so` files, meta-data keys |
 | SDK levels | ancient `minSdk` / `targetSdk` and the legacy behaviours they keep alive |
 
 Every finding has a stable rule id (`AH001`, `AH032`, …), a severity, the
@@ -92,12 +93,53 @@ A couple of deliberate choices, so the report stays signal-heavy:
 apkhawk app.apk --format json        # machine-readable
 apkhawk app.apk --format markdown    # paste into a PR or issue
 apkhawk app.apk --format sarif -o results.sarif   # GitHub code scanning
+apkhawk app.apk --format html -o report.html      # standalone page, attach to an issue
+apkhawk app.apk --sdks                            # + bundled Chinese SDK fingerprints
 apkhawk app.apk --min-severity high  # only show the scary stuff (score/--fail-on still count all)
 apkhawk app.apk --fail-on high       # exit 1 if anything high+ shows up
 apkhawk app.apk --no-secrets         # skip the credential scan
 ```
 
-`--fail-on` is the one you want in CI:
+`--fail-on` is the one you want in CI. There's a ready-made GitHub
+Action — it scans, uploads SARIF to code scanning, and only then fails
+the job if `--fail-on` tripped (uploading first matters: otherwise the
+findings never reach the Security tab):
+
+```yaml
+permissions:
+  contents: read
+  security-events: write   # for the SARIF upload
+
+steps:
+  - uses: actions/checkout@v4
+  # ... build your APK ...
+  - uses: nocoe-ohayo/apkhawk@v1
+    with:
+      apk-path: app/build/outputs/apk/release/app-release.apk
+      fail-on: high
+      sdks: true           # optional: Chinese SDK inventory in the report
+```
+
+Inputs: `apk-path` (required), `fail-on`, `min-severity`, `format`
+(default `sarif`), `output` (default `apkhawk.sarif`), `sdks`,
+`no-secrets`, `upload-sarif` (default `true`), `python-version`.
+Outputs: `report-file`, `exit-code`.
+
+Prefer wiring SARIF yourself? Turn the built-in upload off and use
+the official action:
+
+```yaml
+  - uses: nocoe-ohayo/apkhawk@v1
+    with:
+      apk-path: app-release.apk
+      upload-sarif: false
+  - uses: github/codeql-action/upload-sarif@v3
+    with:
+      sarif_file: apkhawk.sarif
+      category: apkhawk
+```
+
+Or skip the Action and run the CLI directly:
 
 ```yaml
 - name: Scan the APK we just built
@@ -107,6 +149,33 @@ apkhawk app.apk --no-secrets         # skip the credential scan
     pip install git+https://github.com/nocoe-ohayo/apkhawk.git
     apkhawk app/build/outputs/apk/release/app-release.apk --fail-on high
 ```
+
+## Chinese SDK fingerprints (`--sdks`)
+
+```bash
+apkhawk app.apk --sdks
+```
+
+```
+Bundled Chinese SDKs (2, via embedded cn-sdk-atlas snapshot (2026-12-21)):
+  - 友盟统计 (Umeng Analytics) · 友盟+ (Alibaba) · analytics · confidence high
+      evidence: package:com.umeng.analytics, meta:UMENG_APPKEY
+      data: device_id, app_usage, network
+  ...
+```
+
+Fingerprints come from [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas)
+(56 SDKs: Umeng, JPush, Pangle, Amap, WeChat/Alipay, push channels,
+hardening, …). Detection uses dex class names, `lib/*.so` filenames
+and manifest meta-data keys, with the same boundary/shared-key rules
+as cn-sdk-atlas — shared meta-keys alone only ever produce
+low-confidence candidates. A slim snapshot is embedded so it works
+offline; install cn-sdk-atlas
+(`pip install git+https://github.com/nocoe-ohayo/cn-sdk-atlas.git`)
+and apkhawk will prefer its fresher dataset automatically. SDK
+results appear in text/markdown/JSON/HTML reports. Verify matches
+before putting them in a compliance declaration — hardened/encrypted
+dex can hide package-name-only SDKs.
 
 It also accepts a bare `AndroidManifest.xml` — plain XML from apktool or
 the binary one pulled straight out of an APK, it sniffs which.

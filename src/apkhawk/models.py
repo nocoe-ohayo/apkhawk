@@ -114,6 +114,9 @@ class ScanResult:
     # always use the full findings list, otherwise hiding low findings
     # would inflate the score and let CI pass on hidden highs.
     display_floor: str = "info"
+    # Populated only with --sdks (cn-sdk-atlas fingerprints).
+    sdks: list[dict[str, Any]] = field(default_factory=list)
+    sdk_source: str = ""
 
     @property
     def visible_findings(self) -> list[Finding]:
@@ -150,6 +153,8 @@ class ScanResult:
             "metadata": self.metadata,
             "findings": [f.to_dict() for f in self.visible_findings],
             "hidden_findings": self.hidden_count,
+            "sdks": list(self.sdks),
+            "sdk_source": self.sdk_source,
         }
 
 

@@ -1,0 +1,108 @@
+name: "APKHawk APK Security Scan"
+description: >-
+  Static security scan for Android APKs — debuggable/exported/cleartext,
+  signing, bundled secrets, Chinese SDK fingerprints. Zero dependencies,
+  SARIF upload to GitHub code scanning built in.
+author: "nocoe"
+branding:
+  icon: "shield"
+  color: "red"
+
+inputs:
+  apk-path:
+    description: "Path to the .apk (or AndroidManifest.xml) to scan"
+    required: true
+  fail-on:
+    description: "Fail the job if any finding is at least this severe (info|low|medium|high|critical). Empty = never fail on findings."
+    required: false
+    default: ""
+  min-severity:
+    description: "Hide findings below this severity in the report (display only; score and fail-on still count everything)"
+    required: false
+    default: "info"
+  format:
+    description: "Report format: text|json|markdown|sarif|html"
+    required: false
+    default: "sarif"
+  output:
+    description: "Where to write the report"
+    required: false
+    default: "apkhawk.sarif"
+  sdks:
+    description: "Also fingerprint bundled Chinese SDKs (cn-sdk-atlas)"
+    required: false
+    default: "false"
+  no-secrets:
+    description: "Skip the bundled-credential scan"
+    required: false
+    default: "false"
+  upload-sarif:
+    description: "Upload the SARIF report to GitHub code scanning (needs security-events: write; only applies when format=sarif)"
+    required: false
+    default: "true"
+  python-version:
+    description: "Python version to run apkhawk with"
+    required: false
+    default: "3.12"
+
+outputs:
+  report-file:
+    description: "Path of the generated report"
+    value: ${{ inputs.output }}
+  exit-code:
+    description: "apkhawk exit code (0 clean / 1 fail-on tripped / 2 scan error)"
+    value: ${{ steps.scan.outputs.exit-code }}
+
+runs:
+  using: "composite"
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install APKHawk
+      shell: bash
+      run: pip install --quiet "${{ github.action_path }}"
+
+    # Scan first, remember the exit code, upload SARIF, *then* fail —
+    # otherwise a tripped --fail-on would stop the upload and the
+    # findings would never reach the Security tab.
+    - name: Scan with APKHawk
+      id: scan
+      shell: bash
+      env:
+        APK_PATH: ${{ inputs.apk-path }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        MIN_SEVERITY: ${{ inputs.min-severity }}
+        FORMAT: ${{ inputs.format }}
+        OUTPUT: ${{ inputs.output }}
+        SDKS: ${{ inputs.sdks }}
+        NO_SECRETS: ${{ inputs.no-secrets }}
+      run: |
+        args=("$APK_PATH" --format "$FORMAT" --output "$OUTPUT"
+              --min-severity "$MIN_SEVERITY")
+        [ -n "$FAIL_ON" ] && args+=(--fail-on "$FAIL_ON")
+        [ "$SDKS" = "true" ] && args+=(--sdks)
+        [ "$NO_SECRETS" = "true" ] && args+=(--no-secrets)
+        set +e
+        apkhawk "${args[@]}"
+        code=$?
+        set -e
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ -f "$OUTPUT" ]; then
+          echo "APKHawk report written to $OUTPUT"
+        fi
+
+    - name: Upload SARIF to code scanning
+      if: ${{ inputs.upload-sarif == 'true' && inputs.format == 'sarif' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.output }}
+        category: apkhawk
+
+    - name: Fail if APKHawk tripped
+      if: ${{ steps.scan.outputs.exit-code != '0' }}
+      shell: bash
+      run: |
+        echo "::error::APKHawk exited with code ${{ steps.scan.outputs.exit-code }} (1 = --fail-on threshold hit, 2 = scan error)"
+        exit ${{ steps.scan.outputs.exit-code }}

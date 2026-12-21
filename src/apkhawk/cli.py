@@ -6,7 +6,7 @@ import sys
 from . import __version__
 from .axml import AxmlError
 from .models import SEVERITIES, SEVERITY_RANK
-from .report import to_json, to_markdown, to_sarif, to_text
+from .report import to_html, to_json, to_markdown, to_sarif, to_text
 from .scanner import scan_path
 
 _FORMATTERS = {
@@ -14,6 +14,7 @@ _FORMATTERS = {
     "json": to_json,
     "markdown": to_markdown,
     "sarif": to_sarif,
+    "html": to_html,
 }
 
 
@@ -36,6 +37,11 @@ def build_parser() -> argparse.ArgumentParser:
                              "(display only: score and --fail-on still count everything)")
     parser.add_argument("--no-secrets", action="store_true",
                         help="skip the bundled-credential scan")
+    parser.add_argument("--sdks", action="store_true",
+                        help="also fingerprint bundled Chinese SDKs "
+                             "(cn-sdk-atlas data; uses an installed "
+                             "cn-sdk-atlas if present, else the embedded "
+                             "snapshot)")
     parser.add_argument("--version", action="version", version=f"apkhawk {__version__}")
     return parser
 
@@ -43,7 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        result = scan_path(args.target, scan_secrets=not args.no_secrets)
+        result = scan_path(args.target, scan_secrets=not args.no_secrets,
+                           include_sdks=args.sdks)
     except (FileNotFoundError, ValueError, AxmlError) as exc:
         print(f"apkhawk: {exc}", file=sys.stderr)
         return 2

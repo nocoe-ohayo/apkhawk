@@ -1,0 +1,1051 @@
+{
+ "dataset_version": 1,
+ "note": "Slim embedded snapshot for apkhawk --sdks. Install cn-sdk-atlas for a fresher dataset; apkhawk prefers it when importable.",
+ "sdks": [
+  {
+   "category": "analytics",
+   "data_types": [
+    "device_id",
+    "app_usage",
+    "network"
+   ],
+   "id": "umeng-analytics",
+   "meta_data_keys": [
+    "UMENG_APPKEY",
+    "UMENG_CHANNEL"
+   ],
+   "name_en": "Umeng Analytics",
+   "name_zh": "友盟统计",
+   "package_prefixes": [
+    "com.umeng.analytics"
+   ],
+   "so_files": [],
+   "vendor": "友盟+ (Alibaba)"
+  },
+  {
+   "category": "push",
+   "data_types": [
+    "device_id",
+    "push_token"
+   ],
+   "id": "umeng-push",
+   "meta_data_keys": [
+    "UMENG_APPKEY",
+    "UMENG_MESSAGE_SECRET"
+   ],
+   "name_en": "Umeng Push",
+   "name_zh": "友盟推送",
+   "package_prefixes": [
+    "com.umeng.message"
+   ],
+   "so_files": [],
+   "vendor": "友盟+ (Alibaba)"
+  },
+  {
+   "category": "social",
+   "data_types": [
+    "device_id",
+    "social_account"
+   ],
+   "id": "umeng-share",
+   "meta_data_keys": [],
+   "name_en": "Umeng Share",
+   "name_zh": "友盟分享",
+   "package_prefixes": [
+    "com.umeng.socialize"
+   ],
+   "so_files": [],
+   "vendor": "友盟+ (Alibaba)"
+  },
+  {
+   "category": "push",
+   "data_types": [
+    "device_id",
+    "push_token",
+    "network"
+   ],
+   "id": "getui",
+   "meta_data_keys": [
+    "PUSH_APPID",
+    "PUSH_APPKEY",
+    "PUSH_APPSECRET"
+   ],
+   "name_en": "Getui Push",
+   "name_zh": "个推",
+   "package_prefixes": [
+    "com.igexin.sdk",
+    "com.getui"
+   ],
+   "so_files": [],
+   "vendor": "每日互动"
+  },
+  {
+   "category": "push",
+   "data_types": [
+    "device_id",
+    "push_token",
+    "network"
+   ],
+   "id": "jpush",
+   "meta_data_keys": [
+    "JPUSH_APPKEY",
+    "JPUSH_CHANNEL"
+   ],
+   "name_en": "JPush",
+   "name_zh": "极光推送",
+   "package_prefixes": [
+    "cn.jpush.android"
+   ],
+   "so_files": [
+    "libjpush.so"
+   ],
+   "vendor": "极光 (Aurora Mobile)"
+  },
+  {
+   "category": "analytics",
+   "data_types": [
+    "device_id",
+    "app_usage"
+   ],
+   "id": "janalytics",
+   "meta_data_keys": [
+    "JPUSH_APPKEY"
+   ],
+   "name_en": "JAnalytics",
+   "name_zh": "极光统计",
+   "package_prefixes": [
+    "cn.jiguang.analytics"
+   ],
+   "so_files": [],
+   "vendor": "极光 (Aurora Mobile)"
+  },
+  {
+   "category": "auth",
+   "data_types": [
+    "phone_number",
+    "device_id",
+    "network"
+   ],
+   "id": "jiguang-verify",
+   "meta_data_keys": [
+    "JPUSH_APPKEY"
+   ],
+   "name_en": "Jiguang Verify",
+   "name_zh": "极光认证",
+   "package_prefixes": [
+    "cn.jiguang.verifysdk"
+   ],
+   "so_files": [],
+   "vendor": "极光 (Aurora Mobile)"
+  },
+  {
+   "category": "ads",
+   "data_types": [
+    "device_id",
+    "ad_id",
+    "location",
+    "app_list"
+   ],
+   "id": "pangle",
+   "meta_data_keys": [],
+   "name_en": "Pangle / CSJ Ads",
+   "name_zh": "穿山甲",
+   "package_prefixes": [
+    "com.bytedance.sdk.openadsdk",
+    "com.bytedance.pangle"
+   ],
+   "so_files": [
+    "libpanglearmor.so"
+   ],
+   "vendor": "字节跳动"
+  },
+  {
+   "category": "ads",
+   "data_types": [
+    "device_id",
+    "ad_id",
+    "location"
+   ],
+   "id": "gdt",
+   "meta_data_keys": [],
+   "name_en": "Tencent GDT Ads",
+   "name_zh": "优量汇",
+   "package_prefixes": [
+    "com.qq.e.ads",
+    "com.qq.e.comm"
+   ],
+   "so_files": [
+    "libgdtadv2.so"
+   ],
+   "vendor": "腾讯"
+  },
+  {
+   "category": "ads",
+   "data_types": [
+    "device_id",
+    "ad_id"
+   ],
+   "id": "kuaishou-ads",
+   "meta_data_keys": [],
+   "name_en": "Kuaishou Ads",
+   "name_zh": "快手广告联盟",
+   "package_prefixes": [
+    "com.kwad.sdk"
+   ],
+   "so_files": [],
+   "vendor": "快手"
+  },
+  {
+   "category": "ads",
+   "data_types": [
+    "device_id",
+    "ad_id",
+    "location"
+   ],
+   "id": "baidu-mobads",
+   "meta_data_keys": [],
+   "name_en": "Baidu MobAds",
+   "name_zh": "百度联盟",
+   "package_prefixes": [
+    "com.baidu.mobads"
+   ],
+   "so_files": [],
+   "vendor": "百度"
+  },
+  {
+   "category": "ads",
+   "data_types": [
+    "device_id",
+    "ad_id"
+   ],
+   "id": "sigmob",
+   "meta_data_keys": [],
+   "name_en": "Sigmob Ads",
+   "name_zh": "Sigmob 广告",
+   "package_prefixes": [
+    "com.sigmob.sdk"
+   ],
+   "so_files": [],
+   "vendor": "Sigmob"
+  },
+  {
+   "category": "ads",
+   "data_types": [
+    "device_id",
+    "ad_id"
+   ],
+   "id": "mintegral",
+   "meta_data_keys": [],
+   "name_en": "Mintegral Ads",
+   "name_zh": "Mintegral 广告",
+   "package_prefixes": [
+    "com.mbridge.msdk"
+   ],
+   "so_files": [],
+   "vendor": "汇量科技 (Mobvista)"
+  },
+  {
+   "category": "ads_mediation",
+   "data_types": [
+    "device_id",
+    "ad_id"
+   ],
+   "id": "topon",
+   "meta_data_keys": [],
+   "name_en": "TopOn Mediation",
+   "name_zh": "TopOn 聚合",
+   "package_prefixes": [
+    "com.anythink"
+   ],
+   "so_files": [],
+   "vendor": "TopOn"
+  },
+  {
+   "category": "ads_mediation",
+   "data_types": [
+    "device_id",
+    "ad_id"
+   ],
+   "id": "tradplus",
+   "meta_data_keys": [],
+   "name_en": "TradPlus Mediation",
+   "name_zh": "TradPlus 聚合",
+   "package_prefixes": [
+    "com.tradplus"
+   ],
+   "so_files": [],
+   "vendor": "TradPlus"
+  },
+  {
+   "category": "analytics",
+   "data_types": [
+    "device_id",
+    "app_usage",
+    "location"
+   ],
+   "id": "sensors",
+   "meta_data_keys": [],
+   "name_en": "Sensors Analytics",
+   "name_zh": "神策数据",
+   "package_prefixes": [
+    "com.sensorsdata.analytics"
+   ],
+   "so_files": [],
+   "vendor": "神策数据"
+  },
+  {
+   "category": "analytics",
+   "data_types": [
+    "device_id",
+    "app_usage",
+    "location"
+   ],
+   "id": "talkingdata",
+   "meta_data_keys": [
+    "TD_APP_ID",
+    "TD_CHANNEL_ID"
+   ],
+   "name_en": "TalkingData Analytics",
+   "name_zh": "TalkingData",
+   "package_prefixes": [
+    "com.tendcloud.tenddata"
+   ],
+   "so_files": [],
+   "vendor": "TalkingData"
+  },
+  {
+   "category": "analytics",
+   "data_types": [
+    "device_id",
+    "app_usage"
+   ],
+   "id": "growingio",
+   "meta_data_keys": [
+    "GROWINGIO_PROJECT_ID",
+    "GROWINGIO_URL_SCHEME"
+   ],
+   "name_en": "GrowingIO Analytics",
+   "name_zh": "GrowingIO",
+   "package_prefixes": [
+    "com.growingio.android"
+   ],
+   "so_files": [],
+   "vendor": "GrowingIO"
+  },
+  {
+   "category": "analytics",
+   "data_types": [
+    "device_id",
+    "app_usage"
+   ],
+   "id": "zhugeio",
+   "meta_data_keys": [],
+   "name_en": "ZhugeIO Analytics",
+   "name_zh": "诸葛IO",
+   "package_prefixes": [
+    "com.zhuge.analysis"
+   ],
+   "so_files": [],
+   "vendor": "诸葛IO"
+  },
+  {
+   "category": "analytics",
+   "data_types": [
+    "device_id",
+    "app_usage",
+    "location"
+   ],
+   "id": "baidu-mobstat",
+   "meta_data_keys": [
+    "BaiduMobAd_STAT_ID",
+    "BaiduMobAd_CHANNEL"
+   ],
+   "name_en": "Baidu MobStat",
+   "name_zh": "百度移动统计",
+   "package_prefixes": [
+    "com.baidu.mobstat"
+   ],
+   "so_files": [],
+   "vendor": "百度"
+  },
+  {
+   "category": "analytics",
+   "data_types": [
+    "device_id",
+    "app_usage"
+   ],
+   "id": "tencent-beacon",
+   "meta_data_keys": [],
+   "name_en": "Tencent Beacon",
+   "name_zh": "腾讯灯塔",
+   "package_prefixes": [
+    "com.tencent.beacon"
+   ],
+   "so_files": [],
+   "vendor": "腾讯"
+  },
+  {
+   "category": "crash",
+   "data_types": [
+    "device_id",
+    "crash_log",
+    "device_model"
+   ],
+   "id": "bugly",
+   "meta_data_keys": [
+    "BUGLY_APPID",
+    "BUGLY_APP_CHANNEL"
+   ],
+   "name_en": "Tencent Bugly",
+   "name_zh": "Bugly 崩溃",
+   "package_prefixes": [
+    "com.tencent.bugly"
+   ],
+   "so_files": [
+    "libBugly.so"
+   ],
+   "vendor": "腾讯"
+  },
+  {
+   "category": "webview",
+   "data_types": [
+    "device_id",
+    "browsing"
+   ],
+   "id": "tencent-tbs",
+   "meta_data_keys": [],
+   "name_en": "Tencent TBS / X5 WebView",
+   "name_zh": "腾讯浏览服务 X5",
+   "package_prefixes": [
+    "com.tencent.smtt",
+    "com.tencent.tbs"
+   ],
+   "so_files": [],
+   "vendor": "腾讯"
+  },
+  {
+   "category": "social",
+   "data_types": [
+    "social_account",
+    "payment"
+   ],
+   "id": "wechat",
+   "meta_data_keys": [],
+   "name_en": "WeChat Open SDK",
+   "name_zh": "微信开放平台",
+   "package_prefixes": [
+    "com.tencent.mm.opensdk"
+   ],
+   "so_files": [],
+   "vendor": "腾讯"
+  },
+  {
+   "category": "social",
+   "data_types": [
+    "social_account"
+   ],
+   "id": "qq-sdk",
+   "meta_data_keys": [],
+   "name_en": "QQ Connect SDK",
+   "name_zh": "QQ 互联",
+   "package_prefixes": [
+    "com.tencent.tauth",
+    "com.tencent.open"
+   ],
+   "so_files": [],
+   "vendor": "腾讯"
+  },
+  {
+   "category": "payment",
+   "data_types": [
+    "payment",
+    "device_id"
+   ],
+   "id": "alipay",
+   "meta_data_keys": [],
+   "name_en": "Alipay SDK",
+   "name_zh": "支付宝",
+   "package_prefixes": [
+    "com.alipay.sdk",
+    "com.alipay.android.app"
+   ],
+   "so_files": [],
+   "vendor": "蚂蚁集团"
+  },
+  {
+   "category": "payment",
+   "data_types": [
+    "payment",
+    "device_id"
+   ],
+   "id": "unionpay",
+   "meta_data_keys": [],
+   "name_en": "UnionPay SDK",
+   "name_zh": "银联支付",
+   "package_prefixes": [
+    "com.unionpay"
+   ],
+   "so_files": [
+    "libentryexpro.so"
+   ],
+   "vendor": "中国银联"
+  },
+  {
+   "category": "map",
+   "data_types": [
+    "location",
+    "device_id"
+   ],
+   "id": "baidu-map",
+   "meta_data_keys": [
+    "com.baidu.lbsapi.API_KEY"
+   ],
+   "name_en": "Baidu Map SDK",
+   "name_zh": "百度地图",
+   "package_prefixes": [
+    "com.baidu.mapapi"
+   ],
+   "so_files": [
+    "libBaiduMapSDK_base.so",
+    "libBaiduMapSDK_map.so"
+   ],
+   "vendor": "百度"
+  },
+  {
+   "category": "map",
+   "data_types": [
+    "location",
+    "wifi_info",
+    "cell_info"
+   ],
+   "id": "baidu-location",
+   "meta_data_keys": [
+    "com.baidu.lbsapi.API_KEY"
+   ],
+   "name_en": "Baidu Location SDK",
+   "name_zh": "百度定位",
+   "package_prefixes": [
+    "com.baidu.location"
+   ],
+   "so_files": [
+    "liblocSDK*.so"
+   ],
+   "vendor": "百度"
+  },
+  {
+   "category": "map",
+   "data_types": [
+    "location",
+    "device_id"
+   ],
+   "id": "amap",
+   "meta_data_keys": [
+    "com.amap.api.v2.apikey"
+   ],
+   "name_en": "AMap SDK",
+   "name_zh": "高德地图",
+   "package_prefixes": [
+    "com.amap.api.maps",
+    "com.amap.api.services"
+   ],
+   "so_files": [
+    "libAMapSDK_MAP_v*.so"
+   ],
+   "vendor": "高德 (Alibaba)"
+  },
+  {
+   "category": "map",
+   "data_types": [
+    "location",
+    "wifi_info",
+    "cell_info"
+   ],
+   "id": "amap-location",
+   "meta_data_keys": [
+    "com.amap.api.v2.apikey"
+   ],
+   "name_en": "AMap Location SDK",
+   "name_zh": "高德定位",
+   "package_prefixes": [
+    "com.amap.api.location",
+    "com.amap.api.fence"
+   ],
+   "so_files": [
+    "libAMapSDK_Location_v*.so"
+   ],
+   "vendor": "高德 (Alibaba)"
+  },
+  {
+   "category": "map",
+   "data_types": [
+    "location",
+    "device_id"
+   ],
+   "id": "tencent-map",
+   "meta_data_keys": [
+    "TencentMapSDK"
+   ],
+   "name_en": "Tencent Map SDK",
+   "name_zh": "腾讯地图",
+   "package_prefixes": [
+    "com.tencent.map",
+    "com.tencent.tencentmap"
+   ],
+   "so_files": [
+    "libtxmapengine.so"
+   ],
+   "vendor": "腾讯"
+  },
+  {
+   "category": "im",
+   "data_types": [
+    "chat_content",
+    "device_id"
+   ],
+   "id": "rongcloud",
+   "meta_data_keys": [
+    "RONG_CLOUD_APP_KEY"
+   ],
+   "name_en": "RongCloud IM",
+   "name_zh": "融云 IM",
+   "package_prefixes": [
+    "io.rong.imlib",
+    "io.rong.imkit"
+   ],
+   "so_files": [],
+   "vendor": "融云"
+  },
+  {
+   "category": "im",
+   "data_types": [
+    "chat_content",
+    "device_id"
+   ],
+   "id": "hyphenate",
+   "meta_data_keys": [
+    "EASEMOB_APPKEY"
+   ],
+   "name_en": "Hyphenate / EaseMob IM",
+   "name_zh": "环信 IM",
+   "package_prefixes": [
+    "com.hyphenate.chat",
+    "com.hyphenate.easeui"
+   ],
+   "so_files": [
+    "libhyphenate.so"
+   ],
+   "vendor": "环信"
+  },
+  {
+   "category": "im",
+   "data_types": [
+    "chat_content",
+    "device_id"
+   ],
+   "id": "netease-nim",
+   "meta_data_keys": [
+    "com.netease.nim.appKey"
+   ],
+   "name_en": "NetEase NIM",
+   "name_zh": "网易云信",
+   "package_prefixes": [
+    "com.netease.nimlib",
+    "com.netease.nim"
+   ],
+   "so_files": [
+    "libnim.so"
+   ],
+   "vendor": "网易"
+  },
+  {
+   "category": "im",
+   "data_types": [
+    "chat_content",
+    "device_id"
+   ],
+   "id": "tencent-im",
+   "meta_data_keys": [],
+   "name_en": "Tencent Cloud IM",
+   "name_zh": "腾讯云 IM",
+   "package_prefixes": [
+    "com.tencent.imsdk",
+    "com.tencent.qcloud.tim"
+   ],
+   "so_files": [
+    "libImSDK.so"
+   ],
+   "vendor": "腾讯云"
+  },
+  {
+   "category": "rtc",
+   "data_types": [
+    "audio",
+    "video",
+    "device_id"
+   ],
+   "id": "agora",
+   "meta_data_keys": [],
+   "name_en": "Agora RTC",
+   "name_zh": "声网 RTC",
+   "package_prefixes": [
+    "io.agora.rtc",
+    "io.agora.rtm"
+   ],
+   "so_files": [
+    "libagora-rtc-sdk.so",
+    "libagora-fdkaac.so"
+   ],
+   "vendor": "声网"
+  },
+  {
+   "category": "rtc",
+   "data_types": [
+    "audio",
+    "video",
+    "device_id"
+   ],
+   "id": "zego",
+   "meta_data_keys": [],
+   "name_en": "ZEGO Express RTC",
+   "name_zh": "即构 RTC",
+   "package_prefixes": [
+    "im.zego.zegoexpress",
+    "im.zego.zegoavkit2"
+   ],
+   "so_files": [
+    "libZegoExpressEngine.so"
+   ],
+   "vendor": "即构科技"
+  },
+  {
+   "category": "rtc",
+   "data_types": [
+    "audio",
+    "video",
+    "device_id"
+   ],
+   "id": "tencent-trtc",
+   "meta_data_keys": [],
+   "name_en": "Tencent TRTC",
+   "name_zh": "腾讯云 TRTC",
+   "package_prefixes": [
+    "com.tencent.trtc",
+    "com.tencent.liteav"
+   ],
+   "so_files": [
+    "libliteavsdk.so",
+    "libtxsoundtouch.so"
+   ],
+   "vendor": "腾讯云"
+  },
+  {
+   "category": "push",
+   "data_types": [
+    "device_id",
+    "push_token"
+   ],
+   "id": "xiaomi-push",
+   "meta_data_keys": [
+    "MI_PUSH_APP_ID",
+    "MI_PUSH_APP_KEY"
+   ],
+   "name_en": "Xiaomi MiPush",
+   "name_zh": "小米推送",
+   "package_prefixes": [
+    "com.xiaomi.mipush",
+    "com.xiaomi.push"
+   ],
+   "so_files": [],
+   "vendor": "小米"
+  },
+  {
+   "category": "push",
+   "data_types": [
+    "device_id",
+    "push_token"
+   ],
+   "id": "huawei-hms",
+   "meta_data_keys": [
+    "com.huawei.hms.client.appid"
+   ],
+   "name_en": "Huawei HMS Core",
+   "name_zh": "华为 HMS",
+   "package_prefixes": [
+    "com.huawei.hms",
+    "com.huawei.agconnect"
+   ],
+   "so_files": [],
+   "vendor": "华为"
+  },
+  {
+   "category": "push",
+   "data_types": [
+    "device_id",
+    "push_token"
+   ],
+   "id": "oppo-push",
+   "meta_data_keys": [],
+   "name_en": "OPPO / HeyTap Push",
+   "name_zh": "OPPO 推送",
+   "package_prefixes": [
+    "com.heytap.msp",
+    "com.coloros.mcssdk"
+   ],
+   "so_files": [],
+   "vendor": "OPPO"
+  },
+  {
+   "category": "push",
+   "data_types": [
+    "device_id",
+    "push_token"
+   ],
+   "id": "vivo-push",
+   "meta_data_keys": [
+    "com.vivo.push.app_id",
+    "com.vivo.push.api_key"
+   ],
+   "name_en": "vivo Push",
+   "name_zh": "vivo 推送",
+   "package_prefixes": [
+    "com.vivo.push"
+   ],
+   "so_files": [],
+   "vendor": "vivo"
+  },
+  {
+   "category": "push",
+   "data_types": [
+    "device_id",
+    "push_token"
+   ],
+   "id": "meizu-push",
+   "meta_data_keys": [],
+   "name_en": "Meizu Push",
+   "name_zh": "魅族推送",
+   "package_prefixes": [
+    "com.meizu.cloud.pushsdk"
+   ],
+   "so_files": [],
+   "vendor": "魅族"
+  },
+  {
+   "category": "storage",
+   "data_types": [
+    "files",
+    "network"
+   ],
+   "id": "aliyun-oss",
+   "meta_data_keys": [],
+   "name_en": "Alibaba Cloud OSS",
+   "name_zh": "阿里云 OSS",
+   "package_prefixes": [
+    "com.alibaba.sdk.android.oss"
+   ],
+   "so_files": [],
+   "vendor": "阿里云"
+  },
+  {
+   "category": "storage",
+   "data_types": [
+    "files",
+    "network"
+   ],
+   "id": "tencent-cos",
+   "meta_data_keys": [],
+   "name_en": "Tencent Cloud COS",
+   "name_zh": "腾讯云 COS",
+   "package_prefixes": [
+    "com.tencent.cos",
+    "com.tencent.qcloud.core"
+   ],
+   "so_files": [],
+   "vendor": "腾讯云"
+  },
+  {
+   "category": "storage",
+   "data_types": [
+    "files",
+    "network"
+   ],
+   "id": "qiniu",
+   "meta_data_keys": [],
+   "name_en": "Qiniu Storage SDK",
+   "name_zh": "七牛云存储",
+   "package_prefixes": [
+    "com.qiniu.android"
+   ],
+   "so_files": [
+    "libqiniu.so"
+   ],
+   "vendor": "七牛云"
+  },
+  {
+   "category": "security",
+   "data_types": [
+    "device_id",
+    "behavior"
+   ],
+   "id": "geetest",
+   "meta_data_keys": [],
+   "name_en": "GeeTest Captcha",
+   "name_zh": "极验验证",
+   "package_prefixes": [
+    "com.geetest.sdk",
+    "com.geetest.captcha"
+   ],
+   "so_files": [],
+   "vendor": "极验"
+  },
+  {
+   "category": "security",
+   "data_types": [
+    "device_id",
+    "behavior"
+   ],
+   "id": "netease-yidun",
+   "meta_data_keys": [],
+   "name_en": "NetEase Yidun",
+   "name_zh": "网易易盾",
+   "package_prefixes": [
+    "com.netease.nis",
+    "com.netease.nis.wrapper"
+   ],
+   "so_files": [
+    "libneguard.so"
+   ],
+   "vendor": "网易"
+  },
+  {
+   "category": "auth",
+   "data_types": [
+    "phone_number",
+    "device_id",
+    "network"
+   ],
+   "id": "shanyan",
+   "meta_data_keys": [],
+   "name_en": "Shanyan One-Key Login",
+   "name_zh": "闪验一键登录",
+   "package_prefixes": [
+    "com.chuanglan.shanyan"
+   ],
+   "so_files": [],
+   "vendor": "创蓝"
+  },
+  {
+   "category": "speech",
+   "data_types": [
+    "audio",
+    "device_id"
+   ],
+   "id": "iflytek",
+   "meta_data_keys": [],
+   "name_en": "iFlytek Speech SDK",
+   "name_zh": "科大讯飞语音",
+   "package_prefixes": [
+    "com.iflytek.cloud",
+    "com.iflytek.speech"
+   ],
+   "so_files": [
+    "libmsc.so"
+   ],
+   "vendor": "科大讯飞"
+  },
+  {
+   "category": "speech",
+   "data_types": [
+    "audio",
+    "device_id"
+   ],
+   "id": "baidu-speech",
+   "meta_data_keys": [],
+   "name_en": "Baidu Speech SDK",
+   "name_zh": "百度语音",
+   "package_prefixes": [
+    "com.baidu.speech",
+    "com.baidu.tts"
+   ],
+   "so_files": [
+    "libbd_etts.so",
+    "libBDSpeechDecoder_V1.so"
+   ],
+   "vendor": "百度"
+  },
+  {
+   "category": "hardening",
+   "data_types": [
+    "device_id"
+   ],
+   "id": "qihoo-hardening",
+   "meta_data_keys": [],
+   "name_en": "360 App Hardening",
+   "name_zh": "360加固",
+   "package_prefixes": [
+    "com.stub.StubApp",
+    "com.qihoo.util"
+   ],
+   "so_files": [
+    "libjiagu.so",
+    "libjiagu_x86.so"
+   ],
+   "vendor": "奇虎360"
+  },
+  {
+   "category": "hardening",
+   "data_types": [
+    "device_id"
+   ],
+   "id": "tencent-legu",
+   "meta_data_keys": [],
+   "name_en": "Tencent Legu Hardening",
+   "name_zh": "腾讯乐固",
+   "package_prefixes": [
+    "com.tencent.StubShell"
+   ],
+   "so_files": [
+    "libshella*.so",
+    "libshellx*.so"
+   ],
+   "vendor": "腾讯"
+  },
+  {
+   "category": "hardening",
+   "data_types": [
+    "device_id"
+   ],
+   "id": "bangbang-hardening",
+   "meta_data_keys": [],
+   "name_en": "Bangcle Hardening",
+   "name_zh": "梆梆加固",
+   "package_prefixes": [
+    "com.secneo.apkwrapper",
+    "com.bangcle"
+   ],
+   "so_files": [
+    "libDexHelper.so",
+    "libSecShell.so"
+   ],
+   "vendor": "梆梆安全"
+  },
+  {
+   "category": "auth",
+   "data_types": [
+    "phone_number",
+    "device_id",
+    "network"
+   ],
+   "id": "aliyun-pnvs",
+   "meta_data_keys": [],
+   "name_en": "Alibaba Cloud Phone Number Verification (PNVS)",
+   "name_zh": "阿里云号码认证一键登录",
+   "package_prefixes": [
+    "com.mobile.auth.gatewayauth"
+   ],
+   "so_files": [],
+   "vendor": "阿里云"
+  }
+ ],
+ "source": "cn-sdk-atlas (https://github.com/nocoe-ohayo/cn-sdk-atlas)",
+ "updated": "2026-12-21"
+}
