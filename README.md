@@ -23,6 +23,8 @@ that file is in examples/. it got 0. deserved lol. 666
 
 quick look at an apk. what's obviously wrong with it. that's all.
 
+![scan](docs/apkhawk-scan.png)
+
 python 3.10+. no dependencies. no network. no jvm, no jadx, no web ui.
 MobSF is good when you want dig deep. sometimes i just have apk file
 and five minutes bro. so this thing exists.
@@ -205,8 +207,8 @@ that help most.
 MIT license, see LICENSE.
 
 other stuff i made: [MetaXray](https://github.com/nocoe-ohayo/metaxray),
-[cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) (63 chinese
-SDKs, --sdks use this),
-[android-vuln-hunter-skills](https://github.com/nocoe-ohayo/android-vuln-hunter-skills),
+[cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) (63 Chinese SDK fingerprints,
+--sdks use this),
+[android-vuln-hunter-skills](https://github.com/nocoe-ohayo/android-vuln-hunter-skills) (16 agent skills),
 [VulnTriage MCP](https://github.com/nocoe-ohayo/vulntriage-mcp)
 

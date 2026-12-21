@@ -346,14 +346,13 @@ class ReadmeTest(unittest.TestCase):
         cls.readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
     def test_toolbox_this_repo_only_on_apkhawk(self):
-        toolbox = self.readme.split("## nocoe's Android security toolbox")[1]
+        toolbox = self.readme.split("other stuff i made:")[1]
         self.assertIn("[MetaXray](https://github.com/nocoe-ohayo/metaxray)",
                       toolbox)
-        self.assertNotIn("**MetaXray** (this repo)", toolbox)
-        self.assertIn("**APKHawk** (this repo)", toolbox)
+        self.assertNotIn("(this repo)", toolbox)
 
     def test_screenshot_on_first_screen_and_exists(self):
-        head = self.readme.split("## Quick start")[0]
+        head = self.readme.split("## install")[0]
         match = re.search(r"!\[[^\]]+\]\(([^)]+\.png)\)", head)
         self.assertIsNotNone(match)
         self.assertTrue((ROOT / match.group(1)).is_file())
