@@ -1,0 +1,175 @@
+# APKHawk
+
+[![tests](https://github.com/nocoe-ohayo/apkhawk/actions/workflows/test.yml/badge.svg)](https://github.com/nocoe-ohayo/apkhawk/actions/workflows/test.yml)
+[![python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+[![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](pyproject.toml)
+
+A small static security scanner for Android APKs. Point it at an `.apk`,
+get a report in about a second.
+
+I kept running into the same situation: I want a quick first look at an
+APK — is it debuggable, what's exported, does it allow cleartext, is
+there an API key sitting in the dex — but the heavyweight tools want a
+JVM, a decompiler, and ten minutes of my life. APKHawk is the opposite
+of that. Pure Python, zero dependencies, no network calls. It reads the
+binary manifest itself (yes, real AXML, not just apktool output), pokes
+at the signing block, scans for bundled credentials, and tells you what
+looks off.
+
+It's a first pass, not an audit. Think of it as the thing you run
+*before* deciding whether an APK deserves a proper look in jadx.
+
+## Quick start
+
+```bash
+git clone https://github.com/nocoe-ohayo/apkhawk
+cd apkhawk
+pip install .
+
+apkhawk app.apk
+```
+
+No install? That works too:
+
+```bash
+PYTHONPATH=src python3 -m apkhawk app.apk
+```
+
+Try it on the deliberately terrible example manifest in this repo:
+
+```bash
+apkhawk examples/sketchy-manifest.xml
+```
+
+```
+APKHawk scan: examples/sketchy-manifest.xml
+  package : com.example.sketchy  version 0.7-beta (7)
+  sdk     : min 21 / target 29
+  score   : 0/100 (F)   critical=1  high=5  medium=11  low=0  info=0
+
+[CRITICAL] AH001 App is debuggable
+           android:debuggable=true lets anyone attach a debugger and read
+           process memory on a non-rooted device.
+           evidence: application/@debuggable=true
+           fix: Remove debuggable from release builds.
+...
+```
+
+Yeah, that one earned its F.
+
+## What it checks
+
+| Area | Examples |
+|---|---|
+| App flags | `debuggable`, `testOnly`, `allowBackup` (including the unset-defaults-to-true trap), `usesCleartextTraffic`, legacy external storage |
+| Exported components | activities/services/receivers exported without a permission, implicit export on old `targetSdk`, exported content providers, `grantUriPermissions` |
+| Permissions | special-access permissions (install packages, overlay, accessibility, device admin, notification listener…), dangerous-permission pile-ups, collect-and-exfiltrate combos like `READ_SMS + INTERNET` |
+| Custom permissions | `protectionLevel=normal` guarding your own stuff |
+| Network config | `cleartextTrafficPermitted=true`, trusting user-installed CAs |
+| Signing | debug certificate, v1-only (JAR) signing, no signing material |
+| Bundled secrets | AWS / Google / Slack / GitHub key shapes, private key blocks, hardcoded `api_key = "..."` — evidence is always redacted |
+| Code strings | hardcoded `http://` hosts referenced from dex files |
+| SDK levels | ancient `minSdk` / `targetSdk` and the legacy behaviours they keep alive |
+
+Every finding has a stable rule id (`AH001`, `AH032`, …), a severity, the
+evidence it was based on, and a suggested fix. The 0–100 score is a
+rough sorting device, not a verdict — one critical finding in a
+flashlight app and one in a banking app are not the same story.
+
+A couple of deliberate choices, so the report stays signal-heavy:
+
+- The launcher activity is exported by design, so it isn't flagged.
+- Receivers that only listen for protected broadcasts (`BOOT_COMPLETED`
+  and friends) aren't flagged for implicit export — only the system can
+  send those.
+- Secret evidence is redacted to the first four characters. Your CI logs
+  don't need the whole key.
+
+## Output formats & CI
+
+```bash
+apkhawk app.apk --format json        # machine-readable
+apkhawk app.apk --format markdown    # paste into a PR or issue
+apkhawk app.apk --format sarif -o results.sarif   # GitHub code scanning
+apkhawk app.apk --min-severity high  # only the scary stuff
+apkhawk app.apk --fail-on high       # exit 1 if anything high+ shows up
+apkhawk app.apk --no-secrets         # skip the credential scan
+```
+
+`--fail-on` is the one you want in CI:
+
+```yaml
+- name: Scan the APK we just built
+  run: |
+    pip install apkhawk
+    apkhawk app/build/outputs/apk/release/app-release.apk --fail-on high
+```
+
+It also accepts a bare `AndroidManifest.xml` — plain XML from apktool or
+the binary one pulled straight out of an APK, it sniffs which.
+
+As a library:
+
+```python
+from apkhawk import scan_path
+
+result = scan_path("app.apk")
+print(result.score, result.grade)
+for finding in result.findings:
+    print(finding.severity, finding.rule_id, finding.title)
+```
+
+## How it works
+
+An APK is a zip. Inside it, `AndroidManifest.xml` is Android's binary
+XML format — string pools, typed attribute values, the works. APKHawk
+parses that directly in ~200 lines of Python (`src/apkhawk/axml.py`), so
+there's no aapt/apktool/JVM dependency. The network security config is
+found by scanning `res/xml/*.xml` for the right root element instead of
+resolving `resources.arsc` — simpler, and it works even when the
+manifest only references the config by resource id.
+
+## Limitations (the honest list)
+
+- **Manifest-level, not code-level.** No decompilation, no data-flow
+  analysis. An exported activity that properly validates its intents
+  will still get flagged — that's your cue to go read it, not proof
+  it's exploitable.
+- **Resource references aren't resolved.** `@7f0d0001` stays
+  `@7f0d0001`. Labels, icons and config file names may show as ids.
+- **Secret scanning is regex-based.** It catches common key shapes and
+  will occasionally flag a test fixture. It will also miss obfuscated
+  or split-up secrets. Don't treat a clean run as "no secrets".
+- **Signing checks are presence checks.** It detects the v2+ signing
+  block and debug certificates; it does not verify signatures. Use
+  `apksigner verify` for that.
+- Split APKs / app bundles: point it at the base APK. `.aab` files are
+  opened as zips but their protobuf manifest won't parse — yet.
+
+## Roadmap
+
+- [ ] Resolve `resources.arsc` string references
+- [ ] `.aab` (protobuf manifest) support
+- [ ] Baseline/allowlist file for CI (`--baseline known-issues.json`)
+- [ ] More rules: deep-link intent filters, `WebView` bridge hints from
+      dex strings, `android:allowTaskReparenting`, tapjacking flags
+- [ ] Compare two APK versions and diff the findings
+
+## Development
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+The tests build their own binary AXML fixtures (there's a tiny encoder
+in `tests/axml_builder.py`) and assemble a fake APK in a temp dir, so
+the suite needs no sample binaries and runs in milliseconds.
+
+Issues and PRs welcome — especially new rules with a real-world example
+of the thing they catch. If APKHawk flagged something dumb in your app,
+that's a bug report I want to read.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

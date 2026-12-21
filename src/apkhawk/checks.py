@@ -1,0 +1,318 @@
+"""Manifest security checks.
+
+Rule ids are stable (AH001, AH002, ...) so people can reference them in
+issues and CI allowlists. Severity is a judgement call, not gospel — a
+banking app and a flashlight app don't get the same benefit of the doubt,
+but the scanner can't know which one it's looking at.
+"""
+
+from __future__ import annotations
+
+from .models import Finding, Manifest, as_bool
+
+# Runtime ("dangerous") permissions worth calling out individually.
+DANGEROUS_PERMISSIONS = {
+    "android.permission.READ_SMS": "reads SMS messages",
+    "android.permission.RECEIVE_SMS": "receives SMS messages (OTP interception risk)",
+    "android.permission.SEND_SMS": "sends SMS messages",
+    "android.permission.READ_CONTACTS": "reads contacts",
+    "android.permission.READ_CALL_LOG": "reads the call log",
+    "android.permission.RECORD_AUDIO": "records audio",
+    "android.permission.CAMERA": "uses the camera",
+    "android.permission.ACCESS_FINE_LOCATION": "precise location",
+    "android.permission.ACCESS_BACKGROUND_LOCATION": "background location",
+    "android.permission.READ_EXTERNAL_STORAGE": "reads shared storage",
+    "android.permission.WRITE_EXTERNAL_STORAGE": "writes shared storage",
+    "android.permission.READ_MEDIA_IMAGES": "reads photos",
+    "android.permission.BODY_SENSORS": "body sensors",
+    "android.permission.ACTIVITY_RECOGNITION": "activity recognition",
+    "android.permission.GET_ACCOUNTS": "enumerates accounts",
+    "android.permission.CALL_PHONE": "places phone calls",
+    "android.permission.PROCESS_OUTGOING_CALLS": "sees outgoing calls",
+}
+
+# Special-access permissions: each one is a headline on its own.
+SPECIAL_PERMISSIONS = {
+    "android.permission.REQUEST_INSTALL_PACKAGES": (
+        "high",
+        "Can ask to install other APKs — a classic dropper capability.",
+    ),
+    "android.permission.MANAGE_EXTERNAL_STORAGE": (
+        "high",
+        "All-files access to shared storage, bypassing scoped storage.",
+    ),
+    "android.permission.SYSTEM_ALERT_WINDOW": (
+        "high",
+        "Can draw over other apps (overlay / tapjacking risk).",
+    ),
+    "android.permission.QUERY_ALL_PACKAGES": (
+        "medium",
+        "Can enumerate every installed package.",
+    ),
+    "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS": (
+        "low",
+        "Asks to ignore battery optimizations (persistence signal).",
+    ),
+    "android.permission.SCHEDULE_EXACT_ALARM": (
+        "low",
+        "Exact alarms; check it really needs them.",
+    ),
+    "android.permission.USE_FULL_SCREEN_INTENT": (
+        "medium",
+        "Full-screen intents can hijack the lock screen experience.",
+    ),
+    "android.permission.BIND_ACCESSIBILITY_SERVICE": (
+        "high",
+        "Accessibility service binding — can read screen content and inject input.",
+    ),
+    "android.permission.BIND_DEVICE_ADMIN": (
+        "high",
+        "Device admin binding — can enforce policies and resist uninstall.",
+    ),
+    "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE": (
+        "high",
+        "Notification listener — sees notification content, including OTPs.",
+    ),
+    "android.permission.BIND_VPN_SERVICE": (
+        "medium",
+        "VPN service — all traffic can be routed through this app.",
+    ),
+}
+
+# Permission pairs that together mean "collect it and ship it".
+_EXFIL_COMBOS = [
+    ("android.permission.READ_SMS", "SMS content can be exfiltrated over the network"),
+    ("android.permission.READ_CONTACTS", "contacts can be exfiltrated over the network"),
+    ("android.permission.ACCESS_FINE_LOCATION", "precise location can be tracked remotely"),
+    ("android.permission.RECORD_AUDIO", "audio can be streamed off-device"),
+    ("android.permission.READ_CALL_LOG", "call history can be exfiltrated"),
+]
+
+_LAUNCHER = "android.intent.category.LAUNCHER"
+
+# Protected broadcasts can only be sent by the system, so a receiver that
+# only listens for these isn't really exposed even if implicitly exported.
+_PROTECTED_BROADCASTS = {
+    "android.intent.action.BOOT_COMPLETED",
+    "android.intent.action.TIME_SET",
+    "android.intent.action.TIMEZONE_CHANGED",
+    "android.intent.action.BATTERY_CHANGED",
+    "android.intent.action.POWER_CONNECTED",
+    "android.intent.action.POWER_DISCONNECTED",
+    "android.intent.action.SCREEN_ON",
+    "android.intent.action.SCREEN_OFF",
+    "android.intent.action.USER_PRESENT",
+    "android.intent.action.PACKAGE_ADDED",
+    "android.intent.action.PACKAGE_REMOVED",
+    "android.intent.action.MY_PACKAGE_REPLACED",
+}
+
+
+def _f(rule, severity, title, detail, evidence="", remediation=""):
+    return Finding(rule, severity, title, detail, evidence, remediation)
+
+
+def run_manifest_checks(m: Manifest) -> list[Finding]:
+    findings: list[Finding] = []
+    app = m.application
+    perms = set(m.permissions)
+    has_internet = "android.permission.INTERNET" in perms
+
+    # ---- application flags -------------------------------------------------
+    if as_bool(app.get("debuggable")):
+        findings.append(_f(
+            "AH001", "critical", "App is debuggable",
+            "android:debuggable=true lets anyone attach a debugger and read "
+            "process memory on a non-rooted device.",
+            "application/@debuggable=true",
+            "Remove debuggable from release builds.",
+        ))
+    if as_bool(app.get("testOnly")):
+        findings.append(_f(
+            "AH002", "high", "App is marked testOnly",
+            "testOnly apps can be installed with relaxed checks and are not "
+            "meant to ship.",
+            "application/@testOnly=true",
+            "Remove android:testOnly from release builds.",
+        ))
+    if as_bool(app.get("allowBackup")) is not False:
+        # Default is true, so absence counts too.
+        findings.append(_f(
+            "AH003", "medium", "Backups are allowed",
+            "allowBackup is true (or unset, which defaults to true): app "
+            "data can be pulled via adb backup / cloud backup rules.",
+            f"application/@allowBackup={app.get('allowBackup', '(unset)')}",
+            "Set android:allowBackup=false, or define strict backup rules.",
+        ))
+    cleartext = as_bool(app.get("usesCleartextTraffic"))
+    if cleartext:
+        findings.append(_f(
+            "AH004", "high", "Cleartext traffic is allowed",
+            "usesCleartextTraffic=true permits plain HTTP for the whole app.",
+            "application/@usesCleartextTraffic=true",
+            "Disable cleartext and move endpoints to HTTPS.",
+        ))
+    elif has_internet and not app.get("networkSecurityConfig"):
+        findings.append(_f(
+            "AH005", "low", "No network security config",
+            "The app uses the network but declares no "
+            "networkSecurityConfig, so platform defaults apply (no pinning, "
+            "system CAs only).",
+            "application has no @networkSecurityConfig",
+            "Add a network security config; consider certificate pinning "
+            "for sensitive traffic.",
+        ))
+    if as_bool(app.get("requestLegacyExternalStorage")):
+        findings.append(_f(
+            "AH006", "medium", "Legacy external storage requested",
+            "requestLegacyExternalStorage opts out of scoped storage on "
+            "Android 10/11.",
+            "application/@requestLegacyExternalStorage=true",
+            "Migrate to scoped storage / MediaStore.",
+        ))
+    if as_bool(app.get("extractNativeLibs")):
+        findings.append(_f(
+            "AH007", "info", "Native libraries are extracted",
+            "extractNativeLibs=true extracts .so files to disk at install "
+            "time; fine, but worth knowing for tamper checks.",
+            "application/@extractNativeLibs=true",
+        ))
+
+    # ---- SDK levels ---------------------------------------------------------
+    if m.min_sdk is not None and m.min_sdk < 23:
+        findings.append(_f(
+            "AH010", "medium", f"Very old minSdk ({m.min_sdk})",
+            "Devices below Android 6 have install-time permissions and no "
+            "modern TLS defaults.",
+            f"uses-sdk/@minSdkVersion={m.min_sdk}",
+            "Raise minSdk to at least 23 if your user base allows it.",
+        ))
+    if m.target_sdk is not None and m.target_sdk < 31:
+        findings.append(_f(
+            "AH011", "medium", f"Old targetSdk ({m.target_sdk})",
+            "Targeting below Android 12 keeps legacy behaviours: implicit "
+            "component exporting, weaker background restrictions, and no "
+            "explicit-exported requirement.",
+            f"uses-sdk/@targetSdkVersion={m.target_sdk}",
+            "Target a current API level.",
+        ))
+
+    # ---- permissions ---------------------------------------------------------
+    for perm, (severity, why) in SPECIAL_PERMISSIONS.items():
+        if perm in perms:
+            findings.append(_f(
+                "AH020", severity, f"Special permission: {perm.rsplit('.', 1)[-1]}",
+                why, perm,
+                "Drop it unless the feature genuinely needs it; expect "
+                "extra Play review scrutiny.",
+            ))
+
+    dangerous = [p for p in m.permissions if p in DANGEROUS_PERMISSIONS]
+    if len(dangerous) >= 5:
+        findings.append(_f(
+            "AH021", "medium", f"{len(dangerous)} dangerous permissions",
+            "A long dangerous-permission list widens the blast radius if "
+            "the app (or an SDK inside it) misbehaves: "
+            + ", ".join(DANGEROUS_PERMISSIONS[p] for p in dangerous) + ".",
+            ", ".join(dangerous),
+            "Audit each one; remove anything a feature doesn't use.",
+        ))
+
+    if has_internet:
+        for perm, why in _EXFIL_COMBOS:
+            if perm in perms:
+                findings.append(_f(
+                    "AH022", "medium",
+                    f"{perm.rsplit('.', 1)[-1]} + INTERNET",
+                    f"The app can collect sensitive data and has network "
+                    f"access: {why}.",
+                    f"{perm} + android.permission.INTERNET",
+                    "Make sure collection is consented, minimal, and sent "
+                    "over pinned HTTPS.",
+                ))
+
+    for defined in m.defined_permissions:
+        level = str(defined.get("protectionLevel") or "normal").lower()
+        name = defined.get("name", "(unnamed)")
+        if level in ("normal", "dangerous"):
+            findings.append(_f(
+                "AH023", "medium" if level == "normal" else "low",
+                f"Custom permission is {level}: {name}",
+                "Other apps can obtain this permission "
+                + ("automatically at install time." if level == "normal"
+                   else "with a runtime prompt."),
+                f"permission {name} protectionLevel={level}",
+                "Use signature protection for anything guarding your own "
+                "components or data.",
+            ))
+
+    # ---- components ----------------------------------------------------------
+    for comp in m.components:
+        exported = comp.exported_attr
+        implicit = (
+            exported is None
+            and comp.has_intent_filter
+            and (m.target_sdk is None or m.target_sdk < 31)
+        )
+        is_launcher = _LAUNCHER in comp.categories
+        if comp.kind == "provider":
+            if exported or (exported is None and (m.target_sdk or 0) < 17):
+                findings.append(_f(
+                    "AH030", "high", f"Exported content provider: {comp.name}",
+                    "An exported provider exposes its data to every app on "
+                    "the device"
+                    + ("" if comp.permission or comp.attrs.get("readPermission")
+                       else ", and no read/write permission guards it") + ".",
+                    f"provider {comp.name} authorities={comp.attrs.get('authorities', '')}",
+                    "Set android:exported=false or guard it with a "
+                    "signature-level permission.",
+                ))
+            if as_bool(comp.attrs.get("grantUriPermissions")):
+                findings.append(_f(
+                    "AH031", "medium", f"Provider grants URI permissions: {comp.name}",
+                    "grantUriPermissions=true lets the provider hand out "
+                    "temporary access to its URIs; check the grant paths.",
+                    f"provider {comp.name}",
+                    "Scope grants with <grant-uri-permission> path rules.",
+                ))
+            continue
+
+        protected_only = (
+            comp.kind == "receiver"
+            and comp.actions
+            and all(a in _PROTECTED_BROADCASTS for a in comp.actions)
+        )
+        if (
+            (exported or implicit)
+            and not comp.permission
+            and not is_launcher
+            and not (implicit and protected_only)
+        ):
+            severity = "high" if comp.kind in ("service", "receiver") else "medium"
+            how = "explicitly exported" if exported else (
+                "implicitly exported (intent-filter + targetSdk < 31)")
+            findings.append(_f(
+                "AH032", severity,
+                f"Exported {comp.kind} without permission: {comp.name}",
+                f"This {comp.kind} is {how} and declares no "
+                "android:permission, so any app can invoke it. Check what "
+                "it does with untrusted intent extras.",
+                f"{comp.kind} {comp.name} actions={comp.actions or '-'}",
+                "Set android:exported=false, or protect it with a "
+                "signature-level permission and validate all input.",
+            ))
+
+    # ---- odds and ends -------------------------------------------------------
+    if not m.package:
+        findings.append(_f(
+            "AH040", "info", "No package name in manifest",
+            "The manifest declares no package attribute (normal for split "
+            "APKs, odd otherwise).",
+        ))
+    if "android.hardware.telephony" in m.features and "android.permission.SEND_SMS" in perms:
+        findings.append(_f(
+            "AH041", "info", "Telephony + SEND_SMS",
+            "The app declares telephony hardware and can send SMS; confirm "
+            "that's a feature, not a premium-SMS surprise.",
+        ))
+    return findings

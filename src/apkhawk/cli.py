@@ -1,0 +1,68 @@
+from __future__ import annotations
+
+import argparse
+import sys
+
+from . import __version__
+from .axml import AxmlError
+from .models import SEVERITIES, SEVERITY_RANK
+from .report import to_json, to_markdown, to_sarif, to_text
+from .scanner import scan_path
+
+_FORMATTERS = {
+    "text": to_text,
+    "json": to_json,
+    "markdown": to_markdown,
+    "sarif": to_sarif,
+}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="apkhawk",
+        description="Static security scan for Android APKs and manifests. "
+                    "No decompiler, no Java, no network — just the manifest, "
+                    "the signing block, and a suspicious eye.",
+    )
+    parser.add_argument("target", help="path to an .apk (or a plain/binary AndroidManifest.xml)")
+    parser.add_argument("-f", "--format", choices=sorted(_FORMATTERS), default="text",
+                        help="report format (default: text)")
+    parser.add_argument("-o", "--output", help="write the report to this file instead of stdout")
+    parser.add_argument("--fail-on", choices=SEVERITIES, metavar="SEVERITY",
+                        help="exit 1 if any finding is at least this severe "
+                             "(info|low|medium|high|critical)")
+    parser.add_argument("--min-severity", choices=SEVERITIES, default="info",
+                        help="hide findings below this severity")
+    parser.add_argument("--no-secrets", action="store_true",
+                        help="skip the bundled-credential scan")
+    parser.add_argument("--version", action="version", version=f"apkhawk {__version__}")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        result = scan_path(args.target, scan_secrets=not args.no_secrets)
+    except (FileNotFoundError, ValueError, AxmlError) as exc:
+        print(f"apkhawk: {exc}", file=sys.stderr)
+        return 2
+
+    floor = SEVERITY_RANK[args.min_severity]
+    result.findings = [f for f in result.findings if SEVERITY_RANK[f.severity] >= floor]
+
+    report = _FORMATTERS[args.format](result)
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as fh:
+            fh.write(report if report.endswith("\n") else report + "\n")
+    else:
+        print(report, end="" if report.endswith("\n") else "\n")
+
+    if args.fail_on:
+        threshold = SEVERITY_RANK[args.fail_on]
+        if any(SEVERITY_RANK[f.severity] >= threshold for f in result.findings):
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

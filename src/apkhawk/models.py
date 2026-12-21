@@ -1,0 +1,165 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+SEVERITIES = ("info", "low", "medium", "high", "critical")
+SEVERITY_RANK = {name: i for i, name in enumerate(SEVERITIES)}
+SEVERITY_SCORE = {"critical": 25, "high": 15, "medium": 8, "low": 3, "info": 0}
+
+
+@dataclass
+class ElementNode:
+    """A tiny XML tree node, shared by the plain-XML and binary-AXML parsers."""
+
+    name: str
+    attrs: dict[str, Any] = field(default_factory=dict)
+    children: list["ElementNode"] = field(default_factory=list)
+    text: str = ""
+
+    def find_all(self, name: str) -> list["ElementNode"]:
+        return [c for c in self.children if c.name == name]
+
+    def first(self, name: str) -> "ElementNode | None":
+        for child in self.children:
+            if child.name == name:
+                return child
+        return None
+
+    def walk(self):
+        yield self
+        for child in self.children:
+            yield from child.walk()
+
+
+@dataclass
+class Finding:
+    rule_id: str
+    severity: str
+    title: str
+    detail: str
+    evidence: str = ""
+    remediation: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class Component:
+    kind: str  # activity / activity-alias / service / receiver / provider
+    name: str
+    attrs: dict[str, Any] = field(default_factory=dict)
+    actions: list[str] = field(default_factory=list)
+    categories: list[str] = field(default_factory=list)
+    has_intent_filter: bool = False
+
+    @property
+    def exported_attr(self) -> bool | None:
+        return as_bool(self.attrs.get("exported"))
+
+    @property
+    def permission(self) -> str:
+        return str(self.attrs.get("permission") or "")
+
+
+@dataclass
+class Manifest:
+    package: str = ""
+    version_code: str = ""
+    version_name: str = ""
+    min_sdk: int | None = None
+    target_sdk: int | None = None
+    max_sdk: int | None = None
+    application: dict[str, Any] = field(default_factory=dict)
+    permissions: list[str] = field(default_factory=list)
+    permission_details: list[dict[str, Any]] = field(default_factory=list)
+    defined_permissions: list[dict[str, Any]] = field(default_factory=list)
+    features: list[str] = field(default_factory=list)
+    components: list[Component] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "package": self.package,
+            "version_code": self.version_code,
+            "version_name": self.version_name,
+            "min_sdk": self.min_sdk,
+            "target_sdk": self.target_sdk,
+            "max_sdk": self.max_sdk,
+            "application": {k: str(v) for k, v in self.application.items()},
+            "permissions": list(self.permissions),
+            "defined_permissions": self.defined_permissions,
+            "features": list(self.features),
+            "components": [
+                {
+                    "kind": c.kind,
+                    "name": c.name,
+                    "exported": c.exported_attr,
+                    "permission": c.permission,
+                    "actions": c.actions,
+                    "has_intent_filter": c.has_intent_filter,
+                }
+                for c in self.components
+            ],
+        }
+
+
+@dataclass
+class ScanResult:
+    target: str
+    manifest: Manifest
+    findings: list[Finding] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def score(self) -> int:
+        return max(0, 100 - sum(SEVERITY_SCORE[f.severity] for f in self.findings))
+
+    @property
+    def grade(self) -> str:
+        s = self.score
+        return "A" if s >= 90 else "B" if s >= 75 else "C" if s >= 60 else "D" if s >= 40 else "F"
+
+    def counts(self) -> dict[str, int]:
+        out = {name: 0 for name in SEVERITIES}
+        for f in self.findings:
+            out[f.severity] += 1
+        return out
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tool": "apkhawk",
+            "target": self.target,
+            "score": self.score,
+            "grade": self.grade,
+            "summary": self.counts(),
+            "manifest": self.manifest.to_dict(),
+            "metadata": self.metadata,
+            "findings": [f.to_dict() for f in self.findings],
+        }
+
+
+def as_bool(value: Any) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("true", "1", "yes"):
+        return True
+    if text in ("false", "0", "no"):
+        return False
+    return None
+
+
+def as_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    try:
+        return int(str(value).strip(), 0)
+    except (ValueError, TypeError):
+        return None
