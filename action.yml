@@ -37,7 +37,7 @@ inputs:
     required: false
     default: "false"
   upload-sarif:
-    description: "Upload the SARIF report to GitHub code scanning (needs security-events: write; only applies when format=sarif)"
+    description: "Upload the SARIF report to GitHub code scanning (needs security-events: write; only applies when format=sarif; skipped on fork PRs, whose token cannot write security events)"
     required: false
     default: "true"
   python-version:
@@ -79,29 +79,57 @@ runs:
         SDKS: ${{ inputs.sdks }}
         NO_SECRETS: ${{ inputs.no-secrets }}
       run: |
+        # Boolean/case inputs are strings here; normalize once so
+        # `sdks: True`, `format: SARIF`, `fail-on: High` all work
+        # instead of silently doing nothing.
+        truthy() { case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+          true|1|yes) return 0 ;; *) return 1 ;; esac; }
+        FORMAT="$(printf '%s' "$FORMAT" | tr '[:upper:]' '[:lower:]')"
+        MIN_SEVERITY="$(printf '%s' "$MIN_SEVERITY" | tr '[:upper:]' '[:lower:]')"
+        FAIL_ON="$(printf '%s' "$FAIL_ON" | tr '[:upper:]' '[:lower:]')"
+        # Delete any stale report first: if the scan errors (exit 2)
+        # there must be no old SARIF left for the upload step to
+        # publish as if it were fresh.
+        rm -f "$OUTPUT"
         args=("$APK_PATH" --format "$FORMAT" --output "$OUTPUT"
               --min-severity "$MIN_SEVERITY")
         [ -n "$FAIL_ON" ] && args+=(--fail-on "$FAIL_ON")
-        [ "$SDKS" = "true" ] && args+=(--sdks)
-        [ "$NO_SECRETS" = "true" ] && args+=(--no-secrets)
+        truthy "$SDKS" && args+=(--sdks)
+        truthy "$NO_SECRETS" && args+=(--no-secrets)
         set +e
         apkhawk "${args[@]}"
         code=$?
         set -e
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
         if [ -f "$OUTPUT" ]; then
+          echo "report-exists=true" >> "$GITHUB_OUTPUT"
           echo "APKHawk report written to $OUTPUT"
+        else
+          echo "report-exists=false" >> "$GITHUB_OUTPUT"
         fi
 
+    # Only upload a report this run actually produced: exit 1
+    # (--fail-on tripped) still uploads, exit 2 (scan error, no
+    # fresh report) must not. Fork PRs get a read-only token that
+    # cannot write security events, so uploading there would turn
+    # every fork PR red by default — skip with a notice instead.
+    - name: Note SARIF upload skipped on fork PR
+      if: ${{ inputs.upload-sarif == 'true' && inputs.format == 'sarif' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true }}
+      shell: bash
+      run: echo "::notice::Skipping SARIF upload on fork PR (token cannot write security events); findings are in the scan step output."
+
     - name: Upload SARIF to code scanning
-      if: ${{ inputs.upload-sarif == 'true' && inputs.format == 'sarif' }}
+      if: ${{ inputs.upload-sarif == 'true' && inputs.format == 'sarif' && steps.scan.outputs.exit-code != '2' && steps.scan.outputs.report-exists == 'true' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true) }}
       uses: github/codeql-action/upload-sarif@v3
       with:
         sarif_file: ${{ inputs.output }}
         category: apkhawk
 
+    # always(): if the upload step failed, this step must still run
+    # so the job's failure carries the apkhawk exit code/reason
+    # instead of being skipped behind the upload error.
     - name: Fail if APKHawk tripped
-      if: ${{ steps.scan.outputs.exit-code != '0' }}
+      if: ${{ always() && steps.scan.outputs.exit-code != '' && steps.scan.outputs.exit-code != '0' }}
       shell: bash
       run: |
         echo "::error::APKHawk exited with code ${{ steps.scan.outputs.exit-code }} (1 = --fail-on threshold hit, 2 = scan error)"

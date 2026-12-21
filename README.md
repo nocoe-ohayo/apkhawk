@@ -123,7 +123,12 @@ steps:
 Inputs: `apk-path` (required), `fail-on`, `min-severity`, `format`
 (default `sarif`), `output` (default `apkhawk.sarif`), `sdks`,
 `no-secrets`, `upload-sarif` (default `true`), `python-version`.
-Outputs: `report-file`, `exit-code`.
+Outputs: `report-file`, `exit-code`. With `sdks: true` the SDK
+inventory is included in the SARIF as `note`-level results, so it
+shows up in the Security tab alongside findings. On fork PRs the
+SARIF upload is skipped (the token there can't write security
+events) instead of failing the job; a scan error (exit 2) never
+uploads a stale report.
 
 Prefer wiring SARIF yourself? Turn the built-in upload off and use
 the official action:

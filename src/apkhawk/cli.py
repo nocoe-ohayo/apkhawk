@@ -26,13 +26,19 @@ def build_parser() -> argparse.ArgumentParser:
                     "the signing block, and a suspicious eye.",
     )
     parser.add_argument("target", help="path to an .apk (or a plain/binary AndroidManifest.xml)")
-    parser.add_argument("-f", "--format", choices=sorted(_FORMATTERS), default="text",
+    # type=str.lower everywhere a choice is taken: `--format SARIF`
+    # and `--fail-on High` used to die (or, via the Action's boolean
+    # inputs, silently do nothing) over capitalization.
+    parser.add_argument("-f", "--format", type=str.lower,
+                        choices=sorted(_FORMATTERS), default="text",
                         help="report format (default: text)")
     parser.add_argument("-o", "--output", help="write the report to this file instead of stdout")
-    parser.add_argument("--fail-on", choices=SEVERITIES, metavar="SEVERITY",
+    parser.add_argument("--fail-on", type=str.lower, choices=SEVERITIES,
+                        metavar="SEVERITY",
                         help="exit 1 if any finding is at least this severe "
                              "(info|low|medium|high|critical)")
-    parser.add_argument("--min-severity", choices=SEVERITIES, default="info",
+    parser.add_argument("--min-severity", type=str.lower, choices=SEVERITIES,
+                        default="info",
                         help="hide findings below this severity in the report "
                              "(display only: score and --fail-on still count everything)")
     parser.add_argument("--no-secrets", action="store_true",
@@ -58,11 +64,18 @@ def main(argv: list[str] | None = None) -> int:
     result.display_floor = args.min_severity
 
     report = _FORMATTERS[args.format](result)
-    if args.output:
-        with open(args.output, "w", encoding="utf-8") as fh:
-            fh.write(report if report.endswith("\n") else report + "\n")
-    else:
-        print(report, end="" if report.endswith("\n") else "\n")
+    try:
+        if args.output:
+            with open(args.output, "w", encoding="utf-8") as fh:
+                fh.write(report if report.endswith("\n") else report + "\n")
+        else:
+            print(report, end="" if report.endswith("\n") else "\n")
+    except OSError as exc:
+        # Exit 2 (scan/IO error), not a traceback with exit 1 — CI
+        # reads 1 as "--fail-on tripped" and would blame findings
+        # for what is actually an unwritable output path.
+        print(f"apkhawk: cannot write report: {exc}", file=sys.stderr)
+        return 2
 
     if args.fail_on:
         threshold = SEVERITY_RANK[args.fail_on]

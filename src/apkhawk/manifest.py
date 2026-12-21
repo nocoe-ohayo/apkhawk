@@ -41,6 +41,9 @@ def manifest_from_tree(root: ElementNode) -> Manifest:
         for child in app.children:
             if child.name in _COMPONENT_TAGS:
                 m.components.append(_component(child))
+    for el in root.walk():
+        if el.name == "meta-data" and el.attrs.get("name"):
+            m.meta_data.append(str(el.attrs["name"]))
     return m
 
 

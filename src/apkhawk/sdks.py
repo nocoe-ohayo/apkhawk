@@ -95,6 +95,26 @@ def _strings(blob: bytes) -> set[str]:
     return out
 
 
+_ATTR_VALUE = re.compile(rb"""=\s*(?:"([^"]*)"|'([^']*)')""")
+
+
+def _manifest_strings(blob: bytes) -> set[str]:
+    """String-pool view of a manifest, binary or plain.
+
+    Binary AXML stores each string separately, so _strings recovers
+    meta-data keys. Plain XML (apktool output) is one printable run
+    per line — the whole line becomes a single "string" and no key
+    ever equals it, which silently killed meta-data detection in
+    bare-manifest mode. For plain XML, pull attribute values out
+    explicitly."""
+    out = _strings(blob)
+    if blob.lstrip()[:1] == b"<":
+        for m in _ATTR_VALUE.finditer(blob):
+            value = m.group(1) if m.group(1) is not None else m.group(2)
+            out.add(value.decode("utf-8", "ignore"))
+    return out
+
+
 def detect_sdks(dex_strings: set[str], manifest_strings: set[str],
                 so_files: set[str],
                 fingerprints: list[dict] | None = None) -> list[SdkMatch]:
@@ -108,17 +128,27 @@ def detect_sdks(dex_strings: set[str], manifest_strings: set[str],
             descriptors.append(s[1:-1])
         elif re.fullmatch(r"[a-zA-Z_$][\w$]*(\.[a-zA-Z_$][\w$]*)+", s):
             dotted.append(s)
+    descriptors.sort()
+    dotted.sort()
+
+    def _prefix_range(sorted_list: list[str], prefix: str):
+        import bisect
+
+        lo = bisect.bisect_left(sorted_list, prefix)
+        while lo < len(sorted_list) and sorted_list[lo].startswith(prefix):
+            yield sorted_list[lo]
+            lo += 1
 
     def package_hit(prefix: str) -> bool:
+        # Bisect into the sorted candidate lists instead of scanning
+        # every dex string once per fingerprint prefix.
         slash = prefix.replace(".", "/")
-        for d in descriptors:
-            if d == slash or d.startswith(slash + "/") or d.startswith(slash + "$"):
+        for d in _prefix_range(descriptors, slash):
+            if d == slash or d[len(slash)] in "/$":
                 return True
-        for s in dotted:
-            if s.startswith(prefix + "."):
-                rest = s[len(prefix) + 1:]
-                if rest[:1].isupper():
-                    return True
+        for s in _prefix_range(dotted, prefix + "."):
+            if s[len(prefix) + 1:len(prefix) + 2].isupper():
+                return True
         return False
 
     matches: list[SdkMatch] = []
@@ -178,30 +208,147 @@ def detect_sdks(dex_strings: set[str], manifest_strings: set[str],
     return matches
 
 
+# Bounds for the dex scan. The old implementation read each dex whole
+# and extracted *every* printable string into a set: a 200 MB dex meant
+# ~400 MB RSS and seconds of regex work for a flag that only needs to
+# know whether ~100 known package prefixes appear. Now we stream the
+# dex in chunks and search for the known prefixes directly, and cap
+# total decompressed dex bytes so a zip-bomb dex can't run forever.
+MAX_DEX_SCAN_BYTES = 128 * 1024 * 1024
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+_CHUNK = 1024 * 1024
+
+
+def _prefix_patterns(fingerprints: list[dict]):
+    """Compiled (descriptor_re, dotted_re, overlap) searching dex bytes
+    for exactly the fingerprint package prefixes, with the same
+    boundary rules as detect_sdks: descriptor L<slash>/, L<slash>;
+    or L<slash>$; dotted <prefix>.<Uppercase...> not preceded by a
+    word char/dot/$ (so com.kwaishou never hits com.kwad and a bare
+    package mention without a class name doesn't count)."""
+    prefixes = sorted({p for sdk in fingerprints
+                       for p in sdk.get("package_prefixes", [])},
+                      key=len, reverse=True)
+    if not prefixes:
+        return None, None, 0
+    # Trie-factored alternation: a flat 82-way alternation makes the
+    # regex engine retry every prefix at every 'L' in the dex
+    # (~75ms/MB); factoring shared roots (com/, cn/, ...) cuts that
+    # by an order of magnitude.
+    descriptor_re = re.compile(
+        rb"L(" + _trie_regex([p.replace(".", "/") for p in prefixes])
+        + rb")[/;$]")
+    # No lookbehind here: it defeats the engine's literal-prefix
+    # skipping and makes the dotted scan ~15x slower. The boundary
+    # check (preceding byte not word/dot/$) happens in Python.
+    dotted_re = re.compile(rb"(" + _trie_regex(prefixes) + rb")\.[A-Z]")
+    overlap = max(len(p) for p in prefixes) + 4
+    return descriptor_re, dotted_re, overlap
+
+
+def _trie_regex(strings: list[str]) -> bytes:
+    """Regex matching exactly one of `strings`, longest first where
+    one is a prefix of another (greedy optional continuation, with
+    backtracking so a shorter prefix still matches its boundary)."""
+    root: dict = {}
+    for s in strings:
+        node = root
+        for ch in s:
+            node = node.setdefault(ch, {})
+        node[""] = {}  # terminal marker
+
+    def build(node: dict) -> bytes:
+        alts = []
+        for ch in sorted(k for k in node if k):
+            alts.append(re.escape(ch.encode()) + build(node[ch]))
+        if not alts:
+            return b""
+        body = alts[0] if len(alts) == 1 else b"(?:" + b"|".join(alts) + b")"
+        if "" in node:  # a string ends here; continuation is optional
+            return b"(?:" + body + b")?"
+        return body
+
+    return build(root)
+
+
+def _scan_dex_stream(stream, descriptor_re, dotted_re, overlap: int,
+                     budget: int) -> tuple[set[str], int, bool]:
+    """Stream one dex entry; return (package prefixes hit, bytes read,
+    truncated?). Chunk overlap keeps matches that straddle a boundary."""
+    hits: set[str] = set()
+    read_total = 0
+    tail = b""
+    truncated = False
+    while True:
+        chunk = stream.read(_CHUNK)
+        if not chunk:
+            break
+        read_total += len(chunk)
+        if read_total > budget:
+            chunk = chunk[: max(0, len(chunk) - (read_total - budget))]
+            truncated = True
+        buf = tail + chunk
+        for m in descriptor_re.finditer(buf):
+            hits.add(m.group(1).decode().replace("/", "."))
+        for m in dotted_re.finditer(buf):
+            start = m.start(1)
+            # Boundary: not part of a longer dotted name.
+            if start == 0 or not (chr(buf[start - 1]).isalnum()
+                                  or buf[start - 1] in b"_$."):
+                hits.add(m.group(1).decode())
+        if truncated:
+            break
+        tail = buf[-overlap:] if len(buf) > overlap else buf
+    return hits, read_total, truncated
+
+
 def detect_sdks_in_apk(path: str | Path) -> tuple[list[SdkMatch], str]:
     """Scan an APK zip for SDK fingerprints. Returns (matches, source)."""
-    dex_strings: set[str] = set()
+    fingerprints, source = load_fingerprints()
+    descriptor_re, dotted_re, overlap = _prefix_patterns(fingerprints)
+    package_hits: set[str] = set()
     manifest_strings: set[str] = set()
     so_files: set[str] = set()
+    dex_budget = MAX_DEX_SCAN_BYTES
+    dex_truncated = False
     with zipfile.ZipFile(path) as zf:
         for name in zf.namelist():
             base = name.rsplit("/", 1)[-1]
             if name.startswith("lib/") and base.endswith(".so"):
                 so_files.add(base)
             elif re.fullmatch(r"classes\d*\.dex", base):
-                dex_strings |= _strings(zf.read(name))
+                if descriptor_re is None or dex_budget <= 0:
+                    dex_truncated = dex_truncated or dex_budget <= 0
+                    continue
+                with zf.open(name) as stream:
+                    hits, read_total, truncated = _scan_dex_stream(
+                        stream, descriptor_re, dotted_re, overlap, dex_budget)
+                package_hits |= hits
+                dex_budget -= read_total
+                dex_truncated = dex_truncated or truncated
             elif base == "AndroidManifest.xml":
-                manifest_strings |= _strings(zf.read(name))
-    fingerprints, source = load_fingerprints()
+                with zf.open(name) as stream:
+                    blob = stream.read(MAX_MANIFEST_BYTES + 1)
+                manifest_strings |= _manifest_strings(blob[:MAX_MANIFEST_BYTES])
+    if dex_truncated:
+        source += f" (dex scan capped at {MAX_DEX_SCAN_BYTES // (1024 * 1024)}MB)"
+    # Feed the hits back through detect_sdks as synthetic descriptors
+    # so evidence/confidence/shared-key rules stay in one place.
+    dex_strings = {f"L{p.replace('.', '/')}/_;" for p in package_hits}
     return detect_sdks(dex_strings, manifest_strings, so_files,
                        fingerprints), source
 
 
 def detect_sdks_in_manifest_bytes(blob: bytes,
-                                  component_names: list[str]) -> tuple[list[SdkMatch], str]:
+                                  component_names: list[str],
+                                  meta_data_keys: list[str] | None = None,
+                                  ) -> tuple[list[SdkMatch], str]:
     """Bare-manifest mode: no dex, so only meta-data keys and component
     class names can testify. Weaker evidence, labelled as such by the
-    confidence rules."""
+    confidence rules. meta_data_keys (parsed <meta-data> names) are
+    the reliable source; attribute-value extraction covers the rest."""
     fingerprints, source = load_fingerprints()
-    return detect_sdks(set(component_names), _strings(blob), set(),
+    manifest_strings = _manifest_strings(blob[:MAX_MANIFEST_BYTES])
+    manifest_strings |= set(meta_data_keys or [])
+    return detect_sdks(set(component_names), manifest_strings, set(),
                        fingerprints), source

@@ -77,6 +77,9 @@ class Manifest:
     defined_permissions: list[dict[str, Any]] = field(default_factory=list)
     features: list[str] = field(default_factory=list)
     components: list[Component] = field(default_factory=list)
+    # android:name of every <meta-data> (application + component level);
+    # SDK fingerprints key off these names.
+    meta_data: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {

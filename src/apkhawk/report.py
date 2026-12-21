@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
+from pathlib import Path
+from urllib.parse import quote
 
+from . import __version__
 from .models import SEVERITIES, ScanResult
 
 _LEVEL = {"critical": "error", "high": "error", "medium": "warning",
@@ -73,28 +77,100 @@ def to_markdown(result: ScanResult) -> str:
     return "\n".join(lines)
 
 
+def _sarif_uri(target: str) -> str:
+    """GitHub code scanning wants a repo-relative URI; an absolute
+    runner path (/home/runner/work/...) matches no file in the repo
+    and the alert silently goes nowhere. Relativize against the cwd
+    when possible, else fall back to the bare filename — never emit
+    an absolute path or a leading ../ chain."""
+    path = Path(target)
+    if path.is_absolute():
+        try:
+            rel = path.resolve().relative_to(Path.cwd().resolve())
+            return quote(rel.as_posix(), safe="/")
+        except ValueError:
+            return quote(path.name, safe="/")
+    parts = [p for p in path.parts if p not in ("", ".")]
+    while parts and parts[0] == "..":
+        parts.pop(0)
+    return quote("/".join(parts) or path.name, safe="/")
+
+
+def _truncate(text: str, limit: int = 255) -> str:
+    # GitHub rejects/truncates rule names past 255 chars, and finding
+    # titles embed component names straight from the APK.
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
 def to_sarif(result: ScanResult) -> str:
+    uri = _sarif_uri(result.target)
     rules: dict[str, dict] = {}
     results = []
+
+    def location() -> list[dict]:
+        # region is required by GitHub's SARIF ingestion; without it
+        # results are dropped. The APK is a binary blob, so line 1
+        # of the artifact is the honest anchor.
+        return [{
+            "physicalLocation": {
+                "artifactLocation": {"uri": uri},
+                "region": {"startLine": 1, "startColumn": 1},
+            }
+        }]
+
     for f in result.visible_findings:
         rules.setdefault(f.rule_id, {
             "id": f.rule_id,
-            "name": f.title,
-            "shortDescription": {"text": f.title},
+            "name": _truncate(f.title),
+            "shortDescription": {"text": _truncate(f.title)},
             "fullDescription": {"text": f.detail},
             "help": {"text": f.remediation or f.detail},
+            "defaultConfiguration": {"level": _LEVEL[f.severity]},
             "properties": {"severity": f.severity, "tags": ["security", "android"]},
         })
+        fingerprint = hashlib.sha256(
+            f"{f.rule_id}|{uri}|{f.title}|{f.evidence}".encode()).hexdigest()
         results.append({
             "ruleId": f.rule_id,
             "level": _LEVEL[f.severity],
             "message": {"text": f"{f.title}. {f.detail}"},
-            "locations": [{
-                "physicalLocation": {
-                    "artifactLocation": {"uri": result.target},
-                }
-            }],
+            "locations": location(),
+            "partialFingerprints": {"apkhawk/v1": fingerprint},
             "properties": {"severity": f.severity, "evidence": f.evidence},
+        })
+    # --sdks inventory belongs in SARIF too: the Action's default
+    # format is sarif, so leaving SDKs out made `sdks: true` a
+    # silent no-op in exactly the advertised setup.
+    for sdk in result.sdks:
+        rule_id = f"SDK-{sdk['id']}"
+        name = sdk["name_zh"] or sdk["name_en"]
+        rules.setdefault(rule_id, {
+            "id": rule_id,
+            "name": _truncate(f"Bundled SDK: {name} ({sdk['name_en']})"),
+            "shortDescription": {"text": _truncate(
+                f"Bundled Chinese SDK: {name} ({sdk['name_en']})")},
+            "fullDescription": {"text":
+                f"{sdk['vendor']} · {sdk['category']} · confidence "
+                f"{sdk['confidence']}. Fingerprint via "
+                f"{result.sdk_source or 'cn-sdk-atlas'}; verify before "
+                "compliance declarations."},
+            "defaultConfiguration": {"level": "note"},
+            "properties": {"severity": "info",
+                           "tags": ["security", "android", "sdk-inventory"]},
+        })
+        results.append({
+            "ruleId": rule_id,
+            "level": "note",
+            "message": {"text":
+                f"Bundled SDK {name} ({sdk['name_en']}) by {sdk['vendor']}, "
+                f"confidence {sdk['confidence']}. "
+                f"Evidence: {', '.join(sdk['evidence'])}"
+                + (f". Data types: {', '.join(sdk['data_types'])}"
+                   if sdk["data_types"] else "")},
+            "locations": location(),
+            "partialFingerprints": {"apkhawk/v1": hashlib.sha256(
+                f"{rule_id}|{uri}".encode()).hexdigest()},
+            "properties": {"severity": "info", "sdk": sdk},
         })
     sarif = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -102,6 +178,8 @@ def to_sarif(result: ScanResult) -> str:
         "runs": [{
             "tool": {"driver": {
                 "name": "APKHawk",
+                "version": __version__,
+                "semanticVersion": __version__,
                 "informationUri": "https://github.com/nocoe-ohayo/apkhawk",
                 "rules": list(rules.values()),
             }},
@@ -148,9 +226,12 @@ def _sdk_lines_markdown(result: ScanResult) -> list[str]:
     return lines
 
 
+# Chip backgrounds (white text on top) — all >= 4.5:1 against #fff.
+# Severity *text* colors live in the CSS below, split light/dark,
+# because one inline color can't pass contrast on both backgrounds.
 _SEV_COLOR = {
-    "critical": "#b91c1c", "high": "#ea580c", "medium": "#d97706",
-    "low": "#65a30d", "info": "#64748b",
+    "critical": "#991b1b", "high": "#c2410c", "medium": "#b45309",
+    "low": "#4d7c0f", "info": "#475569",
 }
 
 
@@ -174,7 +255,7 @@ def to_html(result: ScanResult) -> str:
     if result.visible_findings:
         rows = "".join(
             "<tr>"
-            f'<td><span class="sev" style="color:{_SEV_COLOR[f.severity]}">'
+            f'<td><span class="sev sev-{esc(f.severity)}">'
             f"{esc(f.severity)}</span></td>"
             f"<td><code>{esc(f.rule_id)}</code></td>"
             f"<td><strong>{esc(f.title)}</strong><br>{esc(f.detail)}"
@@ -233,9 +314,12 @@ h1{{font-size:1.4rem}} h2{{font-size:1.1rem;margin-top:2rem}}
 table{{border-collapse:collapse;width:100%;margin-top:1rem}}
 th,td{{border:1px solid #e2e8f0;padding:.5rem .6rem;text-align:left;vertical-align:top;font-size:.9rem}}
 th{{background:#f8fafc}} .sev{{font-weight:700;text-transform:uppercase}}
+.sev-critical{{color:#991b1b}} .sev-high{{color:#c2410c}} .sev-medium{{color:#b45309}}
+.sev-low{{color:#4d7c0f}} .sev-info{{color:#475569}}
 .ev{{color:#475569}} .fix{{color:#166534}} .note{{color:#64748b;font-size:.85rem}}
+a{{color:#1d4ed8}}
 code{{background:#f1f5f9;padding:.05rem .3rem;border-radius:.25rem}}
-@media (prefers-color-scheme:dark){{body{{background:#0f172a;color:#e2e8f0}}th{{background:#1e293b}}th,td{{border-color:#334155}}code{{background:#1e293b}}.ev{{color:#94a3b8}}}}
+@media (prefers-color-scheme:dark){{body{{background:#0f172a;color:#e2e8f0}}th{{background:#1e293b}}th,td{{border-color:#334155}}code{{background:#1e293b}}.ev{{color:#94a3b8}}.note{{color:#94a3b8}}.fix{{color:#86efac}}a{{color:#93c5fd}}.sev-critical{{color:#fca5a5}}.sev-high{{color:#fdba74}}.sev-medium{{color:#fcd34d}}.sev-low{{color:#bef264}}.sev-info{{color:#cbd5e1}}}}
 </style>
 </head>
 <body>

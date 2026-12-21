@@ -72,7 +72,8 @@ def scan_path(path: str | Path, *, scan_secrets: bool = True,
         from .sdks import detect_sdks_in_manifest_bytes
 
         matches, source = detect_sdks_in_manifest_bytes(
-            blob, [c.name for c in manifest.components])
+            blob, [c.name for c in manifest.components],
+            meta_data_keys=manifest.meta_data)
         result.sdks = [m.to_dict() for m in matches]
         result.sdk_source = source
     result.metadata = {"kind": "manifest", "size_bytes": path.stat().st_size}
