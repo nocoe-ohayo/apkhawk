@@ -13,13 +13,17 @@ sometimes i just have an apk file and five minutes, and i don't want
 to install a jvm + jadx + a web ui for that. so: pure python 3.10+,
 no dependencies, no network calls, done in about a second. it parses
 the binary manifest itself (real AXML, not apktool output), checks
-the signing block, and greps the dex/assets for bundled credentials.
+the signing block, greps the dex/assets for bundled credentials, and
+parses the dex id tables to see which dangerous apis the code
+references (Runtime.exec, DexClassLoader, webview bridges, that
+crowd).
 
-rough edges, so you know what you're getting: there's no dex api /
-code scanning yet — it reads strings out of the dex, it doesn't
-decompile or follow what the code actually does. resource references
-aren't resolved either. it's a first pass before you open jadx, not
-an audit. a clean run means "nothing obvious", never "safe".
+rough edges, so you know what you're getting: the dex check is
+reference-level — it knows the dex *refers to* Runtime.exec, not
+whether that call is reachable or what it runs. no decompiling, no
+data-flow, resource references aren't resolved either. it's a first
+pass before you open jadx, not an audit. a clean run means "nothing
+obvious", never "safe".
 
 ![apkhawk scanning a sample apk in a terminal, listing findings by severity](docs/apkhawk-scan.png)
 
@@ -73,6 +77,7 @@ Yeah, that one earned its F.
 | Signing | debug certificate, v1-only (JAR) signing, no signing material |
 | Bundled secrets | AWS / Google-Firebase / Slack / GitHub (incl. fine-grained PATs) key shapes, private key blocks, Stripe live/test secret keys (publishable `pk_` keys are *not* flagged — they ship by design), Telegram bot tokens, FCM server keys, SendGrid/Mailgun/Twilio/Square/Shopify/npm/PyPI/GitLab/Anthropic/OpenAI/Hugging Face tokens, hardcoded JWTs (header/payload must actually decode as JSON; the jwt.io demo token is ignored), Slack/Discord webhook URLs, passwords embedded in URLs, hardcoded `api_key = "..."`, and manifest `<meta-data>` keys — `*_SECRET` values are high, generic API keys medium, vendor appkeys / maps / Firebase keys in their designed-to-ship slots (manifest meta-data, `google-services.json`) low with a restrict-it note. Placeholders (`YOUR_API_KEY`, `sk_live_example...`) don't mask a real key later in the same file; evidence is always redacted |
 | Code strings | hardcoded `http://` hosts referenced from dex files |
+| Dex API references (`AH090`–`AH096`) | parses `string_ids`/`type_ids`/`field_ids`/`method_ids` (plus `class_defs` interfaces) in every `.dex`, assets payloads included, and matches exact owner+name references: `Runtime.exec`/`ProcessBuilder`, `DexClassLoader`/`InMemoryDexClassLoader`/`DexFile` loading, WebView `addJavascriptInterface` (+ `setJavaScriptEnabled` in the same app raises it) and the file-URL access setters, weak crypto (`DES`/`RC4`/`AES/ECB`/bare `AES` strings next to `Cipher.getInstance` in the same dex; `MD5`/`SHA-1` next to `MessageDigest`), TLS shortcuts (`SslErrorHandler.proceed`, `ALLOW_ALL_HOSTNAME_VERIFIER`, `NoopHostnameVerifier`, home-grown `TrustManager`/`HostnameVerifier` implementations), device-id APIs (IMEI/subscriber/serial/MAC), `ObjectInputStream.readObject`. One finding per rule per APK, evidence names the API and the dex it was seen in. A string that merely *says* "exec" doesn't fire — the reference has to be real |
 | Endpoint inventory (`--endpoints`) | URLs, bare hosts (with port/path) and IPs referenced in dex/assets/config, manifest meta-data and network-security-config `<domain>`s — deduped with sources, cleartext/private flagged, credentials inside URLs redacted. Inventory only: it never changes the score |
 | Bundled SDKs (`--sdks`) | 63 Chinese SDK fingerprints via [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — package names, `.so` files, meta-data keys |
 | SDK levels | ancient `minSdk` / `targetSdk` and the legacy behaviours they keep alive |
@@ -95,6 +100,11 @@ A couple of deliberate choices, so the report stays signal-heavy:
   every output format — a partial scan never presents as a clean one.
 - Secret evidence is redacted to the first four characters. Your CI logs
   don't need the whole key.
+- `setJavaScriptEnabled` alone isn't flagged (half the WebViews on earth
+  enable JS legitimately); the JS *bridge* is the finding.
+  `RSA/ECB/PKCS1Padding` isn't "weak ECB" either, and OkHttp's own
+  `OkHostnameVerifier` doesn't count as a home-grown TLS shortcut —
+  that one fired on real APKs until i excluded it, oops.
 
 ## Output formats & CI
 
@@ -108,6 +118,7 @@ apkhawk app.apk --endpoints                       # + URL/host/IP endpoint inven
 apkhawk app.apk --min-severity high  # only show the scary stuff (score/--fail-on still count all)
 apkhawk app.apk --fail-on high       # exit 1 if anything high+ shows up
 apkhawk app.apk --no-secrets         # skip the credential scan
+apkhawk app.apk --no-dex             # skip the dex API-reference scan
 ```
 
 ### Diff & baseline
@@ -156,7 +167,7 @@ steps:
 
 Inputs: `apk-path` (required), `fail-on`, `min-severity`, `format`
 (default `sarif`), `output` (default `apkhawk.sarif`), `sdks`,
-`endpoints`, `no-secrets`, `baseline`, `upload-sarif` (default `true`),
+`endpoints`, `no-secrets`, `no-dex`, `baseline`, `upload-sarif` (default `true`),
 `python-version`.
 Outputs: `report-file`, `exit-code`. With `sdks: true` the SDK
 inventory is included in the SARIF as `note`-level results, so it
@@ -277,7 +288,14 @@ parses that directly in ~200 lines of Python (`src/apkhawk/axml.py`), so
 there's no aapt/apktool/JVM dependency. The network security config is
 found by scanning `res/xml/*.xml` for the right root element instead of
 resolving `resources.arsc` — simpler, and it works even when the
-manifest only references the config by resource id.
+manifest only references the config by resource id. The dex check
+(`src/apkhawk/dex.py`) reads the id tables out of each `.dex` —
+string/type/field/method ids and which interfaces defined classes
+implement — and matches them against a short list of dangerous
+APIs. Only strings a table actually references get decoded, so a
+dex with 100k strings still parses fast; a dex that won't parse (or
+isn't a dex at all, packed payloads look like that) is an `AH080`,
+not a silent skip.
 
 ## vs the bigger tools
 
@@ -286,16 +304,19 @@ docker image or a python/jdk stack (plus an emulator for the dynamic
 part). apkleaks decompiles with jadx and pulls out uris/secrets.
 APKiD tells you what packer/obfuscator was used. apkhawk does none
 of that depth — manifest, signing block, secret/endpoint strings,
-exit codes + SARIF for CI, that's the deal. i run it on every build
+dex api references, exit codes + SARIF for CI, that's the deal. i run it on every build
 and as a first look at an unknown apk, then reach for the others
 when something smells.
 
 ## what it doesn't do
 
-- **Manifest-level, not code-level.** No decompilation, no dex api
-  scanning, no data-flow analysis. An exported activity that
-  properly validates its intents will still get flagged — that's your cue to go read it, not proof
-  it's exploitable.
+- **Reference-level, not code-level.** No decompilation, no call
+  graph, no data-flow analysis. A dex finding means "this API is
+  referenced" — it might be dead code or a library's doing, and
+  reflection/native/packed code is invisible to it. An exported
+  activity that properly validates its intents will still get
+  flagged — that's your cue to go read it, not proof it's
+  exploitable.
 - **Resource references aren't resolved.** `@7f0d0001` stays
   `@7f0d0001`. Labels, icons and config file names may show as ids.
 - **Secret scanning is regex-based.** It catches common key shapes and
@@ -318,9 +339,9 @@ when something smells.
 
 resolving `resources.arsc` strings would be nice. `.aab` support
 too (right now it just tells you to extract the base apk). more
-rules when i run into real examples — deep links, webview bridges,
-that sort of thing. no promises on timing, i work on this when i
-have an apk in front of me that annoys me.
+rules when i run into real examples — deep links, that sort of
+thing. no promises on timing, i work on this when i have an apk in
+front of me that annoys me.
 
 ## Development
 
@@ -328,8 +349,10 @@ have an apk in front of me that annoys me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-tests build their own binary AXML fixtures (`tests/axml_builder.py`)
-and a fake apk in a temp dir, so no sample binaries needed.
+tests build their own binary AXML fixtures (`tests/axml_builder.py`),
+real dex fixtures (`tests/dex_builder.py` — sorted id tables, proper
+checksum/signature, so dexdump would accept them too) and a fake apk
+in a temp dir, so no sample binaries needed. 177 tests right now.
 
 found a false positive? open an issue with the manifest bit that
 triggered it, that's the most useful bug report there is. new rule
@@ -345,6 +368,6 @@ other stuff i made, same general area:
 
 - [MetaXray](https://github.com/nocoe-ohayo/metaxray) — strip/check image metadata in the browser, nothing uploaded
 - [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — fingerprints for 63 chinese android SDKs (apkhawk's `--sdks` uses this)
-- **APKHawk** (this repo) — the apk checker above, 34 rules, SARIF out
+- **APKHawk** (this repo) — the apk checker above, 41 rules, SARIF out
 - [android-vuln-hunter-skills](https://github.com/nocoe-ohayo/android-vuln-hunter-skills) — 16 agent skills for poking at apks
 - [VulnTriage MCP](https://github.com/nocoe-ohayo/vulntriage-mcp) — scoring/cvss/dedupe helpers for vuln reports

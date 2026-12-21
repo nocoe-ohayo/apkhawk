@@ -40,6 +40,10 @@ inputs:
     description: "Skip the bundled-credential scan"
     required: false
     default: "false"
+  no-dex:
+    description: "Skip the dex API-reference scan (AH090-AH096)"
+    required: false
+    default: "false"
   baseline:
     description: "Baseline file of known findings to suppress (from `apkhawk --write-baseline`); fail-on then only counts new findings"
     required: false
@@ -87,6 +91,7 @@ runs:
         SDKS: ${{ inputs.sdks }}
         ENDPOINTS: ${{ inputs.endpoints }}
         NO_SECRETS: ${{ inputs.no-secrets }}
+        NO_DEX: ${{ inputs.no-dex }}
         UPLOAD_SARIF: ${{ inputs.upload-sarif }}
         BASELINE: ${{ inputs.baseline }}
       run: |
@@ -137,6 +142,7 @@ runs:
         truthy "$SDKS" && args+=(--sdks)
         truthy "$ENDPOINTS" && args+=(--endpoints)
         truthy "$NO_SECRETS" && args+=(--no-secrets)
+        truthy "$NO_DEX" && args+=(--no-dex)
         [ -n "$BASELINE" ] && args+=(--baseline="$BASELINE")
         args+=(-- "$APK_PATH")
         set +e

@@ -24,6 +24,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from .axml import AxmlError, parse_xml_bytes
 from .checks import run_manifest_checks
+from .dex import DexError, dex_findings, parse_dex
 from .manifest import manifest_from_tree
 from .models import Finding, ScanResult, as_bool
 
@@ -42,6 +43,7 @@ _MAX_ENTRY_SCAN = 64 * 1024 * 1024       # per entry, streamed
 _MAX_TOTAL_SCAN = 256 * 1024 * 1024      # all entries, secrets+http
 _MAX_ENTRIES = 100_000
 _MAX_NESTED_BYTES = 8 * 1024 * 1024      # nested zip/jar/apk entry
+_MAX_DEX_TOTAL = 128 * 1024 * 1024       # all dex entries, API scan
 _CHUNK = 1024 * 1024
 _OVERLAP = 8192  # regex matches straddling a chunk boundary
 
@@ -674,7 +676,8 @@ def _add_meta_data_endpoints(collector: _EndpointCollector, manifest) -> None:
 
 def scan_path(path: str | Path, *, scan_secrets: bool = True,
               include_sdks: bool = False,
-              include_endpoints: bool = False) -> ScanResult:
+              include_endpoints: bool = False,
+              scan_dex: bool = True) -> ScanResult:
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"no such file: {path}")
@@ -689,7 +692,8 @@ def scan_path(path: str | Path, *, scan_secrets: bool = True,
     if suffix in (".apk", ".zip"):
         return _scan_apk(path, scan_secrets=scan_secrets,
                          include_sdks=include_sdks,
-                         include_endpoints=include_endpoints)
+                         include_endpoints=include_endpoints,
+                         scan_dex=scan_dex)
     # Anything else is treated as a manifest (plain or binary XML),
     # which is handy for apktool output.
     if path.stat().st_size > _MAX_MANIFEST_BYTES:
@@ -810,7 +814,8 @@ def _extra_manifest_findings(archive, infos, primary, scan_secrets):
 
 def _scan_apk(path: Path, *, scan_secrets: bool,
               include_sdks: bool = False,
-              include_endpoints: bool = False) -> ScanResult:
+              include_endpoints: bool = False,
+              scan_dex: bool = True) -> ScanResult:
     try:
         archive = zipfile.ZipFile(path)
     except _ZIP_ERRORS as exc:
@@ -895,6 +900,10 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
         result.findings.extend(_network_config_findings(
             archive, infos, endpoints=collector))
         result.findings.extend(_signing_findings(result.metadata["signing"]))
+        if scan_dex:
+            dex_api_findings, dex_meta = _dex_api_findings(archive, infos)
+            result.findings.extend(dex_api_findings)
+            result.metadata["dex_api"] = dex_meta
         # AH056 (http endpoints) runs even with --no-secrets; that flag
         # is about credential-shaped strings, not cleartext hosts.
         # --endpoints shares this same streaming pass (and its
@@ -921,6 +930,98 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
             result.sdk_source = source
     _sort(result)
     return result
+
+
+def _dex_api_findings(archive: zipfile.ZipFile,
+                      infos: list[zipfile.ZipInfo]
+                      ) -> tuple[list[Finding], dict]:
+    """AH090-AH096: parse every *.dex entry's id tables (all copies,
+    assets payloads included — a dropped dex in assets/ is exactly
+    the kind of thing worth seeing) and match API references.
+
+    A dex that claims to be one but doesn't parse, or that blows the
+    size budget, is an AH080, not silence. A *.dex entry that isn't
+    a dex at all (packed/encrypted payload, or a placeholder) is
+    AH080 info: the code checks simply didn't cover it. Zip-level
+    read errors are left to the secrets pass, which reports them as
+    unreadable entries — reporting them twice helps nobody."""
+    per_file: dict[str, object] = {}
+    findings: list[Finding] = []
+    parsed, skipped = [], []
+    spent = 0
+    for info in infos:
+        name = info.filename
+        if info.is_dir() or not name.lower().endswith(".dex"):
+            continue
+        if spent + info.file_size > _MAX_DEX_TOTAL \
+                or info.file_size > _MAX_ENTRY_SCAN:
+            skipped.append(_safe_name(name))
+            continue
+        spent += info.file_size
+        try:
+            blob = _read_bounded(archive, info, _MAX_ENTRY_SCAN)
+        except ValueError:
+            skipped.append(_safe_name(name))  # header lied about size
+            continue
+        except _ZIP_ERRORS:
+            skipped.append(_safe_name(name))
+            continue
+        try:
+            refs = parse_dex(blob)
+        except DexError as exc:
+            skipped.append(_safe_name(name))
+            if blob[:4] in (b"dex\n", b"cdex"):
+                findings.append(Finding(
+                    "AH080", "medium",
+                    "Scan incomplete: dex file could not be parsed",
+                    f"{_safe_name(name)} looks like a dex file but its "
+                    f"id tables don't parse ({exc}), so the dex API "
+                    "checks (AH090-AH096) didn't cover it. Packed or "
+                    "crafted dex is a common reason.",
+                    _safe_name(name),
+                    "Inspect this dex with jadx/dexdump separately."))
+            else:
+                findings.append(Finding(
+                    "AH080", "info",
+                    "Dex entry is not a dex file",
+                    f"{_safe_name(name)} doesn't start with dex magic, "
+                    "so the dex API checks (AH090-AH096) skipped it. "
+                    "Packed/encrypted payloads look like this; so do "
+                    "placeholder files in test builds.",
+                    _safe_name(name),
+                    "If this is a real payload, unpack and scan it "
+                    "separately."))
+            continue
+        # Duplicate names: keep both copies' refs, keyed apart, so a
+        # clean second copy can't hide a dirty first one.
+        key = name
+        n = 2
+        while key in per_file:
+            key = f"{name} (copy {n})"
+            n += 1
+        per_file[key] = refs
+        parsed.append(_safe_name(name))
+    oversized = [n for n in skipped
+                 if not any(f.evidence == n for f in findings)]
+    if oversized:
+        findings.append(Finding(
+            "AH080", "medium",
+            "Scan incomplete: dex API scan budget exhausted",
+            "Some dex entries exceeded the dex API scan budget "
+            f"({_MAX_DEX_TOTAL // (1024 * 1024)} MiB total, "
+            f"{_MAX_ENTRY_SCAN // (1024 * 1024)} MiB per entry) or "
+            "could not be read, so AH090-AH096 didn't cover them: "
+            + ", ".join(oversized[:5]) + ".",
+            ", ".join(oversized[:5]),
+            "Inspect those dex files separately (jadx/dexdump)."))
+    findings.extend(dex_findings(per_file))
+    meta = {
+        "parsed": parsed[:20],
+        "skipped": skipped[:20],
+        "method_refs": sum(len(r.methods) for r in per_file.values()),
+        "type_refs": sum(len(r.types) for r in per_file.values()),
+    }
+    return findings, meta
 
 
 # ---- signing -------------------------------------------------------------

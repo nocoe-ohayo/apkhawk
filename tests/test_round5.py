@@ -192,9 +192,11 @@ class ScanBudgetTest(unittest.TestCase):
                  "classes.dex": b"http://api.example.com"})
             with mock.patch.object(scanner, "_MAX_TOTAL_SCAN", 1024):
                 result = scan_path(apk)
-        hits = by_rule(result.findings, "AH080")
+        # the fake classes.dex also earns an AH080 info (not a real
+        # dex); the budget exhaustion itself is the one medium
+        hits = [f for f in by_rule(result.findings, "AH080")
+                if f.severity == "medium"]
         self.assertEqual(len(hits), 1)
-        self.assertEqual(hits[0].severity, "medium")
         self.assertIn("scan_budget", result.metadata)
         for rendered in (to_text(result), to_markdown(result),
                          to_html(result), to_sarif(result),

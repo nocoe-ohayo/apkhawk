@@ -61,6 +61,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "(display only: score and --fail-on still count everything)")
     parser.add_argument("--no-secrets", action="store_true",
                         help="skip the bundled-credential scan")
+    parser.add_argument("--no-dex", action="store_true",
+                        help="skip the dex API-reference scan "
+                             "(AH090-AH096)")
     parser.add_argument("--sdks", action="store_true",
                         help="also fingerprint bundled Chinese SDKs "
                              "(cn-sdk-atlas data; uses an installed "
@@ -100,6 +103,9 @@ def build_diff_parser() -> argparse.ArgumentParser:
                              "at least this severe")
     parser.add_argument("--no-secrets", action="store_true",
                         help="skip the bundled-credential scan")
+    parser.add_argument("--no-dex", action="store_true",
+                        help="skip the dex API-reference scan "
+                             "(AH090-AH096)")
     parser.add_argument("--no-sdks", action="store_true",
                         help="skip Chinese SDK fingerprinting (on by default for diff)")
     return parser
@@ -172,7 +178,8 @@ def _scan_main(argv: list[str]) -> int:
     try:
         result = scan_path(args.target, scan_secrets=not args.no_secrets,
                            include_sdks=args.sdks,
-                           include_endpoints=args.endpoints)
+                           include_endpoints=args.endpoints,
+                           scan_dex=not args.no_dex)
         # read the old baseline before writing anything, just in case
         known = None
         if args.baseline:
@@ -207,9 +214,11 @@ def _diff_main(argv: list[str]) -> int:
         return 2
     try:
         old = scan_path(args.old, scan_secrets=not args.no_secrets,
-                        include_sdks=not args.no_sdks)
+                        include_sdks=not args.no_sdks,
+                        scan_dex=not args.no_dex)
         new = scan_path(args.new, scan_secrets=not args.no_secrets,
-                        include_sdks=not args.no_sdks)
+                        include_sdks=not args.no_sdks,
+                        scan_dex=not args.no_dex)
     except _SCAN_ERRORS as exc:
         print(f"apkhawk: {exc}", file=sys.stderr)
         return 2
