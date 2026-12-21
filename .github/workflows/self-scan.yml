@@ -1,0 +1,40 @@
+name: self-scan
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make a sample apk
+        run: |
+          python3 - <<'PY'
+          import zipfile
+          manifest = '''<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.demo">
+              <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="demo" android:debuggable="true" android:allowBackup="true">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>'''
+          with zipfile.ZipFile("sample.apk", "w") as z:
+              z.writestr("AndroidManifest.xml", manifest)
+          PY
+      - uses: ./
+        with:
+          apk-path: sample.apk
+          sdks: "true"
