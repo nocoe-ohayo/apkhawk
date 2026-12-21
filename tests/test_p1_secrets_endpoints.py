@@ -246,6 +246,25 @@ class EndpointsTest(unittest.TestCase):
         self.assertNotIn(TELEGRAM, blob)
         self.assertIn("user:***@", blob)
 
+    def test_dex_string_after_url_not_swallowed(self):
+        # dex string data is NUL-terminated and the next string
+        # follows immediately; the url match used to eat it.
+        result = scan_entries(
+            {"classes.dex":
+             b"\x1ahttps://api.example.net/v1\x00\x07proceed\x00"},
+            include_endpoints=True)
+        endpoints = [e["endpoint"] for e in result.endpoints]
+        self.assertIn("https://api.example.net/v1", endpoints)
+        self.assertFalse(any("proceed" in e for e in endpoints))
+
+    def test_binary_garbage_is_not_an_endpoint(self):
+        # random asset bytes can look like host/path; invalid utf-8
+        # in the path gives it away
+        result = scan_entries(
+            {"assets/blob.bin": b"ezyh.pp/\xff\xfe\xfdabc"},
+            include_endpoints=True)
+        self.assertEqual(result.endpoints, [])
+
     def test_endpoints_do_not_change_score_or_findings(self):
         plain = self.scan()
         with_endpoints = self.scan(include_endpoints=True)

@@ -4,27 +4,38 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "apkhawk"
-version = "0.4.0"
+version = "0.5.0"
 description = "quick apk security check in python, no deps"
-readme = "README.md"
+readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.10"
 license = "MIT"
 authors = [{ name = "nocoe" }]
-keywords = ["android", "apk", "security", "static-analysis", "manifest"]
+keywords = ["android", "apk", "security", "static-analysis", "manifest", "sarif"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Security",
 ]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["build", "twine"]
 
 [project.scripts]
 apkhawk = "apkhawk.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/nocoe-ohayo/apkhawk"
+Repository = "https://github.com/nocoe-ohayo/apkhawk"
 Issues = "https://github.com/nocoe-ohayo/apkhawk/issues"
+Benchmark = "https://github.com/nocoe-ohayo/apkhawk/blob/main/docs/benchmark.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]

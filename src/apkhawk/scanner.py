@@ -394,7 +394,11 @@ _HTTP_IGNORE = {"schemas.android.com", "www.w3.org", "ns.adobe.com",
 # to. IPv6 is only recognised inside URLs.
 _MAX_ENDPOINTS = 500
 _MAX_ENDPOINT_SOURCES = 5
-_URL_RE = re.compile(rb"(?i)\b(https?|wss?|ftp)://[^\s\"'<>\\^`{|}]{4,600}")
+# control bytes excluded too: in a dex the string after a url sits
+# right behind a NUL + length prefix, and without this the match
+# swallows it into the path (found by the apkleaks benchmark)
+_URL_RE = re.compile(
+    rb"(?i)\b(https?|wss?|ftp)://[^\s\"'<>\\^`{|}\x00-\x1f\x7f]{4,600}")
 _BARE_HOST_RE = re.compile(
     rb"(?i)(?<![0-9A-Za-z_.\-/@])"
     rb"((?:[a-z0-9\-]+\.)+"
@@ -415,7 +419,7 @@ _BARE_HOST_RE = re.compile(
     # TLD must end the label: without this, [a-z]{2} happily
     # matches the "ne" of ".net" and the real host is lost.
     rb"(?![a-z0-9-])"
-    rb"(?::([0-9]{1,5}))?(/[^\s\"'<>\\^`{|}]*)?")
+    rb"(?::([0-9]{1,5}))?(/[^\s\"'<>\\^`{|}\x00-\x1f\x7f]*)?")
 _BARE_IP_RE = re.compile(
     rb"(?<![0-9./@])((?:[0-9]{1,3}\.){3}[0-9]{1,3})"
     rb"(?::([0-9]{1,5}))?(?![0-9.])")
@@ -599,6 +603,8 @@ def _normalize_url(raw: str) -> dict | None:
         + (f":{display_port}" if display_port else ""),
         path, parts.query, ""))
     endpoint = _redact_url(rebuilt)
+    if "\ufffd" in endpoint:
+        return None
     return {
         "endpoint": endpoint,
         "scheme": scheme,
@@ -626,6 +632,8 @@ def _normalize_bare(host: str, port: str | None, path: str | None,
         p, _, q = path.partition("?")
         path = p + ("?" + _redact_query(q.split("#", 1)[0]) if q else "")
     endpoint = host + (f":{port_num}" if port_num else "") + path
+    if "\ufffd" in endpoint:
+        return None
     return {
         "endpoint": _redact_secret_shapes(endpoint),
         "scheme": "",

@@ -1,0 +1,6 @@
+include LICENSE README.md action.yml
+include docs/*.md
+include examples/*.xml
+include scripts/*.py
+include tests/*.py
+global-exclude *.py[cod]

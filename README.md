@@ -51,7 +51,8 @@ apkhawk app.apk
 ```
 
 not on PyPI yet, so bare `pip install apkhawk` won't get you this.
-in CI use
+0.5.0 wheel builds and installs clean, upload is waiting on my
+pypi token, steps in docs/publishing.md. in CI use
 `pip install git+https://github.com/nocoe-ohayo/apkhawk.git`.
 
 no install also ok: `PYTHONPATH=src python3 -m apkhawk app.apk`
@@ -200,13 +201,17 @@ for finding in result.findings:
 first pass before jadx. not audit. don't ship banking app because
 apkhawk say ok lol
 
+ran it against apkleaks for real, numbers + where i lose:
+docs/benchmark.md. small apk 0.07-0.09s vs ~3s, big fat apk
+basically tie. read it before quoting me.
+
 ## dev
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-237 tests. they build own binary AXML and real dex fixture in temp
+239 tests. they build own binary AXML and real dex fixture in temp
 dir, no sample binary needed.
 
 false positive? open issue with manifest bit that triggered it.
