@@ -70,8 +70,9 @@ Yeah, that one earned its F.
 | Custom permissions | `protectionLevel=normal` guarding your own stuff |
 | Network config | `cleartextTrafficPermitted=true`, trusting user-installed CAs |
 | Signing | debug certificate, v1-only (JAR) signing, no signing material |
-| Bundled secrets | AWS / Google / Slack / GitHub key shapes, private key blocks, hardcoded `api_key = "..."`, and manifest `<meta-data>` keys — `*_SECRET` values are high, generic API keys medium, vendor appkeys / maps keys (designed to ship) low with a restrict-it note. Placeholders (`YOUR_API_KEY`, `example-...`) don't mask a real key later in the same file; evidence is always redacted |
+| Bundled secrets | AWS / Google-Firebase / Slack / GitHub (incl. fine-grained PATs) key shapes, private key blocks, Stripe live/test secret keys (publishable `pk_` keys are *not* flagged — they ship by design), Telegram bot tokens, FCM server keys, SendGrid/Mailgun/Twilio/Square/Shopify/npm/PyPI/GitLab/Anthropic/OpenAI/Hugging Face tokens, hardcoded JWTs (header/payload must actually decode as JSON; the jwt.io demo token is ignored), Slack/Discord webhook URLs, passwords embedded in URLs, hardcoded `api_key = "..."`, and manifest `<meta-data>` keys — `*_SECRET` values are high, generic API keys medium, vendor appkeys / maps / Firebase keys in their designed-to-ship slots (manifest meta-data, `google-services.json`) low with a restrict-it note. Placeholders (`YOUR_API_KEY`, `sk_live_example...`) don't mask a real key later in the same file; evidence is always redacted |
 | Code strings | hardcoded `http://` hosts referenced from dex files |
+| Endpoint inventory (`--endpoints`) | URLs, bare hosts (with port/path) and IPs referenced in dex/assets/config, manifest meta-data and network-security-config `<domain>`s — deduped with sources, cleartext/private flagged, credentials inside URLs redacted. Inventory only: it never changes the score |
 | Bundled SDKs (`--sdks`) | 56 Chinese SDK fingerprints via [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — package names, `.so` files, meta-data keys |
 | SDK levels | ancient `minSdk` / `targetSdk` and the legacy behaviours they keep alive |
 
@@ -102,6 +103,7 @@ apkhawk app.apk --format markdown    # paste into a PR or issue
 apkhawk app.apk --format sarif -o results.sarif   # GitHub code scanning
 apkhawk app.apk --format html -o report.html      # standalone page, attach to an issue
 apkhawk app.apk --sdks                            # + bundled Chinese SDK fingerprints
+apkhawk app.apk --endpoints                       # + URL/host/IP endpoint inventory
 apkhawk app.apk --min-severity high  # only show the scary stuff (score/--fail-on still count all)
 apkhawk app.apk --fail-on high       # exit 1 if anything high+ shows up
 apkhawk app.apk --no-secrets         # skip the credential scan
@@ -153,7 +155,7 @@ steps:
 
 Inputs: `apk-path` (required), `fail-on`, `min-severity`, `format`
 (default `sarif`), `output` (default `apkhawk.sarif`), `sdks`,
-`no-secrets`, `baseline`, `upload-sarif` (default `true`),
+`endpoints`, `no-secrets`, `baseline`, `upload-sarif` (default `true`),
 `python-version`.
 Outputs: `report-file`, `exit-code`. With `sdks: true` the SDK
 inventory is included in the SARIF as `note`-level results, so it
@@ -214,6 +216,44 @@ results appear in text/markdown/JSON/HTML reports. Verify matches
 before putting them in a compliance declaration — hardened/encrypted
 dex can hide package-name-only SDKs.
 
+## Endpoint inventory (`--endpoints`)
+
+```bash
+apkhawk app.apk --endpoints
+```
+
+```
+Endpoints (8):
+  - http://192.168.1.10:8080/admin [cleartext, private]  (classes.dex)
+  - 203.0.113.7:9000 [ip]  (classes.dex)
+  - https://api.example.net/v1/users?page=2  (assets/config.json)
+  - https://api.telegram.org/bot1234***/sendMessage  (classes.dex)
+  - assets.example.net:8443/static [host]  (classes.dex)
+  - https://user:***@db.example.net:8443/x  (classes.dex)
+  - wss://socket.example.net/stream  (classes.dex)
+  ...
+```
+
+Every URL (`http`/`https`/`ws`/`wss`/`ftp`), bare host with a port or
+path, and bare IP found in dex/assets/config strings, manifest
+`<meta-data>` values and network-security-config `<domain>`s, deduped
+with the entries each was seen in. Cleartext and private/internal
+endpoints are flagged. XML namespace URIs (`schemas.android.com`, …)
+and package names (`com.example.app` — a bare dotted name with no
+port/path is a class, not an endpoint) are excluded.
+
+It's an inventory, not a finding: it doesn't change the score or
+`--fail-on`, and it shares the secrets scan's streaming pass and
+decompression budget instead of re-reading the APK. Credential-shaped
+parts of URLs — userinfo passwords, sensitive query values
+(`?token=…`), bot/webhook tokens in the path — are redacted before
+they're stored, so the inventory never becomes a second copy of the
+secrets. It appears in text/markdown/JSON/HTML reports; in SARIF it's
+one note-level summary result with the list in its properties, not an
+alert per URL. The list is capped at 500 endpoints and says so when
+truncated. A version string like `1.2.3.4` can occasionally slip in
+as an "IP" — treat the list as leads, not gospel.
+
 It also accepts a bare `AndroidManifest.xml` — plain XML from apktool or
 the binary one pulled straight out of an APK, it sniffs which.
 
@@ -238,6 +278,30 @@ found by scanning `res/xml/*.xml` for the right root element instead of
 resolving `resources.arsc` — simpler, and it works even when the
 manifest only references the config by resource id.
 
+## How it compares (honestly)
+
+APKHawk is the smallest tool in this table on purpose. If you need
+depth, use the others — several of them are what APKHawk is a
+pre-filter for, not a replacement.
+
+| | APKHawk | MobSF | apkleaks | APKiD |
+|---|---|---|---|---|
+| What it is | First-pass static scan: manifest, signing block, secret/endpoint strings | Full static + dynamic analysis framework (Android/iOS/Windows), web UI + REST API | URI/endpoint/secret extraction from decompiled code | Packer/obfuscator/compiler fingerprinting ("PEiD for Android") |
+| Decompiles code | No — regex over raw dex/assets strings | Yes (jadx/apktool) + code-pattern rules | Yes (jadx), then regex over the output | No — YARA rules over dex/ELF |
+| Dynamic analysis | No | Yes (emulator/device, Frida, traffic capture) | No | No |
+| Manifest/permission checks | Yes, that's the core | Yes, plus much more | No | No |
+| Secrets & endpoints | Common vendor shapes + `--endpoints` inventory, evidence redacted | Yes, from decompiled code and files | Yes — its whole job, custom pattern files supported | No |
+| Packer/obfuscator ID | No (Chinese SDK fingerprints with `--sdks`, different thing) | Some | No | Yes — its whole job |
+| Runtime needs | Python 3.10+, zero dependencies, no Java, offline | Docker image or a Python/JDK stack; dynamic needs an emulator/device | Python + jadx (Java) | Python + YARA |
+| CI fit | CLI exit codes, SARIF, baseline/diff, GitHub Action | REST API / mobsfscan for source | Text/JSON output | JSON output |
+| Speed | ~a second | Minutes | Decompile-bound | Fast |
+
+Rule of thumb: run APKHawk in CI on every build and as a first look
+at an unknown APK. Reach for MobSF when you want a real assessment,
+apkleaks when you want every URI/secret jadx can surface, and APKiD
+when the question is "what is this packed/obfuscated with". A clean
+APKHawk run means "nothing obvious", never "safe".
+
 ## Limitations (the honest list)
 
 - **Manifest-level, not code-level.** No decompilation, no data-flow
@@ -248,7 +312,13 @@ manifest only references the config by resource id.
   `@7f0d0001`. Labels, icons and config file names may show as ids.
 - **Secret scanning is regex-based.** It catches common key shapes and
   will occasionally flag a test fixture. It will also miss obfuscated
-  or split-up secrets. Don't treat a clean run as "no secrets".
+  or split-up secrets, and shapes it doesn't know. Don't treat a clean
+  run as "no secrets".
+- **Endpoint extraction is regex-based too.** URLs built at runtime,
+  split across strings, or hidden in encrypted/packed dex won't show
+  up; bare IPv6 is only recognised inside URLs; a version string can
+  pose as an IP. The inventory is leads for follow-up, not a network
+  map.
 - **Signing checks are presence checks.** It detects the v2+ signing
   block and debug certificates; it does not verify signatures. Use
   `apksigner verify` for that.
@@ -264,6 +334,8 @@ manifest only references the config by resource id.
 - [ ] More rules: deep-link intent filters, `WebView` bridge hints from
       dex strings, `android:allowTaskReparenting`, tapjacking flags
 - [x] Compare two APK versions and diff the findings (`apkhawk diff`)
+- [x] Endpoint inventory (`--endpoints`: URLs/hosts/IPs, redacted)
+- [x] Wider secret shapes (Stripe/Telegram/JWT/webhooks/vendor tokens)
 
 ## Development
 
@@ -287,6 +359,6 @@ MIT — see [LICENSE](LICENSE).
 
 - [MetaXray](https://github.com/nocoe-ohayo/metaxray) — zero-upload image metadata audit/scrub in the browser, re-audit 100→0
 - [cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas) — Chinese Android SDK fingerprint database + detector CLI, 56 SDKs
-- **APKHawk** (this repo) — zero-dependency APK security scanner CLI, 31 rules, SARIF output
+- **APKHawk** (this repo) — zero-dependency APK security scanner CLI, 34 rules, SARIF output
 - [android-vuln-hunter-skills](https://github.com/nocoe-ohayo/android-vuln-hunter-skills) — 13 agent skills that audit APKs like an Android security researcher
 - [VulnTriage MCP](https://github.com/nocoe-ohayo/vulntriage-mcp) — deterministic vuln triage MCP tools: scoring / CVSS / dedupe / Jira drafts

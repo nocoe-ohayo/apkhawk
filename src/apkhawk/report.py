@@ -71,6 +71,7 @@ def to_text(result: ScanResult) -> str:
         lines.append(f"({result.hidden_count} finding(s) below "
                      f"--min-severity {result.display_floor} hidden; "
                      "score/counts above still include them)")
+    lines.extend(_endpoint_lines_text(result))
     lines.extend(_sdk_lines_text(result))
     return "\n".join(lines).rstrip() + "\n"
 
@@ -104,6 +105,7 @@ def to_markdown(result: ScanResult) -> str:
         lines.append(f"_{result.hidden_count} finding(s) below "
                      f"--min-severity {result.display_floor} hidden; "
                      "score/counts above still include them._")
+    lines.extend(_endpoint_lines_markdown(result))
     lines.extend(_sdk_lines_markdown(result))
     lines.append("")
     return "\n".join(lines)
@@ -205,6 +207,41 @@ def to_sarif(result: ScanResult) -> str:
                 f"{rule_id}|{uri}".encode()).hexdigest()},
             "properties": {"severity": "info", "sdk": sdk},
         })
+    # Endpoints are inventory, not findings: one note-level summary
+    # result (with the list in properties) instead of an alert per
+    # URL flooding the Security tab.
+    if result.endpoints_requested:
+        cleartext = sum(1 for e in result.endpoints if e["cleartext"])
+        private = sum(1 for e in result.endpoints if e["private"])
+        rules.setdefault("ENDPOINTS", {
+            "id": "ENDPOINTS",
+            "name": "Endpoint inventory",
+            "shortDescription": {"text": "Endpoint inventory (--endpoints)"},
+            "fullDescription": {"text":
+                "URLs, hosts and IPs referenced in dex/assets/config "
+                "strings. Inventory only; credential-shaped parts "
+                "of URLs are redacted."},
+            "defaultConfiguration": {"level": "note"},
+            "properties": {"severity": "info",
+                           "tags": ["security", "android",
+                                    "endpoint-inventory"]},
+        })
+        results.append({
+            "ruleId": "ENDPOINTS",
+            "level": "note",
+            "message": {"text":
+                f"{len(result.endpoints)} endpoint(s) referenced "
+                f"({cleartext} cleartext, {private} private/internal)"
+                + ("; inventory truncated" if result.endpoints_truncated
+                   else "") + "."},
+            "locations": location(),
+            "partialFingerprints": {"apkhawk/v1": hashlib.sha256(
+                f"ENDPOINTS|{uri}".encode()).hexdigest()},
+            "properties": {"severity": "info",
+                           "endpoints": result.endpoints,
+                           "endpoints_truncated":
+                               result.endpoints_truncated},
+        })
     sarif = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -220,6 +257,53 @@ def to_sarif(result: ScanResult) -> str:
         }],
     }
     return json.dumps(sarif, indent=2, ensure_ascii=False)
+
+
+def _endpoint_flags(endpoint: dict) -> str:
+    flags = []
+    if endpoint["cleartext"]:
+        flags.append("cleartext")
+    if endpoint["private"]:
+        flags.append("private")
+    if endpoint["kind"] != "url":
+        flags.append(endpoint["kind"])
+    return f" [{', '.join(flags)}]" if flags else ""
+
+
+def _endpoint_lines_text(result: ScanResult) -> list[str]:
+    if not result.endpoints_requested:
+        return []
+    lines = ["", f"Endpoints ({len(result.endpoints)}):"]
+    if not result.endpoints:
+        lines.append("  (none found in dex/assets/config strings)")
+    for endpoint in result.endpoints:
+        lines.append(
+            f"  - {clean(endpoint['endpoint'])}{_endpoint_flags(endpoint)}"
+            f"  ({clean(', '.join(endpoint['sources']))})")
+    if result.endpoints_truncated:
+        lines.append("  (inventory capped; later endpoints not listed)")
+    return lines
+
+
+def _endpoint_lines_markdown(result: ScanResult) -> list[str]:
+    if not result.endpoints_requested:
+        return []
+    lines = ["", f"## Endpoints ({len(result.endpoints)})", "",
+             "| Endpoint | Host | Flags | Seen in |",
+             "|---|---|---|---|"]
+    for endpoint in result.endpoints:
+        flags = _endpoint_flags(endpoint).strip(" []") or "—"
+        lines.append(
+            f"| {md_cell(endpoint['endpoint'])} "
+            f"| {md_cell(endpoint['host'])} | {md_cell(flags)} "
+            f"| {md_cell(', '.join(endpoint['sources']))} |")
+    if not result.endpoints:
+        lines.append("| — | — | none found | — |")
+    if result.endpoints_truncated:
+        lines.append("")
+        lines.append("_Inventory capped; later endpoints not listed._")
+    lines.append("")
+    return lines
 
 
 def _sdk_lines_text(result: ScanResult) -> list[str]:
@@ -312,6 +396,29 @@ def to_html(result: ScanResult) -> str:
             f"--min-severity {esc(result.display_floor)} hidden; "
             "score/counts above still include them.</p>")
 
+    endpoint_html = ""
+    if result.endpoints_requested:
+        endpoint_rows = "".join(
+            "<tr>"
+            f"<td><code>{esc(e['endpoint'])}</code></td>"
+            f"<td>{esc(e['host'])}</td>"
+            f"<td>{esc(_endpoint_flags(e).strip(' []') or '—')}</td>"
+            f"<td>{esc(', '.join(e['sources']))}</td></tr>"
+            for e in result.endpoints)
+        endpoint_html = (
+            f"<h2>Endpoints ({len(result.endpoints)})</h2>"
+            "<p class=\"note\">URLs, hosts and IPs referenced in "
+            "dex/assets/config strings. Inventory only — it does not "
+            "affect the score. Credential-shaped parts of URLs are "
+            "redacted.</p>"
+            + ("<table><thead><tr><th>Endpoint</th><th>Host</th>"
+               "<th>Flags</th><th>Seen in</th></tr></thead>"
+               f"<tbody>{endpoint_rows}</tbody></table>"
+               if endpoint_rows else
+               "<p>No endpoints found in dex/assets/config strings.</p>")
+            + ("<p class=\"note\">Inventory capped; later endpoints "
+               "not listed.</p>" if result.endpoints_truncated else ""))
+
     sdk_html = ""
     if result.sdks:
         sdk_rows = "".join(
@@ -368,6 +475,7 @@ code{{background:#f1f5f9;padding:.05rem .3rem;border-radius:.25rem}}
 <h2>Findings</h2>
 {findings_html}
 {hidden_html}
+{endpoint_html}
 {sdk_html}
 <p class="note">Generated by <a href="https://github.com/nocoe-ohayo/apkhawk">APKHawk</a> — a first pass, not an audit.</p>
 </body>

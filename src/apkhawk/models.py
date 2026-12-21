@@ -127,6 +127,14 @@ class ScanResult:
     # Populated only with --sdks (cn-sdk-atlas fingerprints).
     sdks: list[dict[str, Any]] = field(default_factory=list)
     sdk_source: str = ""
+    # Populated only with --endpoints: URL/host/IP inventory extracted
+    # from dex/assets/config strings. Inventory, not findings — it
+    # never affects the score or --fail-on. Credential-shaped parts
+    # of URLs (userinfo passwords, sensitive query values, bot/webhook
+    # tokens in the path) are redacted before they land here.
+    endpoints: list[dict[str, Any]] = field(default_factory=list)
+    endpoints_truncated: bool = False
+    endpoints_requested: bool = False
     # Findings suppressed by a baseline file. They are removed from
     # `findings` (so score / --fail-on reflect only new stuff) but kept
     # here so reports can say how many were waved through.
@@ -170,6 +178,8 @@ class ScanResult:
             "baseline_suppressed": len(self.suppressed),
             "sdks": list(self.sdks),
             "sdk_source": self.sdk_source,
+            "endpoints": list(self.endpoints),
+            "endpoints_truncated": self.endpoints_truncated,
         }
 
 

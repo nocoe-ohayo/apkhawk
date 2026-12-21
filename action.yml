@@ -32,6 +32,10 @@ inputs:
     description: "Also fingerprint bundled Chinese SDKs (cn-sdk-atlas)"
     required: false
     default: "false"
+  endpoints:
+    description: "Also list the endpoint inventory (URLs/hosts/IPs; credentials in URLs redacted)"
+    required: false
+    default: "false"
   no-secrets:
     description: "Skip the bundled-credential scan"
     required: false
@@ -81,6 +85,7 @@ runs:
         FORMAT: ${{ inputs.format }}
         OUTPUT: ${{ inputs.output }}
         SDKS: ${{ inputs.sdks }}
+        ENDPOINTS: ${{ inputs.endpoints }}
         NO_SECRETS: ${{ inputs.no-secrets }}
         UPLOAD_SARIF: ${{ inputs.upload-sarif }}
         BASELINE: ${{ inputs.baseline }}
@@ -130,6 +135,7 @@ runs:
               --min-severity="$MIN_SEVERITY")
         [ -n "$FAIL_ON" ] && args+=(--fail-on="$FAIL_ON")
         truthy "$SDKS" && args+=(--sdks)
+        truthy "$ENDPOINTS" && args+=(--endpoints)
         truthy "$NO_SECRETS" && args+=(--no-secrets)
         [ -n "$BASELINE" ] && args+=(--baseline="$BASELINE")
         args+=(-- "$APK_PATH")

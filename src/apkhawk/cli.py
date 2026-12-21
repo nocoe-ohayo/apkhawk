@@ -66,6 +66,11 @@ def build_parser() -> argparse.ArgumentParser:
                              "(cn-sdk-atlas data; uses an installed "
                              "cn-sdk-atlas if present, else the embedded "
                              "snapshot)")
+    parser.add_argument("--endpoints", action="store_true",
+                        help="also list the endpoint inventory: URLs, "
+                             "hosts and IPs referenced in dex/assets/"
+                             "config (credentials in URLs are redacted; "
+                             "inventory only, does not affect the score)")
     parser.add_argument("--baseline", metavar="FILE",
                         help="suppress findings recorded in this baseline "
                              "file (or a previous --format json report); "
@@ -153,7 +158,8 @@ def _scan_main(argv: list[str]) -> int:
         return 2
     try:
         result = scan_path(args.target, scan_secrets=not args.no_secrets,
-                           include_sdks=args.sdks)
+                           include_sdks=args.sdks,
+                           include_endpoints=args.endpoints)
         if args.write_baseline:
             with open(args.write_baseline, "w", encoding="utf-8") as fh:
                 json.dump(baseline_document(result), fh, indent=2,

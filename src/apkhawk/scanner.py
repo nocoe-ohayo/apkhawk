@@ -8,13 +8,19 @@ budgeted: a 200 KiB zip must not turn into gigabytes of RAM in CI.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import io
+import ipaddress
+import json
 import re
 import struct
 import zipfile
 import zlib
 from pathlib import Path
+from typing import Callable, NamedTuple
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from .axml import AxmlError, parse_xml_bytes
 from .checks import run_manifest_checks
@@ -51,15 +57,178 @@ _MEDIA_MAGIC: list[tuple[tuple[str, ...], tuple[bytes, ...]]] = [
     ((".mp4",), (b"ftyp",)),  # at offset 4, handled below
 ]
 
-_SECRET_PATTERNS: list[tuple[str, str, re.Pattern[bytes]]] = [
-    ("AH050", "AWS access key id", re.compile(rb"AKIA[0-9A-Z]{16}")),
-    ("AH051", "Google API key", re.compile(rb"AIza[0-9A-Za-z_\-]{35}")),
-    ("AH052", "Private key block", re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
-    ("AH053", "Slack token", re.compile(rb"xox[baprs]-[0-9A-Za-z-]{10,}")),
-    ("AH054", "GitHub token", re.compile(rb"gh[pousr]_[0-9A-Za-z]{36,}")),
-    (
-        "AH055",
-        "Hardcoded credential assignment",
+class SecretPattern(NamedTuple):
+    """One credential shape. `severity` is per-pattern, not per-rule:
+    a Stripe test key and a Stripe live key share AH057 but are not
+    the same story, and a hardcoded JWT (AH058) may be expired or
+    public, so it starts at medium. `shaped=False` marks the generic
+    AH055 assignment patterns, which need a key *name* next to the
+    value and so don't apply to bare manifest meta-data values.
+    `validator` gets the whole match and can veto shapes that regex
+    alone can't tell from noise (a JWT whose header isn't JSON, a
+    basic-auth URL pointing at example.com)."""
+
+    rule_id: str
+    label: str
+    pattern: re.Pattern[bytes]
+    severity: str = "high"
+    shaped: bool = True
+    validator: Callable[[re.Match[bytes]], bool] | None = None
+    note: str = ""
+
+
+def _b64url_json(segment: bytes) -> dict | None:
+    try:
+        padded = segment + b"=" * (-len(segment) % 4)
+        decoded = base64.urlsafe_b64decode(padded)
+        value = json.loads(decoded.decode("utf-8"))
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _valid_jwt(match: re.Match[bytes]) -> bool:
+    """eyJ... . ... . ... is only a JWT if the first two segments
+    actually decode to JSON objects and the header names an alg.
+    Random base64-ish dex strings starting with eyJ fail here, which
+    is most of the false-positive control for AH058. The jwt.io demo
+    token (sub=1234567890, name=John Doe) is documentation, not a
+    leaked credential, so it is vetoed too."""
+    parts = match.group(0).split(b".")
+    if len(parts) != 3:
+        return False
+    header = _b64url_json(parts[0])
+    payload = _b64url_json(parts[1])
+    if not header or not payload or "alg" not in header:
+        return False
+    if (str(payload.get("sub")) == "1234567890"
+            and payload.get("name") == "John Doe"):
+        return False
+    return True
+
+
+def _valid_basic_auth_url(match: re.Match[bytes]) -> bool:
+    """Veto documentation URLs: example hosts, placeholder passwords,
+    and template values (${...}, %s, {{...}}) that a build step was
+    supposed to substitute."""
+    whole = match.group(0).lower()
+    password = (match.group(1) or b"").lower()
+    if b"example." in whole or b"example-" in whole:
+        return False
+    if password.startswith((b"${", b"{{", b"%", b"<")):
+        return False
+    return password not in (b"password", b"passwd", b"secret",
+                            b"changeme", b"xxxx", b"your-password")
+
+
+def _valid_generic_value(match: re.Match[bytes]) -> bool:
+    """AH055 values that are one repeated character or use almost no
+    alphabet (aaaaaaaaaaaa, abcabcabcabc) are fixtures and masks,
+    not credentials."""
+    secret = next((g for g in match.groups() if g), b"")
+    return len(set(secret.lower())) >= 4
+
+
+# Rule ids: AH050-AH056 are the original secret block; AH057-AH059
+# extend it (AH060+ is signing, AH070+ network config, AH080
+# incomplete-scan). Within AH057 the label names the vendor, so a
+# report still says exactly what shape was found.
+_SECRET_PATTERNS: list[SecretPattern] = [
+    SecretPattern("AH050", "AWS access key id",
+                  re.compile(rb"(?<![0-9A-Z])(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}(?![0-9A-Z])")),
+    # AIza... is both a Google API key and the Firebase web/Android
+    # API key from google-services.json. The latter is designed to
+    # ship; context (file name, meta-data name) downgrades it to low
+    # with a restrict-it note instead of crying "leaked secret".
+    SecretPattern("AH051", "Google/Firebase API key",
+                  re.compile(rb"(?<![0-9A-Za-z_\-])AIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])")),
+    SecretPattern("AH052", "Private key block",
+                  re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----")),
+    SecretPattern("AH053", "Slack token",
+                  re.compile(rb"xox[baprs]-[0-9A-Za-z-]{10,}")),
+    SecretPattern("AH053", "Slack app token",
+                  re.compile(rb"xapp-[0-9A-Za-z-]{10,}")),
+    SecretPattern("AH054", "GitHub token",
+                  re.compile(rb"gh[pousr]_[0-9A-Za-z]{36,}")),
+    SecretPattern("AH054", "GitHub fine-grained token",
+                  re.compile(rb"github_pat_[0-9A-Za-z_]{50,}")),
+    # ---- AH057: vendor tokens with distinctive shapes -------------
+    # Stripe publishable keys (pk_live_/pk_test_) are deliberately
+    # absent: they are designed to ship in client code. Only the
+    # secret/restricted keys (sk_/rk_) are findings, and test-mode
+    # keys are medium — real credential, fake money.
+    SecretPattern("AH057", "Stripe live secret key",
+                  re.compile(rb"(?<![0-9A-Za-z_])(?:sk|rk)_live_[0-9A-Za-z]{16,}")),
+    SecretPattern("AH057", "Stripe test secret key",
+                  re.compile(rb"(?<![0-9A-Za-z_])(?:sk|rk)_test_[0-9A-Za-z]{16,}"),
+                  severity="medium",
+                  note="This is a test-mode key: no real charges, but "
+                       "it still shouldn't ship and often sits next "
+                       "to the live one."),
+    SecretPattern("AH057", "Telegram bot token",
+                  re.compile(rb"(?<![0-9])[0-9]{8,10}:AA[0-9A-Za-z_\-]{32,34}(?![0-9A-Za-z_\-])")),
+    SecretPattern("AH057", "Firebase Cloud Messaging server key",
+                  re.compile(rb"AAAA[0-9A-Za-z_\-]{7}:APA91b[0-9A-Za-z_\-]{80,}")),
+    SecretPattern("AH057", "Google OAuth client secret",
+                  re.compile(rb"GOCSPX-[0-9A-Za-z_\-]{20,}")),
+    SecretPattern("AH057", "SendGrid API key",
+                  re.compile(rb"(?<![0-9A-Za-z_])SG\.[0-9A-Za-z_\-]{16,32}\.[0-9A-Za-z_\-]{32,64}(?![0-9A-Za-z_\-])")),
+    SecretPattern("AH057", "Mailgun API key",
+                  re.compile(rb"(?<![0-9A-Za-z_\-])key-[0-9a-f]{32}(?![0-9a-f])")),
+    SecretPattern("AH057", "Twilio API key",
+                  re.compile(rb"(?<![0-9A-Za-z])SK[0-9a-f]{32}(?![0-9a-f])")),
+    SecretPattern("AH057", "Square access token",
+                  re.compile(rb"sq0(?:atp|csp)-[0-9A-Za-z_\-]{22,}")),
+    SecretPattern("AH057", "Shopify access token",
+                  re.compile(rb"shp(?:at|ca|pa|ss)_[0-9a-fA-F]{32}(?![0-9a-fA-F])")),
+    SecretPattern("AH057", "npm access token",
+                  re.compile(rb"(?<![0-9A-Za-z_])npm_[0-9A-Za-z]{36}(?![0-9A-Za-z])")),
+    SecretPattern("AH057", "PyPI upload token",
+                  re.compile(rb"pypi-AgEIcHlwaS5vcmc[0-9A-Za-z_\-]{50,}")),
+    SecretPattern("AH057", "GitLab personal access token",
+                  re.compile(rb"(?<![0-9A-Za-z_])glpat-[0-9A-Za-z_\-]{20}(?![0-9A-Za-z_\-])")),
+    SecretPattern("AH057", "Anthropic API key",
+                  re.compile(rb"sk-ant-(?:api[0-9]{2}-)?[0-9A-Za-z_\-]{40,}")),
+    # OpenAI legacy keys carry a T3BlbkFJ marker mid-key; requiring
+    # it (or the sk-proj- prefix) keeps generic sk-... strings out.
+    SecretPattern("AH057", "OpenAI API key",
+                  re.compile(rb"sk-(?:proj-[0-9A-Za-z_\-]{40,}|[0-9A-Za-z]{20}T3BlbkFJ[0-9A-Za-z]{20})")),
+    SecretPattern("AH057", "Hugging Face access token",
+                  re.compile(rb"(?<![0-9A-Za-z_])hf_[0-9A-Za-z]{34}(?![0-9A-Za-z])")),
+    SecretPattern("AH057", "age secret key",
+                  re.compile(rb"AGE-SECRET-KEY-1[0-9A-Z]{58}")),
+    # ---- AH058: hardcoded JWT --------------------------------------
+    SecretPattern("AH058", "Hardcoded JWT",
+                  re.compile(rb"(?<![0-9A-Za-z_\-])eyJ[0-9A-Za-z_\-]{10,}\."
+                             rb"[0-9A-Za-z_\-]{10,}\.[0-9A-Za-z_\-]{10,}"
+                             rb"(?![0-9A-Za-z_\-])"),
+                  severity="medium", validator=_valid_jwt,
+                  note="A JWT baked into the APK can be replayed until "
+                       "it expires; check its exp/scope claims and "
+                       "whether it was meant to be public."),
+    # ---- AH059: credentials embedded in URLs ------------------------
+    # The capture group is the secret part, so evidence redacts to
+    # its first four characters instead of a useless "http***".
+    SecretPattern("AH059", "Slack webhook URL",
+                  re.compile(rb"https://hooks\.slack\.com/services/"
+                             rb"T[0-9A-Z]{8,}/B[0-9A-Z]{8,}/([0-9A-Za-z]{24})")),
+    SecretPattern("AH059", "Discord webhook URL",
+                  re.compile(rb"https?://(?:discord\.com|discordapp\.com)"
+                             rb"/api/webhooks/[0-9]{17,20}/([0-9A-Za-z_\-]{60,})")),
+    SecretPattern("AH059", "Firebase database auth token in URL",
+                  re.compile(rb"https://[0-9a-z\-]+\.(?:firebaseio\.com|"
+                             rb"firebasedatabase\.app)/[^\s\"'<>]*[?&]auth="
+                             rb"([0-9A-Za-z_.\-]{20,})")),
+    SecretPattern("AH059", "Password embedded in URL",
+                  re.compile(rb"(?i)https?://[^\s/@:\"'<>]+:([^\s/@\"'<>]{4,})@"
+                             rb"(?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,}"),
+                  severity="medium", validator=_valid_basic_auth_url,
+                  note="Basic-auth credentials in a URL end up in "
+                       "logs and proxies; move them to a header or "
+                       "a token fetched at runtime."),
+    # ---- AH055: generic name = value --------------------------------
+    SecretPattern(
+        "AH055", "Hardcoded credential assignment",
         # Covers key="v", "key": "v" (JSON), key=v (properties),
         # key: v (YAML-ish). Value quoted or bare token.
         re.compile(
@@ -67,21 +236,90 @@ _SECRET_PATTERNS: list[tuple[str, str, re.Pattern[bytes]]] = [
             rb"[\"']?\s*[:=]\s*(?:[\"']([A-Za-z0-9_\-/+=]{12,})[\"']"
             rb"|([A-Za-z0-9_\-/+=]{12,}))"
         ),
+        shaped=False, validator=_valid_generic_value,
     ),
-    (
-        "AH055",
-        "Hardcoded credential element",
+    SecretPattern(
+        "AH055", "Hardcoded credential element",
         # <api_key>value</api_key> / <string name="api_key">value</string>
         re.compile(
             rb"(?i)<[^>]*(?:api[_-]?key|secret|password|passwd)[^>]*>"
             rb"\s*([A-Za-z0-9_\-/+=]{12,})\s*<"
         ),
+        shaped=False, validator=_valid_generic_value,
     ),
 ]
 
 _PLACEHOLDER = re.compile(
     rb"(?i)^(example|sample|test|demo|changeme|placeholder|your[_-]|"
     rb"xxxx|0000|1234|abcdef|redacted|null|none|true|false|todo)")
+
+# Placeholder markers anywhere in the value, not just at the start:
+# sk_live_example... is a documentation fixture. "example"/"sample"
+# only count with a separator, so a key body that happens to contain
+# those letters (AKIA...EXAMPLE) still flags. "test" is deliberately
+# absent — sk_test_ is a real (medium) finding, and random key
+# bodies contain "test" by chance.
+_DUMMY_MARKERS = (b"placeholder", b"changeme", b"your-", b"your_",
+                  b"xxxxxx", b"000000", b"redacted", b"todo-",
+                  b"insert-", b"replace-", b"-example", b"_example",
+                  b"example-", b"example_", b"-sample", b"_sample",
+                  b"sample-", b"sample_")
+
+
+# Cheap literal gates per pattern label (lowercase; checked against a
+# lowercased copy of the chunk). Running ~30 regexes over every
+# megabyte of dex is the scan's main cost; a memmem for "sk_live_"
+# that misses is far cheaper than the regex that would also miss.
+# Labels absent here always run.
+_PATTERN_MARKERS: dict[str, tuple[bytes, ...]] = {
+    "AWS access key id": (b"akia", b"asia", b"abia", b"acca"),
+    "Google/Firebase API key": (b"aiza",),
+    "Private key block": (b"private key",),
+    "Slack token": (b"xox",),
+    "Slack app token": (b"xapp-",),
+    "GitHub token": (b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"),
+    "GitHub fine-grained token": (b"github_pat_",),
+    "Stripe live secret key": (b"sk_live_", b"rk_live_"),
+    "Stripe test secret key": (b"sk_test_", b"rk_test_"),
+    "Telegram bot token": (b":aa",),
+    "Firebase Cloud Messaging server key": (b"apa91b",),
+    "Google OAuth client secret": (b"gocspx-",),
+    "SendGrid API key": (b"sg.",),
+    "Mailgun API key": (b"key-",),
+    "Square access token": (b"sq0",),
+    "Shopify access token": (b"shp",),
+    "npm access token": (b"npm_",),
+    "PyPI upload token": (b"pypi-",),
+    "GitLab personal access token": (b"glpat-",),
+    "Anthropic API key": (b"sk-ant-",),
+    "OpenAI API key": (b"sk-",),
+    "Hugging Face access token": (b"hf_",),
+    "age secret key": (b"age-secret-key-",),
+    "Hardcoded JWT": (b"eyj",),
+    "Slack webhook URL": (b"hooks.slack.com",),
+    "Discord webhook URL": (b"discord",),
+    "Firebase database auth token in URL": (b"firebase",),
+    "Password embedded in URL": (b"://",),
+    "Hardcoded credential assignment":
+        (b"api", b"secret", b"passwd", b"password", b"access"),
+    "Hardcoded credential element":
+        (b"api", b"secret", b"passwd", b"password"),
+    # Twilio (SK + 32 hex) has no marker longer than "sk", which is
+    # present in almost any large blob; its regex just runs.
+}
+
+
+def _is_dummy(secret: bytes, shaped: bool = False) -> bool:
+    # The anchored placeholder check only applies to generic values:
+    # a Telegram bot id legitimately starts with 1234..., and shaped
+    # tokens have structural prefixes that aren't placeholders.
+    if not shaped and _PLACEHOLDER.match(secret):
+        return True
+    lowered = secret.lower()
+    if any(marker in lowered for marker in _DUMMY_MARKERS):
+        return True
+    # One character (or two alternating) repeated is a mask/fixture.
+    return len(secret) >= 12 and len(set(lowered)) <= 2
 
 # Manifest <meta-data> name shapes. Not every key in a manifest is a
 # leaked secret: UMENG_APPKEY / JPUSH_APPKEY / a maps API_KEY are
@@ -96,8 +334,8 @@ _META_SECRET_NAME = re.compile(
 _META_APPKEY_NAME = re.compile(
     r"(?i)(app[_-]?key|appkey|app[_-]?id|client[_-]?id)")
 _META_MAPS_KEY_NAME = re.compile(
-    r"(?i)(geo|maps?|amap|baidu|google)[^ ]*(api[_-]?key|apikey)|"
-    r"(api[_-]?key|apikey)[^ ]*(geo|maps?)")
+    r"(?i)(geo|maps?|amap|baidu|google|firebase)[^ ]*(api[_-]?key|apikey)|"
+    r"(api[_-]?key|apikey)[^ ]*(geo|maps?|firebase)")
 _META_API_KEY_NAME = re.compile(r"(?i)(api[_-]?key|apikey|access[_-]?key)")
 _META_TOKEN_VALUE = re.compile(r"^[A-Za-z0-9_\-/+=.]{12,}$")
 
@@ -105,8 +343,39 @@ _META_TOKEN_VALUE = re.compile(r"^[A-Za-z0-9_\-/+=.]{12,}$")
 _HTTP_RE = re.compile(
     rb"(?i)http://((?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,}"
     rb"|(?:\d{1,3}\.){3}\d{1,3}|localhost)(?::\d{1,5})?")
+# XML namespace URIs look like http endpoints but are identifiers,
+# never fetched. They are excluded from AH056 and from --endpoints.
 _HTTP_IGNORE = {"schemas.android.com", "www.w3.org", "ns.adobe.com",
-                "schemas.microsoft.com", "java.sun.com"}
+                "schemas.microsoft.com", "java.sun.com",
+                "schemas.openxmlformats.org", "schemas.xmlsoap.org",
+                "purl.org"}
+
+# ---- endpoint inventory (--endpoints) -----------------------------------
+# URLs are the easy part. Bare hosts are only counted when they carry
+# a port or a path (api.example.com:8443, api.example.com/v1) — a bare
+# dotted name in a dex is far more often a package/class name
+# (com.example.app) than an endpoint. Bare IPs are counted as-is;
+# a version string like 1.2.3.4 can slip in, which the README owns up
+# to. IPv6 is only recognised inside URLs.
+_MAX_ENDPOINTS = 500
+_MAX_ENDPOINT_SOURCES = 5
+_URL_RE = re.compile(rb"(?i)\b(https?|wss?|ftp)://[^\s\"'<>\\^`{|}]{4,600}")
+_BARE_HOST_RE = re.compile(
+    rb"(?i)(?<![0-9A-Za-z_.\-/@])"
+    rb"((?:[a-z0-9\-]+\.)+"
+    rb"(?:com|net|org|io|dev|app|cn|co|me|tv|info|biz|xyz|top|site|"
+    rb"online|cloud|ai|gg|cc|us|uk|de|jp|kr|tw|hk|sg|in|br|ru|fr|it|"
+    rb"es|nl|au|ca|ch|se|no|fi|dk|pl|be|at|nz|za|mx|ar|cl|pe|id|th|"
+    rb"vn|ph|my))"
+    rb"(?::([0-9]{1,5}))?(/[^\s\"'<>\\^`{|}]*)?")
+_BARE_IP_RE = re.compile(
+    rb"(?<![0-9./@])((?:[0-9]{1,3}\.){3}[0-9]{1,3})"
+    rb"(?::([0-9]{1,5}))?(?![0-9.])")
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9_\-]+(\.[a-z0-9_\-]+)+$")
+_SENSITIVE_QUERY_KEY = re.compile(
+    r"(?i)(token|secret|password|passwd|api[_-]?key|apikey|auth|"
+    r"signature|credential|session|private)")
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443, "ftp": 21}
 
 _ZIP_ERRORS = (zipfile.BadZipFile, RuntimeError, NotImplementedError,
                EOFError, zlib.error, OSError)
@@ -117,8 +386,252 @@ def _redact(raw: bytes) -> str:
     return text[:4] + "***" if len(text) > 4 else "***"
 
 
+_PRIVATE_NETWORKS = [ipaddress.ip_network(cidr) for cidr in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+    "169.254.0.0/16", "100.64.0.0/10", "::1/128", "fc00::/7",
+    "fe80::/10")]
+
+
+def _is_private_host(host: str) -> bool:
+    if host == "localhost" or host.endswith((".local", ".internal",
+                                             ".lan", ".intranet")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    # Explicit ranges, not ip.is_private: that also claims the
+    # documentation ranges (203.0.113.0/24 etc.), which aren't
+    # "private endpoints" in any useful sense.
+    return any(ip in network for network in _PRIVATE_NETWORKS)
+
+
+def _valid_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    if host in _HTTP_IGNORE or len(host) > 253:
+        return False
+    if not _HOST_LABEL_RE.match(host):
+        return False
+    tld = host.rsplit(".", 1)[-1]
+    return tld.isalpha() and len(tld) >= 2 or tld.startswith("xn--")
+
+
+def _redact_url(raw: str) -> str:
+    """Strip credential material out of a URL before it is stored:
+    userinfo passwords, sensitive query values, and any recognisable
+    secret shape in the path/query (a Telegram bot token lives in
+    the path: api.telegram.org/bot<token>/sendMessage). The endpoint
+    inventory must never become a second copy of the secrets."""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw
+    netloc = parts.netloc
+    if "@" in netloc:
+        userinfo, _, hostport = netloc.rpartition("@")
+        user = userinfo.split(":", 1)[0]
+        netloc = f"{user}:***@{hostport}" if ":" in userinfo \
+            else f"{userinfo}@{hostport}"
+    query = ""
+    if parts.query:
+        pairs = []
+        for key, value in parse_qsl(parts.query, keep_blank_values=True):
+            if _SENSITIVE_QUERY_KEY.search(key):
+                value = "***"
+            pairs.append((key, value))
+        # Sorted so ?a=1&b=2 and ?b=2&a=1 dedupe to one endpoint.
+        query = "&".join(f"{k}={v}" if v else k
+                         for k, v in sorted(pairs))
+    # Fragments are never sent to the server; dropping them also
+    # dedupes SPA routes that differ only after the #.
+    cleaned = urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+    return _redact_secret_shapes(cleaned)
+
+
+def _redact_secret_shapes(text: str) -> str:
+    """Replace every recognisable credential shape in a string with
+    its redacted form. For AH059 the capture group is the secret
+    part of a larger URL, so only that part is masked and the rest
+    of the endpoint stays readable."""
+    blob = text.encode("utf-8", errors="ignore")
+    lowered = blob.lower()
+    for pat in _SECRET_PATTERNS:
+        if not pat.shaped:
+            continue
+        markers = _PATTERN_MARKERS.get(pat.label)
+        if markers and not any(m in lowered for m in markers):
+            continue
+
+        def repl(match: re.Match[bytes]) -> bytes:
+            secret = next((g for g in match.groups() if g), None)
+            if secret is None:
+                return _redact(match.group(0)).encode()
+            return match.group(0).replace(
+                secret, _redact(secret).encode(), 1)
+
+        blob = pat.pattern.sub(repl, blob)
+    return blob.decode("utf-8", errors="replace")
+
+
+def _normalize_url(raw: str) -> dict | None:
+    raw = raw.rstrip(".,;:!?")
+    # Trim unbalanced closers picked up from surrounding code/text.
+    for closer, opener in ((")", "("), ("]", "["), ("}", "{")):
+        while raw.endswith(closer) and raw.count(closer) > raw.count(opener):
+            raw = raw[:-1]
+    try:
+        parts = urlsplit(raw)
+        host = (parts.hostname or "").lower().rstrip(".")
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in _DEFAULT_PORTS or not host or not _valid_host(host):
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    display_port = None if port == _DEFAULT_PORTS[scheme] else port
+    path = "" if parts.path == "/" else parts.path
+    rebuilt = urlunsplit((
+        scheme,
+        (f"[{host}]" if ":" in host else host)
+        + (f":{display_port}" if display_port else ""),
+        path, parts.query, ""))
+    # Userinfo is re-attached (redacted) by _redact_url via the raw
+    # string; simpler: redact the raw URL, then re-normalize its
+    # scheme/host/port spelling through the same path.
+    redacted = _redact_url(raw)
+    if "@" in redacted.split("://", 1)[-1].split("/", 1)[0]:
+        endpoint = redacted
+        # Still normalize a trailing bare "/" and default port.
+        endpoint = re.sub(r"://([^/]+)/($|\?)", r"://\1\2", endpoint)
+    else:
+        endpoint = _redact_url(rebuilt)
+    return {
+        "endpoint": endpoint,
+        "scheme": scheme,
+        "host": host,
+        "port": display_port,
+        "kind": "url",
+        "cleartext": scheme in ("http", "ws", "ftp"),
+        "private": _is_private_host(host),
+    }
+
+
+def _normalize_bare(host: str, port: str | None, path: str | None,
+                    kind: str) -> dict | None:
+    host = host.lower().rstrip(".")
+    if not _valid_host(host):
+        return None
+    port_num = int(port) if port else None
+    if port_num is not None and not (1 <= port_num <= 65535):
+        return None
+    path = (path or "").rstrip(".,;:!?")
+    if path == "/":
+        path = ""
+    endpoint = host + (f":{port_num}" if port_num else "") + path
+    return {
+        "endpoint": _redact_secret_shapes(endpoint),
+        "scheme": "",
+        "host": host,
+        "port": port_num,
+        "kind": kind,
+        "cleartext": False,
+        "private": _is_private_host(host),
+    }
+
+
+class _EndpointCollector:
+    """Deduped endpoint inventory. `count` is the number of distinct
+    entries the endpoint was seen in (chunk-overlap rescans of the
+    same entry don't inflate it); sources are capped for display."""
+
+    def __init__(self):
+        self._by_endpoint: dict[str, dict] = {}
+        self.truncated = False
+        # Raw string -> normalized item (or None). The same URL
+        # repeated 50k times in an asset must not be re-normalized
+        # and re-redacted 50k times.
+        self._raw_cache: dict[bytes, dict | None] = {}
+
+    def add(self, item: dict | None, source: str) -> None:
+        if item is None:
+            return
+        key = item["endpoint"]
+        existing = self._by_endpoint.get(key)
+        if existing is None:
+            if len(self._by_endpoint) >= _MAX_ENDPOINTS:
+                self.truncated = True
+                return
+            existing = {**item, "_sources": set()}
+            self._by_endpoint[key] = existing
+        existing["_sources"].add(source)
+
+    def _cached(self, raw: bytes, build) -> dict | None:
+        if raw in self._raw_cache:
+            return self._raw_cache[raw]
+        item = build()
+        if len(self._raw_cache) < 10_000:
+            self._raw_cache[raw] = item
+        return item
+
+    def add_text(self, blob: bytes, source: str) -> None:
+        if b"://" in blob:
+            for match in _URL_RE.finditer(blob):
+                raw = match.group(0)
+                self.add(self._cached(raw, lambda raw=raw: _normalize_url(
+                    raw.decode("utf-8", errors="replace"))), source)
+        for match in _BARE_HOST_RE.finditer(blob):
+            host, port, path = (g.decode("utf-8", errors="replace")
+                                if g else None for g in match.groups())
+            # Port or path required: a bare dotted name is usually a
+            # package/class name, not an endpoint.
+            if not port and not (path and len(path) > 1):
+                continue
+            raw = match.group(0)
+            self.add(self._cached(raw, lambda: _normalize_bare(
+                host, port, path, "host")), source)
+        for match in _BARE_IP_RE.finditer(blob):
+            ip = match.group(1).decode("ascii", errors="replace")
+            port = match.group(2).decode() if match.group(2) else None
+            try:
+                ipaddress.IPv4Address(ip)
+            except ValueError:
+                continue
+            raw = match.group(0)
+            self.add(self._cached(raw, lambda: _normalize_bare(
+                ip, port, None, "ip")), source)
+
+    def finalize(self) -> list[dict]:
+        out = []
+        for item in self._by_endpoint.values():
+            sources = sorted(item.pop("_sources"))
+            out.append({**item, "count": len(sources),
+                        "sources": sources[:_MAX_ENDPOINT_SOURCES]})
+        out.sort(key=lambda e: (e["host"], e["endpoint"]))
+        return out
+
+
+def _add_meta_data_endpoints(collector: _EndpointCollector, manifest) -> None:
+    """URLs hiding in manifest <meta-data> values (API base URLs are
+    a classic). Source names the meta-data key, not just the file."""
+    for entry in manifest.meta_data_entries:
+        value = entry["value"].strip()
+        if "://" in value or _BARE_IP_RE.search(value.encode()):
+            collector.add_text(
+                value.encode("utf-8", errors="ignore"),
+                f"AndroidManifest.xml meta-data:{entry['name']}")
+
+
 def scan_path(path: str | Path, *, scan_secrets: bool = True,
-              include_sdks: bool = False) -> ScanResult:
+              include_sdks: bool = False,
+              include_endpoints: bool = False) -> ScanResult:
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"no such file: {path}")
@@ -132,7 +645,8 @@ def scan_path(path: str | Path, *, scan_secrets: bool = True,
             "APK with bundletool, or point apkhawk at a built .apk.")
     if suffix in (".apk", ".zip"):
         return _scan_apk(path, scan_secrets=scan_secrets,
-                         include_sdks=include_sdks)
+                         include_sdks=include_sdks,
+                         include_endpoints=include_endpoints)
     # Anything else is treated as a manifest (plain or binary XML),
     # which is handy for apktool output.
     if path.stat().st_size > _MAX_MANIFEST_BYTES:
@@ -145,6 +659,16 @@ def scan_path(path: str | Path, *, scan_secrets: bool = True,
     result.findings = run_manifest_checks(manifest)
     if scan_secrets:
         result.findings.extend(_manifest_secret_findings(manifest))
+    if include_endpoints:
+        collector = _EndpointCollector()
+        collector.add_text(blob, path.name)
+        utf16 = _utf16_variants(blob)
+        if utf16:
+            collector.add_text(utf16, path.name)
+        _add_meta_data_endpoints(collector, manifest)
+        result.endpoints = collector.finalize()
+        result.endpoints_truncated = collector.truncated
+        result.endpoints_requested = True
     if include_sdks:
         from .sdks import detect_sdks_in_manifest_bytes
 
@@ -186,7 +710,8 @@ def _read_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo,
 
 
 def _scan_apk(path: Path, *, scan_secrets: bool,
-              include_sdks: bool = False) -> ScanResult:
+              include_sdks: bool = False,
+              include_endpoints: bool = False) -> ScanResult:
     try:
         archive = zipfile.ZipFile(path)
     except _ZIP_ERRORS as exc:
@@ -244,15 +769,30 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
             "signing": _signing_info(path, by_name, archive),
         }
 
-        result.findings.extend(_network_config_findings(archive, by_name))
+        collector = _EndpointCollector() if include_endpoints else None
+        if collector is not None:
+            _add_meta_data_endpoints(collector, manifest)
+        result.findings.extend(_network_config_findings(
+            archive, by_name, endpoints=collector))
         result.findings.extend(_signing_findings(result.metadata["signing"]))
         # AH056 (http endpoints) runs even with --no-secrets; that flag
         # is about credential-shaped strings, not cleartext hosts.
+        # --endpoints shares this same streaming pass (and its
+        # decompression budget) instead of re-reading the APK.
         secret_findings, budget_note = _secret_findings(
-            archive, by_name, scan_secrets=scan_secrets)
+            archive, by_name, scan_secrets=scan_secrets,
+            endpoints=collector)
         result.findings.extend(secret_findings)
         if budget_note:
             result.metadata["scan_budget"] = budget_note
+        if collector is not None:
+            result.endpoints = collector.finalize()
+            result.endpoints_truncated = collector.truncated
+            result.endpoints_requested = True
+            if collector.truncated:
+                result.metadata["endpoints_truncated"] = (
+                    f"endpoint inventory capped at {_MAX_ENDPOINTS}; "
+                    "later endpoints were not listed")
         if include_sdks:
             from .sdks import detect_sdks_in_apk
 
@@ -463,7 +1003,9 @@ def _signing_findings(signing: dict) -> list[Finding]:
 
 
 def _network_config_findings(archive: zipfile.ZipFile,
-                             by_name: dict[str, zipfile.ZipInfo]) -> list[Finding]:
+                             by_name: dict[str, zipfile.ZipInfo],
+                             endpoints: _EndpointCollector | None = None
+                             ) -> list[Finding]:
     """The manifest only references the config by resource id, so instead
     of resolving resources.arsc we just scan res/xml/*.xml for a
     <network-security-config> root. Good enough, and honest about it."""
@@ -498,6 +1040,12 @@ def _network_config_findings(archive: zipfile.ZipFile,
 
         def visit(node, in_debug: bool) -> None:
             in_debug = in_debug or node.name == "debug-overrides"
+            if endpoints is not None and node.name == "domain" and node.text:
+                # <domain>api.example.com</domain> is an endpoint the
+                # URL regexes can't see (no scheme/port/path).
+                endpoints.add(
+                    _normalize_bare(node.text.strip(), None, None, "host"),
+                    f"{name} (network-security-config)")
             if not in_debug:
                 if as_bool(node.attrs.get("cleartextTrafficPermitted")) and "AH070" not in seen:
                     seen.add("AH070")
@@ -584,8 +1132,38 @@ class _Budget:
         return allowed
 
 
+def _secret_finding(pat: SecretPattern, where: str, secret: bytes,
+                    severity: str | None = None,
+                    detail: str | None = None) -> Finding:
+    severity = severity or pat.severity
+    if detail is None:
+        if severity == "low":
+            detail = ("This key shape is designed to ship in client "
+                      "code, so disclosure alone is not the issue — "
+                      "an unrestricted key that anyone can lift and "
+                      "abuse is. (Evidence is redacted.)")
+        elif severity == "medium":
+            detail = ("A credential-shaped string is bundled in the "
+                      "APK. It may be test-mode, short-lived or "
+                      "meant to be public — verify before treating "
+                      "it as compromised. (Evidence is redacted.)")
+        else:
+            detail = ("A credential-shaped string is bundled in the "
+                      "APK. Anything shipped in an APK is public — "
+                      "treat it as compromised. (Evidence is redacted.)")
+        if pat.note:
+            detail += " " + pat.note
+    remediation = ("Apply package/signature restrictions to the key."
+                   if severity == "low" else
+                   "Rotate the credential and move secrets server-side.")
+    return Finding(
+        pat.rule_id, severity,
+        f"Possible {pat.label.lower()} in {where}",
+        detail, f"{where}: {_redact(secret)}", remediation)
+
+
 def _manifest_secret_findings(manifest) -> list[Finding]:
-    """AH050-AH055 over <meta-data> values.
+    """AH050-AH059 over <meta-data> values.
 
     The manifest is the one place SDK keys are *supposed* to live, so
     severity follows what the name says the value is: a *_SECRET is a
@@ -607,40 +1185,46 @@ def _manifest_secret_findings(manifest) -> list[Finding]:
         # not credentials sitting in the APK.
         if value.startswith(("@", "?", "${")):
             continue
-        if _PLACEHOLDER.match(value.encode("utf-8", errors="ignore")):
-            continue
         evidence = f"meta-data {name}={_redact(value.encode())}"
         shaped = None
-        for rule_id, label, pattern in _SECRET_PATTERNS[:5]:
-            match = pattern.search(value.encode("utf-8", errors="ignore"))
-            if match:
-                shaped = (rule_id, label, match.group(0))
+        for pat in _SECRET_PATTERNS:
+            if not pat.shaped:
+                continue
+            for match in pat.pattern.finditer(
+                    value.encode("utf-8", errors="ignore")):
+                secret = next((g for g in match.groups() if g),
+                              match.group(0))
+                if _is_dummy(secret, shaped=True):
+                    continue
+                if pat.validator and not pat.validator(match):
+                    continue
+                shaped = (pat, secret)
+                break
+            if shaped:
                 break
         if shaped:
-            rule_id, label, secret = shaped
-            if rule_id == "AH051" and _META_MAPS_KEY_NAME.search(name):
+            pat, secret = shaped
+            if pat.rule_id == "AH051" and _META_MAPS_KEY_NAME.search(name):
                 findings.append(Finding(
-                    rule_id, "low",
-                    f"Maps API key in manifest meta-data: {name}",
-                    "A Google/maps API key ships in the manifest by "
-                    "design, so this is not a leaked server secret — "
-                    "but an unrestricted key can be lifted and billed "
-                    "to you. Restrict it to this package + signing "
-                    "certificate in the vendor console.",
+                    pat.rule_id, "low",
+                    f"Maps/Firebase API key in manifest meta-data: {name}",
+                    "A Google/maps/Firebase API key ships in the "
+                    "manifest by design, so this is not a leaked "
+                    "server secret — but an unrestricted key can be "
+                    "lifted and billed to you. Restrict it to this "
+                    "package + signing certificate in the vendor "
+                    "console.",
                     f"meta-data {name}={_redact(secret)}",
                     "Apply package/signature restrictions to the key.",
                 ))
             else:
-                findings.append(Finding(
-                    rule_id, "high",
-                    f"Possible {label.lower()} in manifest meta-data: {name}",
-                    "A credential-shaped string is bundled in the "
-                    "manifest. Anything shipped in an APK is public — "
-                    "treat it as compromised. (Evidence is redacted.)",
-                    f"meta-data {name}={_redact(secret)}",
-                    "Rotate the credential and move secrets server-side.",
-                ))
+                finding = _secret_finding(
+                    pat, f"manifest meta-data: {name}", secret)
+                finding.evidence = f"meta-data {name}={_redact(secret)}"
+                findings.append(finding)
             continue
+        if _is_dummy(value.encode("utf-8", errors="ignore")):
+            continue  # YOUR_SECRET_KEY_HERE and friends
         if not _META_TOKEN_VALUE.match(value):
             continue  # a sentence, URL or channel name, not a key
         if _META_SECRET_NAME.search(name):
@@ -683,7 +1267,8 @@ def _manifest_secret_findings(manifest) -> list[Finding]:
 
 def _scan_stream(stream, name: str, *, scan_secrets: bool,
                  budget: _Budget, findings: list[Finding],
-                 http_hosts: set[str], depth: int = 0) -> None:
+                 http_hosts: set[str], depth: int = 0,
+                 endpoints: _EndpointCollector | None = None) -> None:
     """Stream one entry through the secret/http patterns. Findings are
     deduped per pattern per entry; nested archives recurse one level."""
     found: set[str] = set()
@@ -734,7 +1319,8 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
                                         fh, f"{name}!{info.filename}",
                                         scan_secrets=scan_secrets,
                                         budget=budget, findings=findings,
-                                        http_hosts=http_hosts, depth=1)
+                                        http_hosts=http_hosts, depth=1,
+                                        endpoints=endpoints)
                             except _ZIP_ERRORS:
                                 continue
                     return
@@ -744,34 +1330,46 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
         utf16 = _utf16_variants(blob)
         if utf16:
             variants.append(utf16)
+        if endpoints is not None:
+            for variant in variants:
+                endpoints.add_text(variant, name)
         if scan_secrets:
-            for rule_id, label, pattern in _SECRET_PATTERNS:
-                key = f"{rule_id}:{label}"
+            lowered = [v.lower() for v in variants]
+            for pat in _SECRET_PATTERNS:
+                key = f"{pat.rule_id}:{pat.label}"
                 if key in found:
                     continue
-                for variant in variants:
+                markers = _PATTERN_MARKERS.get(pat.label)
+                for variant, variant_lower in zip(variants, lowered):
+                    if markers and not any(m in variant_lower
+                                           for m in markers):
+                        continue
                     # Every match, not just the first: a placeholder
                     # (YOUR_API_KEY, example-...) early in a file used
                     # to mask a real credential later in the same file,
                     # because the first match was checked, dismissed,
                     # and the pattern never looked again.
-                    for match in pattern.finditer(variant):
+                    for match in pat.pattern.finditer(variant):
                         secret = next((g for g in match.groups() if g),
                                       match.group(0))
-                        if _PLACEHOLDER.match(secret):
+                        if _is_dummy(secret, shaped=pat.shaped):
+                            continue
+                        if pat.validator and not pat.validator(match):
                             continue
                         found.add(key)
-                        findings.append(Finding(
-                            rule_id, "high",
-                            f"Possible {label.lower()} in {name}",
-                            "A credential-shaped string is bundled in the "
-                            "APK. Anything shipped in an APK is public — "
-                            "treat it as compromised. "
-                            "(Evidence is redacted.)",
-                            f"{name}: {_redact(secret)}",
-                            "Rotate the credential and move secrets "
-                            "server-side.",
-                        ))
+                        severity = pat.severity
+                        # The Firebase/Google key inside
+                        # google-services.json (or the iOS plist) is
+                        # there by design; low + restrict-it, not
+                        # "leaked secret". The same shape anywhere
+                        # else stays high.
+                        if pat.rule_id == "AH051" and name.rsplit(
+                                "/", 1)[-1].rsplit("!", 1)[-1] in (
+                                "google-services.json",
+                                "GoogleService-Info.plist"):
+                            severity = "low"
+                        findings.append(_secret_finding(
+                            pat, name, secret, severity=severity))
                         break
                     if key in found:
                         break
@@ -785,14 +1383,17 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
 
 def _secret_findings(archive: zipfile.ZipFile,
                      by_name: dict[str, zipfile.ZipInfo], *,
-                     scan_secrets: bool) -> tuple[list[Finding], str]:
+                     scan_secrets: bool,
+                     endpoints: _EndpointCollector | None = None
+                     ) -> tuple[list[Finding], str]:
     findings: list[Finding] = []
     http_hosts: set[str] = set()
     budget = _Budget(_MAX_TOTAL_SCAN)
     for name, info in by_name.items():
         if info.is_dir() or name == "AndroidManifest.xml":
             continue
-        if not scan_secrets and not name.endswith(".dex"):
+        if not scan_secrets and endpoints is None \
+                and not name.endswith(".dex"):
             continue  # AH056 only needs dex
         if budget.remaining <= 0:
             budget.exhausted = True
@@ -801,7 +1402,7 @@ def _secret_findings(archive: zipfile.ZipFile,
             with archive.open(info) as fh:
                 _scan_stream(fh, name, scan_secrets=scan_secrets,
                              budget=budget, findings=findings,
-                             http_hosts=http_hosts)
+                             http_hosts=http_hosts, endpoints=endpoints)
         except _ZIP_ERRORS:
             continue
     if http_hosts:
@@ -816,7 +1417,9 @@ def _secret_findings(archive: zipfile.ZipFile,
         ))
     note = ""
     if budget.exhausted:
-        note = (f"secrets/http scan hit its decompression budget "
+        what = "secrets/http/endpoints" if endpoints is not None \
+            else "secrets/http"
+        note = (f"{what} scan hit its decompression budget "
                 f"({_MAX_TOTAL_SCAN // (1024 * 1024)} MiB total, "
                 f"{_MAX_ENTRY_SCAN // (1024 * 1024)} MiB per entry); "
                 "later entries were not scanned")
