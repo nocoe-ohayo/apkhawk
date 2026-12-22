@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-125 条规则。id 从 AH001 到 AH163。每条 finding 有严重程度、
+129 条规则。id 从 AH001 到 AH167。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -167,6 +167,16 @@ pip install .
   存储首次解锁前就能读，正常写法写的 token 也落那。
   preserveLegacyExternalStorage AH159 low，AH006 那个
   安静的兄弟，minSdk 31+ 平台不看它所以没事，死了不危险
+- 锁屏 / 解锁前表面 AH164-AH167：导出的
+  showWhenLocked/turnScreenOn activity AH164 medium，任何
+  app 都能把它召唤到锁屏上面，自己闹钟 exported=false
+  没事，签名守卫没事，31 以下隐式导出也算。
+  directBootAware + 导出 AH165 medium，首次解锁前就能
+  够到，application 级会继承，组件明确关掉没事，
+  不导出的开机形状没事。<permission-tree> AH166，
+  app 能在那个前缀下运行时动态加权限，自己包名 low，
+  别人前缀 medium。不可能的 sdk 窗口 AH167 medium，
+  maxSdk 或 targetSdk 低于 minSdk，相等钉住没事
 - 网络配置 AH070-AH075，现在深查：按 scope 报明文（证据里写
   域名，只放 loopback 是 low）、信任用户 CA、pin-set 过期 /
   30 天内到期 / expiration 读不懂（pin 过期 app 不会坏，
@@ -488,7 +498,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-632 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+649 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
 不需要样本二进制。

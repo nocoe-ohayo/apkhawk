@@ -131,6 +131,9 @@ class Manifest:
     # android:resource refs from FILE_PROVIDER_PATHS meta-data
     # (AH120); the paths file itself is opened by the scanner.
     file_provider_refs: list[str] = field(default_factory=list)
+    # <permission-tree> root elements (AH166): a declared tree
+    # lets the app add permissions dynamically under that prefix.
+    permission_trees: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {

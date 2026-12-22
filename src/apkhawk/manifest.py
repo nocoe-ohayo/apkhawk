@@ -72,6 +72,10 @@ def manifest_from_tree(root: ElementNode) -> Manifest:
     for el in root.find_all("permission"):
         m.defined_permissions.append({k: str(v) for k, v in el.attrs.items()})
 
+    for el in root.find_all("permission-tree"):
+        m.permission_trees.append(
+            {k: str(v) for k, v in el.attrs.items()})
+
     for el in root.find_all("instrumentation"):
         m.instrumentations.append(
             {k: str(v) for k, v in el.attrs.items()})

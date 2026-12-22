@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-125 rules. ids AH001 to AH163. every finding got severity, evidence,
+129 rules. ids AH001 to AH167. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -198,6 +198,17 @@ inside) also sniffed.
   way land there too. preserveLegacyExternalStorage AH159
   low, AH006 quieter sibling, minSdk 31+ platform ignore it
   so quiet there, dead not risky
+- lock-screen / pre-unlock surface AH164-AH167: exported
+  showWhenLocked/turnScreenOn activity AH164 medium, any app
+  can summon it over keyguard, own alarm exported=false quiet,
+  signature guard quiet, implicit export pre-31 count.
+  directBootAware + exported AH165 medium, reachable before
+  first unlock, application-level inherit, component opt-out
+  quiet, non-exported boot shape quiet. <permission-tree>
+  AH166, app can add permissions at runtime under that prefix,
+  own package low, foreign prefix medium. impossible sdk
+  window AH167 medium, maxSdk or targetSdk below minSdk,
+  equal pin quiet
 - network config AH070-AH075, deep now: cleartext per scope (domains
   named in evidence, loopback-only is low), trusting user CA,
   pin-set expired / expiring in 30 days / unreadable expiration
@@ -532,7 +543,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-632 tests. they build own binary AXML (nsc/backup/fileprovider config
+649 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

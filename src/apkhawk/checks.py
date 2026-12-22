@@ -1672,6 +1672,174 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
             "the attribute.",
         ))
 
+    # ---- lock-screen / pre-unlock surface (AH164/AH165) -------------
+    # Exported-ness the way the platform sees it: explicit true, or
+    # implicit via intent-filter before targetSdk 31 (providers
+    # before 17). A signature guard means only same-signature apps
+    # can knock, so those stay quiet in both rules below.
+    def _effectively_exported(comp) -> bool:
+        if comp.exported_attr is True:
+            return True
+        if comp.exported_attr is False:
+            return False
+        if comp.kind == "provider":
+            return (m.target_sdk or 0) < 17
+        return comp.has_intent_filter and (
+            m.target_sdk is None or m.target_sdk < 31)
+
+    def _guarded(comp) -> bool:
+        effective = comp.permission \
+            if "permission" in comp.attrs else app_permission
+        if comp.kind == "provider":
+            read_p = str(comp.attrs.get("readPermission")
+                         or effective)
+            write_p = str(comp.attrs.get("writePermission")
+                          or effective)
+            return guard_protects(read_p) \
+                and guard_protects(write_p)
+        return guard_protects(effective)
+
+    # AH164: showWhenLocked / turnScreenOn on an exported
+    # activity. Alarm/clock apps show over the lock screen on
+    # purpose, launched by themselves — that shape (exported=
+    # false) is quiet. Exported + unguarded means any app can
+    # wake the screen and put this UI over the keyguard, which
+    # is the fake-unlock / lock-screen phishing shape.
+    if app_enabled:
+        for comp in m.components:
+            if comp.kind not in ("activity", "activity-alias") \
+                    or as_bool(comp.attrs.get("enabled")) is False:
+                continue
+            flags = [a for a in ("showWhenLocked", "turnScreenOn")
+                     if as_bool(comp.attrs.get(a))]
+            if not flags or not _effectively_exported(comp) \
+                    or _guarded(comp):
+                continue
+            findings.append(_f(
+                "AH164", "medium",
+                f"Exported activity shows over lock screen: "
+                f"{comp.name}",
+                f"{comp.name} sets "
+                + " + ".join(f"android:{a}=true" for a in flags)
+                + " and is exported without a signature-level "
+                "guard. Any app can launch it over the keyguard "
+                "(waking the screen too, with turnScreenOn) — "
+                "fine for an alarm the user set, not fine as a "
+                "surface other apps can summon past the lock "
+                "screen.",
+                f"{comp.kind} {comp.name} "
+                + " ".join(f"{a}=true" for a in flags)
+                + " exported",
+                "Set android:exported=false and launch it "
+                "yourself, or guard it with a signature-level "
+                "permission.",
+            ))
+
+    # AH165: directBootAware + exported. Direct-boot components
+    # run before the user first unlocks, on device-protected
+    # storage, with no credential in play. Non-exported is the
+    # normal alarm/boot shape and stays quiet; exported and
+    # unguarded means other apps can reach a component in that
+    # pre-unlock state too. An application-level
+    # directBootAware=true is inherited unless the component
+    # explicitly opts out.
+    if app_enabled:
+        app_dba = as_bool(app.get("directBootAware"))
+        for comp in m.components:
+            if as_bool(comp.attrs.get("enabled")) is False:
+                continue
+            own = as_bool(comp.attrs.get("directBootAware"))
+            dba = own if own is not None else app_dba
+            if not dba or not _effectively_exported(comp) \
+                    or _guarded(comp):
+                continue
+            findings.append(_f(
+                "AH165", "medium",
+                f"Exported direct-boot component: {comp.name}",
+                f"{comp.name} is android:directBootAware=true "
+                "and exported without a signature-level guard. "
+                "It can be reached before first unlock, when "
+                "only device-protected storage exists and the "
+                "user's credential hasn't entered the picture. "
+                "Boot alarms do this on purpose behind "
+                "exported=false; an open door in that state "
+                "needs a reason.",
+                f"{comp.kind} {comp.name} "
+                "directBootAware=true exported",
+                "Set android:exported=false, or guard it with "
+                "a signature-level permission; keep pre-unlock "
+                "data in device-protected storage only.",
+            ))
+
+    # AH166: <permission-tree>. Declaring a tree lets the app
+    # add new permissions dynamically under that prefix at
+    # runtime (PackageManager.addPermission) — permission
+    # surface that never shows in the manifest reviewers read.
+    # Under the app's own package it's low (still worth
+    # knowing); a tree rooted in someone else's namespace is
+    # squatting / merge-collision shaped, medium.
+    for tree in m.permission_trees:
+        name = str(tree.get("name") or "").strip()
+        if not name:
+            continue
+        own = bool(m.package) and (
+            name == m.package
+            or name.startswith(m.package + "."))
+        findings.append(_f(
+            "AH166", "low" if own else "medium",
+            f"Permission tree declared: {name}",
+            f"<permission-tree android:name=\"{name}\"> lets "
+            "this app create new permissions under that prefix "
+            "at runtime, so the full permission surface isn't "
+            "in the manifest. "
+            + ("It's rooted in the app's own package, which "
+               "is the sane shape — still, dynamic permissions "
+               "are easy to forget in review."
+               if own else
+               "The prefix isn't under this app's package "
+               f"({m.package or 'unknown'}), so it's claiming "
+               "a namespace that isn't its own."),
+            f"permission-tree name={name}",
+            "Declare permissions statically with <permission> "
+            "signature protection; drop the tree if nothing "
+            "adds permissions at runtime.",
+        ))
+
+    # AH167: SDK window that can't be right. maxSdkVersion
+    # below minSdkVersion installs on no device at all;
+    # targetSdkVersion below minSdkVersion means the app
+    # claims legacy behaviour for Android versions it can't
+    # even install on — usually a merge/flavour mistake that
+    # also keeps old platform behaviours switched on. Equal
+    # values are a deliberate pin and stay quiet. (A missing
+    # targetSdk defaults to minSdk in the parser, so only an
+    # explicitly lower one lands here.)
+    sdk_problems = []
+    if m.min_sdk is not None and m.max_sdk is not None \
+            and m.max_sdk < m.min_sdk:
+        sdk_problems.append(
+            f"maxSdkVersion {m.max_sdk} < minSdkVersion "
+            f"{m.min_sdk} (installs nowhere)")
+    if m.min_sdk is not None and m.target_sdk is not None \
+            and m.target_sdk < m.min_sdk:
+        sdk_problems.append(
+            f"targetSdkVersion {m.target_sdk} < minSdkVersion "
+            f"{m.min_sdk} (legacy behaviour claimed for "
+            "versions it can't install on)")
+    if sdk_problems:
+        findings.append(_f(
+            "AH167", "medium",
+            "SDK version window is impossible",
+            "uses-sdk declares " + "; ".join(sdk_problems)
+            + ". That's a manifest-merge or flavour mistake, "
+            "not a support policy — and the targetSdk half "
+            "keeps legacy platform behaviours alive.",
+            "uses-sdk " + "; ".join(sdk_problems),
+            "Fix the uses-sdk values: min <= target, and "
+            "maxSdkVersion at or above minSdkVersion (or drop "
+            "maxSdkVersion, it usually only causes harm).",
+        ))
+
     # ---- odds and ends -------------------------------------------------------
     if not m.package:
         findings.append(_f(
