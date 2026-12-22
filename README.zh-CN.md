@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-137 条规则。id 从 AH001 到 AH175。每条 finding 有严重程度、
+141 条规则。id 从 AH001 到 AH179。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -311,6 +311,17 @@ pip install .
   strcpy/strcat/sprintf low，_chk 变体没事。表在 8 MiB
   读取前缀之外就是没查到，不下否定结论。json 元数据
   native_hardening 列哪个库触发了什么
+- resources.arsc AH176-AH179 现在真解析，package/type/config
+  chunk 一路读到 value。@7f0d0001 解析到确切 res/xml 文件，
+  按 config 分，没被引用的样本配置不再被当成活的来评。
+  同一个被引用配置按 locale/sdk 指向不同文件是 AH176
+  medium，每个变体都扫，干净的默认版盖不住 fr 版。数字 id
+  解析到空 AH177 medium，作者以为发了的配置根本没生效。
+  文件资源路径逃出 res/（../、绝对路径、assets/）AH178
+  medium，aapt 不写这种，表被人手改过。package id 声明
+  两次 / 0x7f 名字 != manifest 包名 AH179。没 arsc 保持旧的
+  候选全扫，arsc 读不了 AH080 不装没事。json 元数据
+  resources 列 package + 解析结果
 - 内嵌载荷 AH139：嵌套 .apk / 非 classes 的 .dex / assets
   里的 jar 是 medium，lib/<abi>/ 外面的 .so 是 low。manifest
   没声明的代码，dropper/插件形状。正常 classes.dex + lib
@@ -470,7 +481,8 @@ for finding in result.findings:
   不知道够不够得着，不知道它跑什么。没反编译、没调用图、
   没数据流。反射/native/加固代码看不见。校验做得好好的
   导出 activity 照样报。去读它，这正是目的
-- 资源引用不解析。`@7f0d0001` 就还是 `@7f0d0001`
+- 资源引用现在走 resources.arsc 解析，但只读简单 value。
+  styleable/bag 的 map entry 只记存在不追，theme attr 链不跟
 - 密钥扫描是正则。混淆/拆开的密钥会漏。有时候报测试
   fixture。干净不等于没密钥
 - endpoint 提取也是正则。运行时拼的 url 不会露
@@ -514,7 +526,8 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-676 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+692 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+resources.arsc 表、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
 不需要样本二进制。

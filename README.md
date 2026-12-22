@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-137 rules. ids AH001 to AH175. every finding got severity, evidence,
+141 rules. ids AH001 to AH179. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -347,6 +347,19 @@ inside) also sniffed.
   absolute system path quiet. unbounded libc import AH149
   gets medium, strcpy/strcat/sprintf low, _chk variant quiet.
   json metadata native_hardening list which lib tripped what
+- resources.arsc AH176-AH179 now parsed for real, package/type/
+  config chunks down to the value. @7f0d0001 resolve to exact
+  res/xml file, per config, so unreferenced sample config stop
+  getting graded as live one. same referenced config point at
+  different file per locale/sdk is AH176 medium, every variant
+  scanned, clean default don't cover fr one. numeric id resolve
+  to nothing AH177 medium, config author think they ship never
+  apply. file resource path escape res/ (../, absolute, assets/)
+  AH178 medium, aapt don't write that, table hand-edited.
+  package id declared twice / 0x7f name != manifest package
+  AH179. no arsc keep old candidate sweep, unreadable arsc
+  AH080 not silence. json metadata resources list packages +
+  resolved reference
 - embedded payload AH139: nested .apk / non-classes .dex /
   assets jar medium, .so outside lib/<abi>/ low. code manifest
   never declare, dropper/plugin shape. normal classes.dex +
@@ -512,7 +525,9 @@ for finding in result.findings:
   decompile, no call graph, no data flow. reflection/native/packed
   code invisible. exported activity that validate input properly
   still flagged. go read it, that's the point
-- resource reference not resolved. `@7f0d0001` stay `@7f0d0001`
+- resource reference resolve through resources.arsc now, but
+  only simple value. styleable/bag map entry present-not-chased,
+  theme attr chain not followed
 - secret scan is regex. miss obfuscated/split secret. sometime flag
   test fixture. clean don't mean no secret
 - endpoint extraction also regex. runtime-built url won't show
@@ -558,8 +573,8 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-676 tests. they build own binary AXML (nsc/backup/fileprovider config
-included), real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
+692 tests. they build own binary AXML (nsc/backup/fileprovider config
+included), resources.arsc table, real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.
 

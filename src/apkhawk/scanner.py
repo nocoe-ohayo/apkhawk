@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
+from .arsc import ArscError, parse_resources
 from .axml import AxmlError, parse_xml_bytes
 from .checks import run_manifest_checks
 from .dex import DexError, dex_findings, parse_dex
@@ -1033,19 +1034,45 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
         nsc_reference = manifest.network_security_configs \
             or manifest.application.get("networkSecurityConfig") \
             or extra_nsc
+        # resources.arsc (AH176-AH179): resolve @7f.. references
+        # to the exact res/xml file(s) instead of scanning every
+        # candidate, and grade the table itself.
+        resources, resource_findings, resource_meta = \
+            _resource_table(archive, infos)
+        result.metadata["resources"] = resource_meta
+        config_refs = []
+        for ref in (nsc_reference if isinstance(
+                nsc_reference, list) else [nsc_reference]):
+            if ref:
+                config_refs.append(str(ref))
+        config_refs += [ref for _kind, ref
+                        in manifest.backup_rule_refs]
+        config_refs += [ref for _kind, ref in extra_backup_refs]
+        config_refs += list(manifest.file_provider_refs)
+        config_refs += list(extra_fp_refs)
+        if resources is not None:
+            resource_findings.extend(_resource_findings(
+                resources, manifest, config_refs))
+            resource_meta["resolved"] = {
+                ref: sorted({path for path, _cfg
+                             in _resolved_paths(resources, ref)[0]})
+                for ref in dict.fromkeys(config_refs)}
+        result.findings.extend(resource_findings)
         nsc_findings, nsc_meta = _network_config_findings(
             archive, infos, endpoints=collector,
-            reference=nsc_reference)
+            reference=nsc_reference, resources=resources)
         result.findings.extend(nsc_findings)
         result.metadata["network_security"] = nsc_meta
         backup_findings, backup_meta = _backup_rule_findings(
             archive, infos, manifest,
             extra_refs=extra_backup_refs,
-            extra_active=extra_backup_active)
+            extra_active=extra_backup_active,
+            resources=resources)
         result.findings.extend(backup_findings)
         result.metadata["backup_rules"] = backup_meta
         fp_findings, fp_meta = _file_provider_findings(
-            archive, infos, manifest, extra_refs=extra_fp_refs)
+            archive, infos, manifest, extra_refs=extra_fp_refs,
+            resources=resources)
         result.findings.extend(fp_findings)
         result.metadata["file_provider_paths"] = fp_meta
         result.findings.extend(_signing_findings(result.metadata["signing"]))
@@ -3477,20 +3504,228 @@ def _signing_findings(signing: dict) -> list[Finding]:
 
 
 # ---- referenced res/xml configs: NSC (AH070-AH075) + backup (AH076-AH079)
+
+# ---- resources.arsc (AH176-AH179) -----------------------------------
+# The table is what turns "@7f0d0001" into res/xml/nsc.xml (per
+# config!). With it, referenced-config scans open exactly the
+# file(s) Android would open; without it they fall back to the
+# candidate sweep. The rules grade the table shapes that hide a
+# config: per-config divergence, dangling ids, file paths that
+# escape res/, and package-id shadowing.
+_MAX_ARSC_BYTES = 64 * 1024 * 1024
+_FILE_RESOURCE_TYPES = {
+    "xml", "layout", "menu", "raw", "drawable", "mipmap",
+    "anim", "animator", "transition", "font", "navigation",
+    "interpolator"}
+
+
+def _resource_table(archive, infos):
+    """(table|None, findings, meta). No arsc is normal for a
+    hand-built APK (fallback sweep); an unreadable one is AH080,
+    because references then went unresolved."""
+    copies = [i for i in infos if i.filename == "resources.arsc"]
+    meta = {"present": bool(copies), "parsed": False,
+            "packages": [], "entries": 0, "resolved": {}}
+    if not copies:
+        return None, [], meta
+    # zip readers resolve a duplicated name to the last copy
+    info = copies[-1]
+    try:
+        blob = _read_bounded(archive, info, _MAX_ARSC_BYTES)
+        table = parse_resources(blob)
+    except (ValueError, ArscError, *_ZIP_ERRORS) as exc:
+        return None, [Finding(
+            "AH080", "info",
+            "Scan incomplete: resources.arsc unreadable",
+            f"resources.arsc could not be parsed ({exc}), so "
+            "@7f.. config references could not be resolved to "
+            "exact files and the candidate sweep was used "
+            "instead. A config hiding behind a resource id "
+            "may have been missed.",
+            "resources.arsc",
+            "Rebuild the APK and rescan; check the resource "
+            "table with aapt2 dump resources.")], meta
+    meta["parsed"] = True
+    meta["packages"] = [{"id": pid, "name": _safe_name(name)}
+                        for pid, name in table.packages[:16]]
+    meta["entries"] = table.entry_count
+    return table, [], meta
+
+
+def _resolved_paths(table, ref):
+    """([(path, config)], dangling) for one manifest reference.
+
+    Numeric @7f.. ids resolve through the table (following
+    reference chains); @xml/name resolves by type+key, which is
+    how per-config variants of a named config show up. dangling
+    is only claimed for numeric app-package ids with no entry
+    (or an entry resolving to no file) — a textual name missing
+    from the table falls back to filename matching instead,
+    hand-built APKs do that legitimately."""
+    text = str(ref).strip()
+    if text.startswith("@android:"):
+        return [], False
+    match = re.fullmatch(r"@([0-9a-fA-F]{8})", text)
+    if match:
+        res_id = int(match.group(1), 16)
+        if res_id >> 24 == 0x01:
+            return [], False   # android.R.*, platform resource
+        values = table.resolve(res_id)
+        if not values:
+            return [], True
+        paths = _value_paths(table, values, depth=0)
+        return paths, not paths
+    match = re.fullmatch(r"@([A-Za-z0-9_]+)/([A-Za-z0-9_.-]+)",
+                         text)
+    if match:
+        values = table.find_by_name(match.group(1),
+                                    match.group(2))
+        return _value_paths(table, values, depth=0), False
+    return [], False
+
+
+def _value_paths(table, values, depth):
+    paths = []
+    for value in values:
+        if isinstance(value.value, str) and value.value:
+            paths.append((value.value, value.config))
+        elif isinstance(value.value, int) and depth < 4 \
+                and value.data_type in (0x01, 0x07):
+            # @xml/a aliasing @xml/b: follow, keep the outer
+            # config label — that is the config Android picks
+            # the alias under.
+            for path, _cfg in _value_paths(
+                    table, table.resolve(value.value),
+                    depth + 1):
+                paths.append((path, value.config))
+    return paths
+
+
+def _resource_findings(table, manifest, config_refs):
+    findings = []
+    # AH176: one referenced config, different files per config.
+    # The default can be clean while v24/fr/... points at a
+    # cleartext config; every variant gets scanned either way,
+    # this says the divergence itself is the smell.
+    for ref in dict.fromkeys(str(r) for r in config_refs if r):
+        paths, dangling = _resolved_paths(table, ref)
+        distinct = sorted({path for path, _cfg in paths})
+        if len(distinct) > 1:
+            shown = "; ".join(
+                f"{_safe_name(path)} [{config}]"
+                for path, config in sorted(set(paths))[:6])
+            findings.append(Finding(
+                "AH176", "medium",
+                "Referenced config resolves to different files "
+                "per config",
+                f"{_safe_name(ref)} resolves through "
+                f"resources.arsc to {len(distinct)} different "
+                f"files depending on device config: {shown}. "
+                "Reviewing the default config says nothing "
+                "about the variant a given device actually "
+                "loads — that is where a cleartext/backup "
+                "config hides. All variants were scanned.",
+                f"{_safe_name(ref)} -> {shown}",
+                "Ship one config for every config, or audit "
+                "each variant like the default."))
+        # AH177: numeric reference into nowhere.
+        if dangling:
+            findings.append(Finding(
+                "AH177", "medium",
+                "Referenced resource id resolves to nothing",
+                f"{_safe_name(ref)} is referenced from the "
+                "manifest but resources.arsc has no entry "
+                "resolving it to a file. Android gets no "
+                "config from that reference — the network/"
+                "backup/file-provider rules the author "
+                "thought they shipped silently don't apply, "
+                "or the table was tampered with after build.",
+                f"{_safe_name(ref)} not in resources.arsc",
+                "Rebuild so the reference and the resource "
+                "table agree; verify with aapt2 dump "
+                "resources."))
+    # AH178: file-resource paths escaping res/.
+    escaping = []
+    for values in table.entries.values():
+        for value in values:
+            if value.type_name not in _FILE_RESOURCE_TYPES \
+                    or not isinstance(value.value, str):
+                continue
+            path = value.value
+            segments = path.replace("\\", "/").split("/")
+            if ".." in segments or path.startswith("/") \
+                    or "\\" in path or not path.startswith("res/"):
+                escaping.append(
+                    f"@{value.type_name}/{value.key_name} -> "
+                    f"{path}")
+    if escaping:
+        shown = "; ".join(_safe_name(e)
+                          for e in sorted(set(escaping))[:6])
+        findings.append(Finding(
+            "AH178", "medium",
+            "Resource file path escapes res/",
+            f"resources.arsc entries point outside res/: "
+            f"{shown}. aapt only ever writes res/... paths; "
+            "a ../, absolute or assets/ path means the table "
+            "was hand-edited so a resource loads a file "
+            "reviewers don't look at as a resource.",
+            shown,
+            "Rebuild with aapt2; treat hand-edited resource "
+            "tables as tampered until proven otherwise."))
+    # AH179: package shadowing / mismatch.
+    by_id: dict[int, list[str]] = {}
+    for pid, name in table.packages:
+        by_id.setdefault(pid, []).append(name)
+    dup_ids = {pid: names for pid, names in by_id.items()
+               if len(names) > 1}
+    app_names = [name for pid, name in table.packages
+                 if pid == 0x7F and name]
+    mismatch = bool(manifest.package and app_names
+                    and manifest.package not in app_names)
+    if dup_ids or mismatch:
+        bits = []
+        if dup_ids:
+            bits.append("package id(s) "
+                        + ", ".join(f"{pid:#04x} x{len(names)}"
+                                    for pid, names
+                                    in sorted(dup_ids.items()))
+                        + " declared more than once")
+        if mismatch:
+            bits.append(
+                f"app package (0x7f) is named "
+                f"{_safe_name(app_names[0])!r} but the "
+                f"manifest package is "
+                f"{_safe_name(manifest.package)!r}")
+        findings.append(Finding(
+            "AH179", "medium" if dup_ids else "low",
+            "Resource table package mismatch",
+            "resources.arsc: " + "; ".join(bits) + ". A "
+            "duplicated package id shadows resources "
+            "depending on which chunk the loader honours; a "
+            "name mismatch is the repackaged/renamed-build "
+            "shape. Either way the table and the manifest "
+            "disagree about whose resources these are.",
+            "; ".join(bits),
+            "Rebuild from one package definition; check "
+            "provenance if this APK came from elsewhere."))
+    return findings
+
+
 # Both android:networkSecurityConfig and the backup-rule attributes
 # point at a res/xml file, and both used to get a shallow read: NSC
 # cleartext/user-CA only, backup rules not opened at all (AH003 just
 # noted a file was declared). The deep read is below. Only the config
 # the manifest actually references counts — an unused sample file in
 # res/xml is inactive, flagging it was a high-severity false positive
-# before. A plain @xml/name reference names the one file; a binary
-# resource id (@7f0d0001) can't be resolved without resources.arsc,
-# so then every res/xml candidate with the right root element is
-# scanned. @android:xml/... is a platform config, not a file here.
+# before. With resources.arsc parsed (AH176-AH179) a binary id
+# (@7f0d0001) and a plain @xml/name both resolve to the exact
+# file(s), per config. Without a table, a numeric id falls back to
+# scanning every res/xml candidate with the right root element.
+# @android:xml/... is a platform config, not a file here.
 
 
 def _referenced_xml(archive, infos, references, root_names, *,
-                    label, likely_words):
+                    label, likely_words, resources=None):
     """Load referenced res/xml documents. Returns (roots, findings,
     meta) where roots is [(entry_name, ElementNode)] for every copy
     that parses to one of root_names. Missing/unreadable/skipped is
@@ -3502,18 +3737,46 @@ def _referenced_xml(archive, infos, references, root_names, *,
     if not references:
         return [], [], meta
     ref_names = set()
-    for ref in references:
-        text = ref.strip()
-        if text.startswith("@android:"):
-            continue
-        match = re.fullmatch(r"@xml/([A-Za-z0-9_.-]+)", text)
-        if not match:
-            ref_names = None
-            break
-        ref_names.add(match.group(1) + ".xml")
-    if ref_names is not None and not ref_names:
-        meta["platform_reference_only"] = True
-        return [], [], meta
+    exact_paths: set[str] | None = None
+    if resources is not None:
+        # Resolve through the table: exact file(s) per config.
+        # A textual name the table doesn't know falls back to
+        # filename matching; a dangling numeric id resolves to
+        # nothing (AH177 grades it) and must not resurrect the
+        # candidate sweep, or an unreferenced sample config
+        # would be graded as the live one again.
+        exact_paths = set()
+        saw_reference = False
+        for ref in references:
+            text = ref.strip()
+            if text.startswith("@android:"):
+                continue
+            saw_reference = True
+            paths, _dangling = _resolved_paths(resources, text)
+            if paths:
+                exact_paths.update(path for path, _cfg in paths)
+                continue
+            match = re.fullmatch(r"@xml/([A-Za-z0-9_.-]+)", text)
+            if match:
+                ref_names.add(match.group(1) + ".xml")
+        if not saw_reference:
+            meta["platform_reference_only"] = True
+            return [], [], meta
+        meta["resolved_files"] = sorted(
+            _safe_name(p) for p in exact_paths)
+    else:
+        for ref in references:
+            text = ref.strip()
+            if text.startswith("@android:"):
+                continue
+            match = re.fullmatch(r"@xml/([A-Za-z0-9_.-]+)", text)
+            if not match:
+                ref_names = None
+                break
+            ref_names.add(match.group(1) + ".xml")
+        if ref_names is not None and not ref_names:
+            meta["platform_reference_only"] = True
+            return [], [], meta
 
     def likely(info) -> bool:
         base = info.filename.rsplit("/", 1)[-1].lower()
@@ -3521,13 +3784,24 @@ def _referenced_xml(archive, infos, references, root_names, *,
 
     # res/xml* first, likely names before that, small files early —
     # padding with a pile of dummy xml shouldn't starve the real one
+    def wanted(info) -> bool:
+        if exact_paths is not None:
+            return info.filename in exact_paths or (
+                info.filename.startswith("res/")
+                and info.filename.endswith(".xml")
+                and info.filename.rsplit("/", 1)[-1]
+                in ref_names)
+        return (info.filename.startswith("res/")
+                and info.filename.endswith(".xml")
+                and (ref_names is None
+                     or info.filename.rsplit("/", 1)[-1]
+                     in ref_names))
+
     ordered = sorted(
-        (i for i in infos
-         if i.filename.startswith("res/")
-         and i.filename.endswith(".xml")
-         and (ref_names is None
-              or i.filename.rsplit("/", 1)[-1] in ref_names)),
-        key=lambda i: (not re.match(r"res/xml[^/]*/", i.filename),
+        (i for i in infos if wanted(i)),
+        key=lambda i: (exact_paths is not None
+                       and i.filename not in exact_paths,
+                       not re.match(r"res/xml[^/]*/", i.filename),
                        not likely(i), i.file_size, i.filename))
     roots, findings = [], []
     scanned = spent = 0
@@ -3536,7 +3810,8 @@ def _referenced_xml(archive, infos, references, root_names, *,
     for info in ordered:
         name = info.filename
         shown = _safe_name(name)
-        in_xml = bool(re.match(r"res/xml[^/]*/", name))
+        in_xml = bool(re.match(r"res/xml[^/]*/", name)) or (
+            exact_paths is not None and name in exact_paths)
         if (scanned >= _MAX_NSC_FILES
                 or spent + info.file_size > _MAX_NSC_TOTAL_BYTES
                 or info.file_size > _MAX_NSC_BYTES):
@@ -3741,7 +4016,8 @@ def _pin_set_findings(shown, scope, pin_set, reported, meta, today):
 
 
 def _network_config_findings(archive, infos, endpoints=None,
-                             reference=None, today=None):
+                             reference=None, today=None,
+                             resources=None):
     """AH070-AH075 over the referenced network security config.
     Returns (findings, metadata). Anything under <debug-overrides>
     only applies to debuggable builds, so trusting user CAs there
@@ -3751,7 +4027,8 @@ def _network_config_findings(archive, infos, endpoints=None,
     roots, findings, meta = _referenced_xml(
         archive, infos, references, ("network-security-config",),
         label="network config",
-        likely_words=("network", "security", "nsc"))
+        likely_words=("network", "security", "nsc"),
+        resources=resources)
     meta.update({"cleartext_scopes": [], "user_ca": False,
                  "custom_ca": [], "override_pins": False,
                  "pin_sets": [], "debug_overrides": False})
@@ -4041,7 +4318,8 @@ def _backup_include_risk(domain: str, path: str) -> str | None:
 
 
 def _backup_rule_findings(archive, infos, manifest,
-                          extra_refs=(), extra_active=False):
+                          extra_refs=(), extra_active=False,
+                          resources=None):
     """AH076/AH078/AH079 over the referenced backup-rule files.
     AH077 (era coverage) and the manifest-attribute half of AH078
     live in checks.py so bare manifests get them too. Returns
@@ -4063,7 +4341,8 @@ def _backup_rule_findings(archive, infos, manifest,
         archive, infos, [ref for _kind, ref in refs],
         ("full-backup-content", "data-extraction-rules"),
         label="backup rules",
-        likely_words=("backup", "extraction", "data"))
+        likely_words=("backup", "extraction", "data"),
+        resources=resources)
     meta["files"] = load_meta["files"]
     meta["checked"] = load_meta["checked"]
     reported: set[tuple] = set()
@@ -4252,7 +4531,7 @@ _FP_WHY = {
 
 
 def _file_provider_findings(archive, infos, manifest,
-                            extra_refs=()):
+                            extra_refs=(), resources=None):
     """AH120 over the referenced FileProvider paths file(s)."""
     refs = list(manifest.file_provider_refs)
     for ref in extra_refs:
@@ -4265,7 +4544,8 @@ def _file_provider_findings(archive, infos, manifest,
     roots, findings, load_meta = _referenced_xml(
         archive, infos, refs, ("paths",),
         label="FileProvider paths",
-        likely_words=("file", "path", "provider"))
+        likely_words=("file", "path", "provider"),
+        resources=resources)
     meta["files"] = load_meta["files"]
     meta["checked"] = load_meta["checked"]
     reported: set[tuple] = set()
