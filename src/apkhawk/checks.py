@@ -134,6 +134,7 @@ _BIND_REQUIRED_ACTIONS = {
         "android.net.VpnService",
 }
 _MAIN = "android.intent.action.MAIN"
+_VIEW = "android.intent.action.VIEW"
 _BROWSABLE = "android.intent.category.BROWSABLE"
 
 # protectionLevel as compiled by aapt is a typed int, not the string
@@ -621,6 +622,80 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
                 "Set android:exported=false, or protect it with a "
                 "signature-level permission and validate all input.",
             ))
+
+        # ---- deep links (AH033) -------------------------------------
+        # A browsable VIEW filter is a door from the web into the
+        # app. https + autoVerify = verified App Link, the system
+        # checked the domain's assetlinks.json (we can't, offline —
+        # so autoVerify is taken at face value and the README says
+        # so). https without it, http at all (App Links don't
+        # verify over http), or a custom scheme: any installed app
+        # can claim the same link and race you for it, auth
+        # callbacks included. Per-filter pairing matters — VIEW in
+        # one filter and BROWSABLE in another is not a deep link.
+        if (comp.kind in ("activity", "activity-alias")
+                and exported is not False
+                and not guard_protects(effective_permission)):
+            seen_links: set[tuple[str, str]] = set()
+            for filt in comp.intent_filters:
+                if _VIEW not in filt["actions"] \
+                        or _BROWSABLE not in filt["categories"]:
+                    continue
+                hosts = filt["hosts"] or [""]
+                for scheme in filt["schemes"]:
+                    scheme = scheme.lower()
+                    for host in hosts:
+                        if (scheme, host) in seen_links:
+                            continue
+                        seen_links.add((scheme, host))
+                        where = f"{scheme}://{host}" if host \
+                            else f"{scheme}://"
+                        if scheme == "https" and filt["auto_verify"]:
+                            continue
+                        if scheme in ("http", "https"):
+                            why = ("autoVerify is set but App Links "
+                                   "only verify over https"
+                                   if filt["auto_verify"] else
+                                   "no android:autoVerify, so the "
+                                   "link is unverified")
+                            findings.append(_f(
+                                "AH033", "medium",
+                                f"Unverified deep link {where}: "
+                                f"{comp.name}",
+                                f"{comp.name} answers browsable "
+                                f"{where} links with {why}. Any "
+                                "installed app can claim the same "
+                                "host and intercept these links "
+                                "(chooser at best, silent hijack "
+                                "of an auth/magic-link callback at "
+                                "worst).",
+                                f"activity {comp.name} "
+                                f"intent-filter VIEW+BROWSABLE "
+                                f"data {where} "
+                                f"autoVerify={filt['auto_verify']}",
+                                "Use verified App Links: "
+                                "android:autoVerify=\"true\" on an "
+                                "https filter plus a matching "
+                                "assetlinks.json on the host. Treat "
+                                "link parameters as untrusted "
+                                "either way."))
+                        else:
+                            findings.append(_f(
+                                "AH033", "low",
+                                f"Custom-scheme deep link {where}: "
+                                f"{comp.name}",
+                                f"{comp.name} answers browsable "
+                                f"{where} links. Custom schemes "
+                                "have no owner: any installed app "
+                                "can claim the same scheme and "
+                                "intercept these links, tokens "
+                                "and auth callbacks included.",
+                                f"activity {comp.name} "
+                                f"intent-filter VIEW+BROWSABLE "
+                                f"data {where}",
+                                "Prefer verified https App Links "
+                                "for anything sensitive; treat "
+                                "scheme input as untrusted."))
 
     # ---- odds and ends -------------------------------------------------------
     if not m.package:

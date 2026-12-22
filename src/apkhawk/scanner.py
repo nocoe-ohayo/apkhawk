@@ -32,7 +32,8 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from .axml import AxmlError, parse_xml_bytes
 from .checks import run_manifest_checks
 from .dex import DexError, dex_findings, parse_dex
-from .elf import PAGE_16K, ElfError, ElfInfo, read_ehdr, read_loads
+from .elf import (ET_DYN, ET_EXEC, PAGE_16K, PF_X, ElfError, ElfInfo,
+                  elf_info, read_ehdr, read_segments)
 from .manifest import manifest_from_tree
 from .models import Component, Finding, Manifest, ScanResult, as_bool
 
@@ -983,10 +984,11 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
             archive, infos, endpoints=collector,
             reference=nsc_reference))
         result.findings.extend(_signing_findings(result.metadata["signing"]))
-        native_findings, native_meta = _native_findings(
-            path, archive, infos, manifest)
+        native_findings, native_meta, hardening_meta = \
+            _native_findings(path, archive, infos, manifest)
         result.findings.extend(native_findings)
         result.metadata["page_size_16k"] = native_meta
+        result.metadata["native_hardening"] = hardening_meta
         if scan_dex:
             dex_api_findings, dex_meta = _dex_api_findings(archive, infos)
             result.findings.extend(dex_api_findings)
@@ -1053,8 +1055,7 @@ def _entry_elf(archive: zipfile.ZipFile,
         ehdr = read_ehdr(head, info.file_size)
         if ehdr.table_end > len(head):
             head += _read_upto(fh, ehdr.table_end - len(head))
-    return ElfInfo(ehdr.bits, ehdr.endian, ehdr.machine,
-                   read_loads(head, ehdr))
+    return elf_info(ehdr, read_segments(head, ehdr))
 
 
 def _zip_data_offset(fh, info: zipfile.ZipInfo) -> int | None:
@@ -1070,10 +1071,82 @@ def _zip_data_offset(fh, info: zipfile.ZipInfo) -> int | None:
     return info.header_offset + 30 + name_len + extra_len
 
 
+def _hardening_findings(elf: ElfInfo, name: str,
+                        base: str) -> tuple[list[Finding], list[str]]:
+    """AH116-AH118: the checksec basics, from the same phdrs.
+
+    Unlike 16 KB alignment this applies to 32-bit libs too — an
+    executable stack is an executable stack at any bitness. What
+    headers can't tell us (stack canary, FORTIFY, full vs partial
+    RELRO — those need the dynamic symbol table / DT_BIND_NOW)
+    is not claimed here.
+    """
+    findings: list[Finding] = []
+    tags: list[str] = []
+    stack = elf.gnu_stack_flags
+    if elf.wx_loads or stack is None or stack & PF_X:
+        tags.append("exec_stack_or_wx")
+        bits = []
+        if elf.wx_loads:
+            bits.append(f"{elf.wx_loads} PT_LOAD segment(s) mapped "
+                        "writable+executable (W+X)")
+        if stack is not None and stack & PF_X:
+            bits.append("PT_GNU_STACK is executable")
+        if stack is None:
+            bits.append("no PT_GNU_STACK segment, so nothing "
+                        "promised the loader a non-executable stack")
+        findings.append(Finding(
+            "AH116", "high" if elf.wx_loads else "medium",
+            f"Native library with executable stack / W+X mapping: {base}",
+            f"{name}: " + "; ".join(bits) + ". Writable memory that "
+            "also executes is where injected shellcode wants to "
+            "live; modern NDK defaults give you NX for free, so "
+            "this usually means an old toolchain or a deliberate "
+            "-z execstack / custom linker script.",
+            f"{name} " + "; ".join(bits),
+            "Rebuild with a current NDK, drop -Wl,-z,execstack, "
+            "and check for hand-written assembly missing "
+            ".note.GNU-stack."))
+    if not elf.has_relro:
+        tags.append("no_relro")
+        findings.append(Finding(
+            "AH117", "medium",
+            f"Native library without RELRO: {base}",
+            f"{name} has no PT_GNU_RELRO segment, so its GOT stays "
+            "writable after relocation — one stray write primitive "
+            "away from hijacking a function pointer. (Whether a "
+            "RELRO lib is full or partial needs DT_BIND_NOW from "
+            "the dynamic section; apkhawk only claims the "
+            "segment's absence.)",
+            f"{name} PT_GNU_RELRO absent",
+            "Link with -Wl,-z,relro,-z,now (current NDK default) "
+            "or update the SDK shipping this .so."))
+    if elf.elf_type != ET_DYN:
+        tags.append("not_dyn")
+        kind = ("ET_EXEC (fixed load address, no ASLR for this "
+                "library)" if elf.elf_type == ET_EXEC else
+                f"e_type={elf.elf_type}, not ET_DYN")
+        findings.append(Finding(
+            "AH118", "medium",
+            f"Native library is not position-independent: {base}",
+            f"{name} is {kind}. A shared library should be ET_DYN "
+            "so the loader can place it at a randomized address; "
+            "anything else is an executable or relocatable object "
+            "wearing a .so name, and Android's linker may refuse "
+            "or load it without ASLR.",
+            f"{name} e_type={elf.elf_type}",
+            "Build it as a proper shared library (-shared -fPIC) "
+            "with a current NDK."))
+    return findings, tags
+
+
 def _native_findings(path: Path, archive: zipfile.ZipFile,
                      infos: list[zipfile.ZipInfo],
-                     manifest) -> tuple[list[Finding], dict]:
+                     manifest) -> tuple[list[Finding], dict, dict]:
     findings: list[Finding] = []
+    hardening: dict[str, list[str]] = {
+        "exec_stack_or_wx": [], "no_relro": [], "not_dyn": []}
+    hardening_checked = 0
     checked = skipped_32 = unreadable = stored_checked = 0
     stored_skipped_extract = 0
     bad = unknown = False
@@ -1111,8 +1184,8 @@ def _native_findings(path: Path, archive: zipfile.ZipFile,
                 findings.append(Finding(
                     "AH115", "info",
                     f"Native library not checked for 16 KB alignment: {base}",
-                    f"{name} could not be alignment-checked ({exc}), "
-                    "so AH113/AH114 say nothing about it. Not checked "
+                    f"{name} could not be header-checked ({exc}), "
+                    "so AH113-AH118 say nothing about it. Not checked "
                     "is not the same as ready.",
                     name,
                     "Make sure it's a real ELF shared library, then rescan."))
@@ -1124,10 +1197,18 @@ def _native_findings(path: Path, archive: zipfile.ZipFile,
                     "AH115", "info",
                     f"Native library not checked for 16 KB alignment: {base}",
                     f"{name} could not be read from the zip, so its "
-                    "16 KB alignment went unchecked.",
+                    "16 KB alignment and hardening went unchecked.",
                     name,
                     "Rebuild the APK and rescan."))
                 continue
+            # Hardening first: it applies at any bitness, unlike
+            # the 16 KB rule below.
+            hardening_checked += 1
+            hard_findings, tags = _hardening_findings(elf, name, base)
+            findings.extend(hard_findings)
+            for tag in tags:
+                if len(hardening[tag]) < 50:
+                    hardening[tag].append(name)
             if elf.bits == 32:
                 # 16 KB page devices are 64-bit only; the
                 # requirement simply doesn't apply to 32-bit libs.
@@ -1231,7 +1312,8 @@ def _native_findings(path: Path, archive: zipfile.ZipFile,
         "ready": False if bad else (None if unknown or checked == 0
                                      else True),
     }
-    return _dedupe_findings(findings), meta
+    hardening_meta = {"checked": hardening_checked, **hardening}
+    return _dedupe_findings(findings), meta, hardening_meta
 
 
 # ---- IPA (iOS) ------------------------------------------------------
@@ -1634,6 +1716,128 @@ def _key_file_findings(names: list[str]) -> list[Finding]:
     return findings
 
 
+_APPEX_PLIST_RE = re.compile(
+    r"^Payload/[^/]+\.app/PlugIns/([^/]+\.appex)/Info\.plist$")
+_WATCH_PLIST_RE = re.compile(
+    r"^Payload/[^/]+\.app/Watch/([^/]+\.app)/Info\.plist$")
+_MAX_EXTENSIONS = 32
+
+
+def _extension_findings(archive: zipfile.ZipFile,
+                        infos: list[zipfile.ZipInfo],
+                        names: list[str]) -> tuple[list[Finding], list[dict]]:
+    """App extensions (.appex) and the Watch companion app.
+
+    These are separate processes with their own Info.plist, code
+    signature and executable — an ATS-off share extension is just
+    as exposed as an ATS-off main app, and it used to sail through
+    because only Payload/*.app/Info.plist was read. Same plist
+    rules as the main app; titles get the bundle name appended so
+    a finding list with two "ATS disabled" rows says which is
+    which. A broken extension plist is AH080, not a dead scan:
+    the main app still deserves its report.
+    """
+    bundles: dict[str, str] = {}   # dir -> display name
+    for name in names:
+        match = _APPEX_PLIST_RE.match(name) or _WATCH_PLIST_RE.match(name)
+        if match:
+            bundles[name.rsplit("/", 1)[0]] = match.group(1)
+    findings: list[Finding] = []
+    detail: list[dict] = []
+    ordered = sorted(bundles)
+    if len(ordered) > _MAX_EXTENSIONS:
+        findings.append(Finding(
+            "AH080", "medium",
+            "Scan incomplete: extra app extensions not checked",
+            f"{len(ordered)} app extensions / Watch apps in the "
+            f"bundle; only the first {_MAX_EXTENSIONS} had their "
+            "Info.plist checked.",
+            "Payload/",
+            "Inspect the extra extensions separately."))
+        ordered = ordered[:_MAX_EXTENSIONS]
+    present = {i.filename for i in infos}
+    for bundle_dir in ordered:
+        label = _safe_name(bundles[bundle_dir])
+        plist_name = f"{bundle_dir}/Info.plist"
+        entry: dict = {"name": label, "path": _safe_name(bundle_dir)}
+        detail.append(entry)
+        plist: dict = {}
+        for info in [i for i in infos if i.filename == plist_name]:
+            try:
+                blob = _read_bounded(archive, info,
+                                     _MAX_MANIFEST_BYTES)
+                plist = _plist_dict(blob, plist_name)
+            except (ValueError, *_ZIP_ERRORS):
+                findings.append(Finding(
+                    "AH080", "medium",
+                    f"Scan incomplete: extension Info.plist "
+                    f"unreadable ({label})",
+                    f"{_safe_name(plist_name)} could not be read/"
+                    "parsed, so whatever it declares (ATS, URL "
+                    "schemes, privacy keys) went unchecked.",
+                    _safe_name(plist_name),
+                    "Rebuild the IPA and rescan."))
+                entry["unreadable"] = True
+                continue
+            for finding in _plist_findings(plist, plist_name):
+                finding.title += f" ({label})"
+                findings.append(finding)
+        bundle_id = plist.get("CFBundleIdentifier")
+        if isinstance(bundle_id, str) and bundle_id:
+            entry["bundle_id"] = _safe_name(bundle_id)
+        entry["code_signature_present"] = (
+            f"{bundle_dir}/_CodeSignature/CodeResources" in present)
+        if not entry["code_signature_present"]:
+            findings.append(Finding(
+                "AH109", "medium",
+                f"No code signature in extension ({label})",
+                f"{_safe_name(bundle_dir)} has no "
+                "_CodeSignature/CodeResources. Extensions are "
+                "signed separately from the main app; an unsigned "
+                "one won't load on a stock device and nothing "
+                "vouches for its contents. (Presence check only.)",
+                f"{_safe_name(bundle_dir)}/_CodeSignature/",
+                "Sign the extension properly; treat unsigned "
+                "bundles from the internet as hostile."))
+        exe_name = plist.get("CFBundleExecutable")
+        if isinstance(exe_name, str) and exe_name \
+                and "/" not in exe_name:
+            exe_path = f"{bundle_dir}/{exe_name}"
+            if exe_path in present:
+                info = next(i for i in infos
+                            if i.filename == exe_path)
+                head = bytearray()
+                try:
+                    with archive.open(info) as fh:
+                        while len(head) < _MAX_MACHO_HEAD:
+                            chunk = fh.read(min(
+                                _CHUNK, _MAX_MACHO_HEAD - len(head)))
+                            if not chunk:
+                                break
+                            head += chunk
+                except _ZIP_ERRORS:
+                    head = bytearray()
+                macho_findings, macho_info = _macho_findings(
+                    bytes(head), exe_path)
+                for finding in macho_findings:
+                    finding.title += f" ({label})"
+                    findings.append(finding)
+                entry["macho"] = macho_info
+            else:
+                findings.append(Finding(
+                    "AH080", "medium",
+                    f"Scan incomplete: extension executable not "
+                    f"found ({label})",
+                    f"Info.plist names CFBundleExecutable="
+                    f"{_safe_name(exe_name)} but "
+                    f"{_safe_name(exe_path)} isn't in the IPA, so "
+                    "Mach-O header checks didn't run for it.",
+                    _safe_name(plist_name),
+                    "Rebuild the IPA; an extension without its "
+                    "executable is broken or tampered with."))
+    return findings, detail
+
+
 def _scan_ipa(path: Path, *, scan_secrets: bool,
               include_sdks: bool = False,
               include_endpoints: bool = False) -> ScanResult:
@@ -1709,6 +1913,10 @@ def _scan_ipa(path: Path, *, scan_secrets: bool,
                 "first 8 had their Info.plist checked.",
                 "Payload/",
                 "Inspect the extra bundles separately."))
+
+        extension_findings, extension_detail = _extension_findings(
+            archive, infos, names)
+        findings.extend(extension_findings)
 
         manifest = Manifest(
             package=str(primary_plist.get("CFBundleIdentifier") or ""),
@@ -1811,6 +2019,7 @@ def _scan_ipa(path: Path, *, scan_secrets: bool,
                 "minimum_os_version"],
             "frameworks": [_safe_name(f) for f in frameworks[:50]],
             "app_extensions": [_safe_name(e) for e in extensions[:50]],
+            "app_extension_checks": extension_detail,
             "provisioning_profiles": profiles,
             "code_signature_present": (
                 f"Payload/{primary_app}/_CodeSignature/CodeResources"

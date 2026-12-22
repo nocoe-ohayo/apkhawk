@@ -5,7 +5,7 @@ $ PYTHONPATH=src python3 -m apkhawk examples/sketchy-manifest.xml
 APKHawk scan: examples/sketchy-manifest.xml
   package : com.example.quicktorch  version 3.2.1_fix2 (214)
   sdk     : min 21 / target 29
-  score   : 0/100 (F)   critical=1  high=4  medium=10  low=0  info=1
+  score   : 0/100 (F)   critical=1  high=4  medium=10  low=1  info=1
 
 [CRITICAL] AH001 App is debuggable
            ...
@@ -32,9 +32,11 @@ $ python3 examples/make_sketchy_ipa.py && apkhawk sketchy.ipa
 
 ```
 $ python3 examples/make_sketchy_apk.py && apkhawk sketchy.apk
-  score   : 0/100 (F)   critical=1  high=6  medium=9  low=0  info=1
+  score   : 0/100 (F)   critical=1  high=6  medium=11  low=1  info=1
 [HIGH    ] AH113 Native library not 16 KB page-size aligned: libtorch.so
 [HIGH    ] AH114 Stored native library not 16 KB aligned in the APK: libtorch.so
+[MEDIUM  ] AH116 Native library with executable stack / W+X mapping: libtorch.so
+[MEDIUM  ] AH117 Native library without RELRO: libtorch.so
 ```
 
 # apkhawk
@@ -58,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-57 条规则。id 从 AH001 到 AH115。每条 finding 有严重程度、
+61 条规则。id 从 AH001 到 AH118。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -92,6 +94,12 @@ pip install .
 - 没签名权限守着的导出 activity/service/receiver/provider。
   launcher activity 不报，它本来就该导出。BOOT_COMPLETED
   这种受保护广播也不报，只有系统能发
+- 深链 AH033：browsable 的 https filter 没 autoVerify 是
+  medium，哪个 app 都能抢你的 host 跟你抢链接。http 带
+  autoVerify 照样报，app links 在 http 上验不过。自定义
+  scheme（quicktorch://）是 low，同样的抢法，半径小点。
+  按 filter 配对，VIEW 在一个 filter、BROWSABLE 在另一个，
+  不会拼成一条假深链
 - 权限：装包、悬浮窗、无障碍/设备管理员/通知监听服务、
   危险权限堆积、READ_SMS + INTERNET 这种组合
 - protectionLevel=normal 的自定义权限在守你的东西
@@ -124,11 +132,23 @@ pip install .
   targetSdk 35+ 是 high，更旧是 medium，Play 的要求在 35 咬人。
   json 元数据 page_size_16k 说 checked/skipped/ready，
   ready 只有每个 64 位库真查过且过了才 true
+- native 硬化 AH116-AH118，同一套 phdr，32 位库也查
+  （可执行栈不看位数）：PT_GNU_STACK 可执行或者干脆没有
+  GNU_STACK、W+X 的 PT_LOAD（这个是 high）、没有
+  PT_GNU_RELRO 所以 GOT 一直可写、e_type 不是 ET_DYN 所以
+  这个库没 ASLR。json 元数据 native_hardening 列哪个库
+  触发了什么。canary/FORTIFY/完整还是部分 RELRO 要看
+  动态符号，不装作查了
 - 旧 minSdk/targetSdk 和它们留着的旧行为
 - 扫描撞到解压预算，那就是 AH080 finding。
   部分扫描永远不装干净
 
-ipa 检查 AH100-AH112：
+ipa 检查 AH100-AH112，app extension 现在也查了：每个
+PlugIns/*.appex（还有 Watch app）走同一套 plist 规则，
+外加自己的 _CodeSignature 和 Mach-O PIE。ATS 关着的
+extension 以前直接溜过去，主 app 干不干净都一样。
+finding 标题会写是哪个 extension。extension 的 plist
+坏了是 AH080，不拖垮整包扫描：
 
 - ATS：NSAllowsArbitraryLoads、web-content/media/local-networking
   变体、逐域名 http 例外、弱 TLS 下限 / 没前向保密的例外
@@ -244,13 +264,18 @@ for finding in result.findings:
 - endpoint 提取也是正则。运行时拼的 url 不会露
 - 签名检查是存在性检查。不验签名。那个用
   `apksigner verify` / `codesign --verify`
-- 16 KB 检查只有头。p_align + zip 偏移，就这些。
-  不加载 .so，不查 RELRO segment，看不见运行时假设 4 KB
-  页的代码（mmap 长度、mprotect……）。嵌套 zip/jar 里的
-  .so 不查。ready=true 是头对齐了，不保证 app 真能在
-  16 KB 设备上跑
-- ipa：只看主 app 的 Info.plist。app extension（.appex）的
-  plist 还没查，framework 在 json 元数据里列了但不逐个扫。
+- native 检查只有头。p_align + zip 偏移 + phdr 标志，
+  就这些。不加载 .so，看不见运行时假设 4 KB 页的代码
+  （mmap 长度、mprotect……），canary/FORTIFY/完整还是
+  部分 RELRO 也不查（要动态符号，没读）。嵌套 zip/jar
+  里的 .so 不查。ready=true 是头对齐了，不保证 app
+  真能在 16 KB 设备上跑
+- 深链：autoVerify 按声明算。离线工具没法去抓
+  assetlinks.json 验它是不是真验得过。声明已验证和
+  真验证了是两回事
+- ipa：主 app + .appex + Watch app 的 plist 都查。
+  framework 在 json 元数据里列了但不逐个扫（它的
+  Info.plist 里 ATS 也不生效，主 app 的规则说了算）。
   mach-o 检查只有头标志，没反汇编，加密的 app store 二进制
   字符串还是加密的，所以那儿密钥 grep 看得少。
   这是真限制，不是我藏的 bug
@@ -269,9 +294,10 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-290 个测试。它们自己搭二进制 AXML、真 dex fixture、假
-ipa（plist + mach-o 头）和合成 ELF .so（好的、坏的、畸形的）
-在临时目录里，不需要样本二进制。
+312 个测试。它们自己搭二进制 AXML、真 dex fixture、假
+ipa（plist + mach-o 头，.appex 也算）和合成 ELF .so
+（好的、坏的、可执行栈的、畸形的）在临时目录里，
+不需要样本二进制。
 
 误报？开 issue 带上触发它的 manifest 片段。那个最有用。
 

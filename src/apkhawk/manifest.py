@@ -134,13 +134,23 @@ def _component(el: ElementNode) -> Component:
     )
     for filt in el.find_all("intent-filter"):
         comp.has_intent_filter = True
+        entry: dict = {"actions": [], "categories": [],
+                       "schemes": [], "hosts": [],
+                       "auto_verify": as_bool(
+                           filt.attrs.get("autoVerify")) is True}
         for action in filt.find_all("action"):
             if action.attrs.get("name"):
                 comp.actions.append(str(action.attrs["name"]))
+                entry["actions"].append(str(action.attrs["name"]))
         for category in filt.find_all("category"):
             if category.attrs.get("name"):
                 comp.categories.append(str(category.attrs["name"]))
+                entry["categories"].append(str(category.attrs["name"]))
         for data in filt.find_all("data"):
             if data.attrs.get("scheme"):
                 comp.data_schemes.append(str(data.attrs["scheme"]))
+                entry["schemes"].append(str(data.attrs["scheme"]))
+            if data.attrs.get("host"):
+                entry["hosts"].append(str(data.attrs["host"]))
+        comp.intent_filters.append(entry)
     return comp

@@ -5,7 +5,7 @@ $ PYTHONPATH=src python3 -m apkhawk examples/sketchy-manifest.xml
 APKHawk scan: examples/sketchy-manifest.xml
   package : com.example.quicktorch  version 3.2.1_fix2 (214)
   sdk     : min 21 / target 29
-  score   : 0/100 (F)   critical=1  high=4  medium=10  low=0  info=1
+  score   : 0/100 (F)   critical=1  high=4  medium=10  low=1  info=1
 
 [CRITICAL] AH001 App is debuggable
            android:debuggable=true lets anyone attach a debugger and read process memory on a non-rooted device.
@@ -48,10 +48,12 @@ $ python3 examples/make_sketchy_apk.py && apkhawk sketchy.apk
 APKHawk scan: sketchy.apk
   package : com.example.quicktorch  version 3.2.1_fix2 (214)
   sdk     : min 21 / target 35
-  score   : 0/100 (F)   critical=1  high=6  medium=9  low=0  info=1
+  score   : 0/100 (F)   critical=1  high=6  medium=11  low=1  info=1
 
 [HIGH    ] AH113 Native library not 16 KB page-size aligned: libtorch.so
 [HIGH    ] AH114 Stored native library not 16 KB aligned in the APK: libtorch.so
+[MEDIUM  ] AH116 Native library with executable stack / W+X mapping: libtorch.so
+[MEDIUM  ] AH117 Native library without RELRO: libtorch.so
 ... plus the whole manifest pile from before ...
 ```
 
@@ -77,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-57 rules. ids AH001 to AH115. every finding got severity, evidence,
+61 rules. ids AH001 to AH118. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -112,6 +114,12 @@ inside) also sniffed.
   permission guarding. launcher activity not flagged, it's exported
   by design. protected broadcasts like BOOT_COMPLETED also not
   flagged, only system can send those
+- deep links AH033: browsable https filter with no autoVerify is
+  medium, any app can claim your host and race you for the link.
+  http + autoVerify still flagged, app links don't verify over
+  http. custom scheme (quicktorch://) is low, same hijack, smaller
+  blast radius. per-filter pairing, VIEW in one filter and
+  BROWSABLE in another don't combine into a fake deep link
 - permissions: install packages, overlay, accessibility/device
   admin/notification listener services, dangerous permission
   pile-up, combos like READ_SMS + INTERNET
@@ -147,11 +155,22 @@ inside) also sniffed.
   is high, older is medium, play requirement bite at 35. json
   metadata page_size_16k say checked/skipped/ready, ready only
   true when every 64-bit lib really checked and passed
+- native hardening AH116-AH118, same phdrs, 32-bit libs included
+  (exec stack don't care about bitness): executable PT_GNU_STACK
+  or no GNU_STACK at all, W+X PT_LOAD (that one high), no
+  PT_GNU_RELRO so GOT stay writable, e_type not ET_DYN so no
+  ASLR for that lib. json metadata native_hardening list which
+  lib tripped what. canary/FORTIFY/full-vs-partial RELRO need
+  dynamic symbols, not claimed
 - old minSdk/targetSdk and legacy behavior they keep alive
 - if scan hit decompression budget, that's AH080 finding. partial
   scan never pretend it's clean
 
-ipa checks AH100-AH112:
+ipa checks AH100-AH112, and app extensions get checked too now:
+every PlugIns/*.appex (and the Watch app) run same plist rules,
+plus own _CodeSignature and Mach-O PIE. extension with ATS off
+used to sail through, main app clean or not. finding title say
+which extension. broken extension plist is AH080, not dead scan:
 
 - ATS: NSAllowsArbitraryLoads, web-content/media/local-networking
   variants, per-domain http exceptions, weak TLS floor / no forward
@@ -270,14 +289,19 @@ for finding in result.findings:
 - endpoint extraction also regex. runtime-built url won't show
 - signing check is presence check. don't verify signature. use
   `apksigner verify` / `codesign --verify` for that
-- 16 KB check is headers only. p_align + zip offset, that's it.
-  don't load the .so, don't check RELRO segment, don't see code
-  that assume 4 KB page at runtime (mmap length, mprotect...).
-  .so inside nested zip/jar not checked. ready=true mean headers
-  line up, not guarantee app actually run on 16 KB device
-- ipa: main app Info.plist only. app extension (.appex) plists not
-  checked yet, frameworks listed in json metadata but not scanned
-  one by one. mach-o check is header flags only, no disassembly,
+- native check is headers only. p_align + zip offset + phdr
+  flags, that's it. don't load the .so, don't see code that
+  assume 4 KB page at runtime (mmap length, mprotect...), no
+  canary/FORTIFY/full-vs-partial RELRO (dynamic symbols, not
+  read). .so inside nested zip/jar not checked. ready=true mean
+  headers line up, not guarantee app actually run on 16 KB device
+- deep link: autoVerify taken at face value. offline tool can't
+  fetch assetlinks.json and check it actually verify. declared
+  verified and really verified are different things
+- ipa: main app + .appex + Watch app plists checked. frameworks
+  listed in json metadata but not scanned one by one (their
+  Info.plist ATS don't even apply, host app rules win).
+  mach-o check is header flags only, no disassembly,
   encrypted app store binary strings stay encrypted so secret grep
   see less there. that's real limit, not bug i hide
 - split apk: point at base apk. .aab rejected, extract base with
@@ -296,9 +320,10 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-290 tests. they build own binary AXML, real dex fixture, fake
-ipa (plist + mach-o header) and synthetic ELF .so (good, bad and
-malformed) in temp dir, no sample binary needed.
+312 tests. they build own binary AXML, real dex fixture, fake
+ipa (plist + mach-o header, .appex included) and synthetic ELF
+.so (good, bad, exec-stack, malformed) in temp dir, no sample
+binary needed.
 
 false positive? open issue with manifest bit that triggered it.
 that help most.

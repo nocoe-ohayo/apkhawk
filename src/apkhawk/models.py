@@ -60,6 +60,12 @@ class Component:
     # <data android:scheme=...> values from intent-filters; a LAUNCHER
     # activity that also answers deep links is not just a launcher.
     data_schemes: list[str] = field(default_factory=list)
+    # Per-filter view: {actions, categories, schemes, hosts,
+    # auto_verify}. The flat lists above mix filters together, and
+    # deep-link checks need to know which VIEW/BROWSABLE/scheme/host
+    # actually shared one <intent-filter> (and whether THAT filter
+    # had autoVerify), not just that each appeared somewhere.
+    intent_filters: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def exported_attr(self) -> bool | None:

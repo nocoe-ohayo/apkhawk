@@ -118,6 +118,14 @@ def _component_state(c) -> dict[str, Any]:
         "actions": sorted(c.actions),
         "categories": sorted(c.categories),
         "data_schemes": sorted(c.data_schemes),
+        # deep-link surface: losing autoVerify between builds is a
+        # change worth seeing in the diff, not just in findings
+        "intent_filters": sorted(
+            ({"schemes": sorted(f["schemes"]),
+              "hosts": sorted(f["hosts"]),
+              "auto_verify": f["auto_verify"]}
+             for f in c.intent_filters if f["schemes"]),
+            key=lambda f: json.dumps(f, sort_keys=True)),
     }
 
 
