@@ -32,6 +32,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from .axml import AxmlError, parse_xml_bytes
 from .checks import run_manifest_checks
 from .dex import DexError, dex_findings, parse_dex
+from .elf import PAGE_16K, ElfError, ElfInfo, read_ehdr, read_loads
 from .manifest import manifest_from_tree
 from .models import Component, Finding, Manifest, ScanResult, as_bool
 
@@ -982,6 +983,10 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
             archive, infos, endpoints=collector,
             reference=nsc_reference))
         result.findings.extend(_signing_findings(result.metadata["signing"]))
+        native_findings, native_meta = _native_findings(
+            path, archive, infos, manifest)
+        result.findings.extend(native_findings)
+        result.metadata["page_size_16k"] = native_meta
         if scan_dex:
             dex_api_findings, dex_meta = _dex_api_findings(archive, infos)
             result.findings.extend(dex_api_findings)
@@ -1012,6 +1017,221 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
             result.sdk_source = source
     _sort(result)
     return result
+
+
+# ---- native libs: 16 KB page size (AH113-AH115) ---------------------
+# Android 15+ devices can run 16 KB pages. A 64-bit .so built for
+# 4 KB pages can't be mmap'd in place there, and Play requires
+# 16 KB alignment from apps targeting API 35+. Two things have to
+# line up: the ELF PT_LOAD p_align inside the .so (AH113), and —
+# when the .so is stored uncompressed and loaded straight out of
+# the APK — its data offset in the zip (AH114). 32-bit libs are
+# exempt (16 KB devices are 64-bit only) and skipped, counted in
+# metadata. A .so that won't parse is AH115 info, not silence:
+# "not checked" must not read as "ready". Headers only, the .so
+# body is never decompressed for this.
+_MAX_NATIVE_LIBS = 2048
+
+
+def _read_upto(fh, count: int) -> bytes:
+    out = bytearray()
+    while len(out) < count:
+        chunk = fh.read(count - len(out))
+        if not chunk:
+            break
+        out += chunk
+    return bytes(out)
+
+
+def _entry_elf(archive: zipfile.ZipFile,
+               info: zipfile.ZipInfo) -> ElfInfo:
+    """ELF header + PT_LOADs for one zip entry, streaming only the
+    header and phdr table (a .so can be 100 MB; its phdrs are in
+    the first kilobyte)."""
+    with archive.open(info) as fh:
+        head = _read_upto(fh, 64)
+        ehdr = read_ehdr(head, info.file_size)
+        if ehdr.table_end > len(head):
+            head += _read_upto(fh, ehdr.table_end - len(head))
+    return ElfInfo(ehdr.bits, ehdr.endian, ehdr.machine,
+                   read_loads(head, ehdr))
+
+
+def _zip_data_offset(fh, info: zipfile.ZipInfo) -> int | None:
+    """Where a stored entry's data actually starts. The local
+    header is the truth here — zipalign pads via a local extra
+    field that the central directory doesn't mirror, so computing
+    from central-directory lengths would flag aligned libs."""
+    fh.seek(info.header_offset)
+    local = fh.read(30)
+    if len(local) < 30 or local[:4] != b"PK\x03\x04":
+        return None
+    name_len, extra_len = struct.unpack_from("<HH", local, 26)
+    return info.header_offset + 30 + name_len + extra_len
+
+
+def _native_findings(path: Path, archive: zipfile.ZipFile,
+                     infos: list[zipfile.ZipInfo],
+                     manifest) -> tuple[list[Finding], dict]:
+    findings: list[Finding] = []
+    checked = skipped_32 = unreadable = stored_checked = 0
+    stored_skipped_extract = 0
+    bad = unknown = False
+    # Play's requirement bites at targetSdk 35; below that it's
+    # still a device-compat problem, just not a store rejection.
+    severity = "high" if (manifest.target_sdk or 0) >= 35 else "medium"
+    # extractNativeLibs=true: libs are extracted at install and
+    # mmap'd from disk, so the zip offset doesn't matter. (AH007
+    # already notes the flag itself.)
+    extract = as_bool(manifest.application.get("extractNativeLibs")) is True
+
+    libs = [i for i in infos
+            if not i.is_dir() and i.filename.lower().endswith(".so")]
+    if len(libs) > _MAX_NATIVE_LIBS:
+        unknown = True
+        findings.append(Finding(
+            "AH080", "medium",
+            "Scan incomplete: too many native libraries",
+            f"APK has {len(libs)} .so entries; only the first "
+            f"{_MAX_NATIVE_LIBS} were alignment-checked.",
+            f"{len(libs)} .so entries",
+            "Inspect the remaining libraries separately."))
+        libs = libs[:_MAX_NATIVE_LIBS]
+
+    raw = None
+    try:
+        for info in libs:
+            name = _safe_name(info.filename)
+            base = name.rsplit("/", 1)[-1]
+            try:
+                elf = _entry_elf(archive, info)
+            except ElfError as exc:
+                unreadable += 1
+                unknown = True
+                findings.append(Finding(
+                    "AH115", "info",
+                    f"Native library not checked for 16 KB alignment: {base}",
+                    f"{name} could not be alignment-checked ({exc}), "
+                    "so AH113/AH114 say nothing about it. Not checked "
+                    "is not the same as ready.",
+                    name,
+                    "Make sure it's a real ELF shared library, then rescan."))
+                continue
+            except _ZIP_ERRORS:
+                unreadable += 1
+                unknown = True
+                findings.append(Finding(
+                    "AH115", "info",
+                    f"Native library not checked for 16 KB alignment: {base}",
+                    f"{name} could not be read from the zip, so its "
+                    "16 KB alignment went unchecked.",
+                    name,
+                    "Rebuild the APK and rescan."))
+                continue
+            if elf.bits == 32:
+                # 16 KB page devices are 64-bit only; the
+                # requirement simply doesn't apply to 32-bit libs.
+                skipped_32 += 1
+                continue
+            if not elf.loads:
+                unreadable += 1
+                unknown = True
+                findings.append(Finding(
+                    "AH115", "info",
+                    f"Native library not checked for 16 KB alignment: {base}",
+                    f"{name} is a 64-bit ELF with no PT_LOAD segments, "
+                    "so there is nothing to alignment-check. A real "
+                    "shared library has loadable segments; a relocatable "
+                    "object or a stub looks like this.",
+                    name,
+                    "Make sure it's a real ELF shared library, then rescan."))
+                continue
+            checked += 1
+            bad_loads = [s for s in elf.loads if not s.page_16k_ok]
+            if bad_loads:
+                bad = True
+                worst = min(s.align for s in bad_loads)
+                shown = "; ".join(
+                    f"PT_LOAD p_align={s.align} p_offset={s.offset} "
+                    f"p_vaddr={s.vaddr:#x}" for s in bad_loads[:3])
+                if worst < PAGE_16K:
+                    detail = (
+                        f"{name} is a 64-bit library with PT_LOAD "
+                        f"alignment {worst}, not {PAGE_16K}. On 16 KB "
+                        "page-size devices (Android 15+) the loader "
+                        "can't mmap it in place; some devices fall back "
+                        "to a slower compat path, and Play requires "
+                        "16 KB alignment for apps targeting API 35+.")
+                else:
+                    detail = (
+                        f"{name} has PT_LOAD p_align >= {PAGE_16K} on "
+                        "paper, but a segment's offset/vaddr are not "
+                        "16 KB congruent (or the alignment is not a "
+                        "power of two), so the loader still can't mmap "
+                        "it in place on 16 KB page-size devices.")
+                findings.append(Finding(
+                    "AH113", severity,
+                    f"Native library not 16 KB page-size aligned: {base}",
+                    detail,
+                    f"{name} {shown}"
+                    + (f" (+{len(bad_loads) - 3} more)"
+                       if len(bad_loads) > 3 else ""),
+                    "Rebuild with a recent NDK (or link with "
+                    "-Wl,-z,max-page-size=16384) and update any SDK "
+                    "that ships this .so."))
+            if info.compress_type == zipfile.ZIP_STORED:
+                if extract:
+                    stored_skipped_extract += 1
+                    continue
+                stored_checked += 1
+                if raw is None:
+                    raw = open(path, "rb")
+                offset = _zip_data_offset(raw, info)
+                if offset is None:
+                    unknown = True
+                    findings.append(Finding(
+                        "AH115", "info",
+                        "Native library not checked for 16 KB alignment: "
+                        f"{base}",
+                        f"{name} is stored uncompressed but its local "
+                        "zip header could not be read, so its data "
+                        "offset alignment went unchecked.",
+                        f"{name} (local zip header unreadable)",
+                        "Rebuild the APK and rescan."))
+                elif offset % PAGE_16K:
+                    bad = True
+                    findings.append(Finding(
+                        "AH114", severity,
+                        "Stored native library not 16 KB aligned in "
+                        f"the APK: {base}",
+                        f"{name} is stored uncompressed and loaded "
+                        "straight out of the APK (extractNativeLibs "
+                        f"off), but its data starts at zip offset "
+                        f"{offset}, not a multiple of {PAGE_16K}. On "
+                        "16 KB page-size devices that mmap can't land "
+                        "on a page boundary.",
+                        f"{name} zip data offset={offset} "
+                        f"(offset % {PAGE_16K} = {offset % PAGE_16K})",
+                        "Rebuild with a recent AGP or run "
+                        "zipalign -P 16. Compressing the library also "
+                        "sidesteps it."))
+    finally:
+        if raw is not None:
+            raw.close()
+
+    meta = {
+        "checked_64bit": checked,
+        "skipped_32bit": skipped_32,
+        "unreadable": unreadable,
+        "stored_offset_checked": stored_checked,
+        "stored_skipped_extract_native_libs": stored_skipped_extract,
+        # True only when every 64-bit lib was actually checked and
+        # passed. None = nothing to check (no 64-bit libs) or some
+        # lib couldn't be read, so readiness is unknown, not yes.
+        "ready": False if bad else (None if unknown or checked == 0
+                                     else True),
+    }
+    return _dedupe_findings(findings), meta
 
 
 # ---- IPA (iOS) ------------------------------------------------------

@@ -38,6 +38,21 @@ APKHawk scan: sketchy.ipa
 ... aws key in the binary, expired dev profile, file sharing on ...
 ```
 
+same app as actual apk. somebody bump targetSdk to 35, .so still
+2023 build. 16 KB page size say no:
+
+```
+$ python3 examples/make_sketchy_apk.py && apkhawk sketchy.apk
+APKHawk scan: sketchy.apk
+  package : com.example.quicktorch  version 3.2.1_fix2 (214)
+  sdk     : min 21 / target 35
+  score   : 0/100 (F)   critical=1  high=6  medium=9  low=0  info=1
+
+[HIGH    ] AH113 Native library not 16 KB page-size aligned: libtorch.so
+[HIGH    ] AH114 Stored native library not 16 KB aligned in the APK: libtorch.so
+... plus the whole manifest pile from before ...
+```
+
 # apkhawk
 
 quick look at an apk or ipa. what's obviously wrong with it.
@@ -51,32 +66,35 @@ and five minutes bro. so this thing exists.
 
 it parse binary AndroidManifest.xml itself. real AXML, not apktool
 output. also check signing block. grep dex/assets for keys people
-forgot inside. and parse dex id tables, see which dangerous api the
-code reference.
+forgot inside. parse dex id tables, see which dangerous api the
+code reference. and parse ELF program headers of every .so, check
+16 KB page size alignment, because that one bite at upload time.
 
 ipa side same idea: parse Info.plist (binary one too, plistlib is
 stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-54 rules. ids AH001 to AH112. every finding got severity, evidence,
+57 rules. ids AH001 to AH115. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
 ## install
 
 ```bash
-git clone https://github.com/nocoe-ohayo/apkhawk
-cd apkhawk
-pip install .
+pip install apkhawk
 apkhawk app.apk
 apkhawk app.ipa
 ```
 
-not on PyPI yet, so bare `pip install apkhawk` won't get you this.
-0.6.0 wheel builds and installs clean, upload is waiting on my
-pypi token, steps in docs/publishing.md. in CI use
-`pip install git+https://github.com/nocoe-ohayo/apkhawk.git`.
+it's on PyPI now. repo version can be ahead of pypi one between
+releases, if you want exact this code:
+
+```bash
+git clone https://github.com/nocoe-ohayo/apkhawk
+cd apkhawk
+pip install .
+```
 
 no install also ok: `PYTHONPATH=src python3 -m apkhawk app.apk`
 
@@ -115,6 +133,18 @@ inside) also sniffed.
   assets payload included. owner+name match, and subclass owner
   resolve through class hierarchy, so MyWebView bridge still count.
   a string that just say "exec" don't fire
+- 16 KB page size AH113-AH115: every .so in the apk, parse ELF
+  program headers myself, 32/64-bit LE/BE. 64-bit PT_LOAD p_align
+  under 16384 is AH113. stored uncompressed .so also need data
+  offset 16 KB aligned inside zip, that's AH114, read from local
+  zip header so zipalign padding count right. extractNativeLibs=true
+  skip offset part, libs extracted at install anyway. 32-bit lib
+  skipped on purpose, 16 KB devices are 64-bit only, requirement
+  don't apply to them. bitness from ELF header, not folder name.
+  .so that don't parse is AH115 info, not silence. targetSdk 35+
+  is high, older is medium, play requirement bite at 35. json
+  metadata page_size_16k say checked/skipped/ready, ready only
+  true when every 64-bit lib really checked and passed
 - old minSdk/targetSdk and legacy behavior they keep alive
 - if scan hit decompression budget, that's AH080 finding. partial
   scan never pretend it's clean
@@ -238,6 +268,11 @@ for finding in result.findings:
 - endpoint extraction also regex. runtime-built url won't show
 - signing check is presence check. don't verify signature. use
   `apksigner verify` / `codesign --verify` for that
+- 16 KB check is headers only. p_align + zip offset, that's it.
+  don't load the .so, don't check RELRO segment, don't see code
+  that assume 4 KB page at runtime (mmap length, mprotect...).
+  .so inside nested zip/jar not checked. ready=true mean headers
+  line up, not guarantee app actually run on 16 KB device
 - ipa: main app Info.plist only. app extension (.appex) plists not
   checked yet, frameworks listed in json metadata but not scanned
   one by one. mach-o check is header flags only, no disassembly,
@@ -259,8 +294,9 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-268 tests. they build own binary AXML, real dex fixture and fake
-ipa (plist + mach-o header) in temp dir, no sample binary needed.
+290 tests. they build own binary AXML, real dex fixture, fake
+ipa (plist + mach-o header) and synthetic ELF .so (good, bad and
+malformed) in temp dir, no sample binary needed.
 
 false positive? open issue with manifest bit that triggered it.
 that help most.
