@@ -559,6 +559,29 @@ authority。su 字符串 hook exec 的门，只记 su 形状的
 你的 frida-server，apkhawk 从不碰设备。只有 android，
 ipa 会被拒。
 
+已经有 logcat 抓包了？对回去：
+
+```bash
+adb logcat --pid=$(adb shell pidof com.example.app) > capture.log
+apkhawk logcat app.apk capture.log
+apkhawk logcat app.apk capture.log --format json
+```
+
+分三堆。observed：静态 finding + 抓包里有运行时信号。
+runtime-only：有信号、没静态 finding，反射/native/加固
+代码就长这样，或者抓包不是按 app 抓的、混进了别的进程。
+static-only：有 finding、没信号，死代码，或者你就是没点
+那个按钮。一份抓包里没有，证明不了什么。manifest/签名/
+native 的 finding logcat 两边都看不见，单独列，不叫
+static-only。
+
+信号是具体形状，Runtime.exec / DexClassLoader / 平台的
+明文被拦消息，那种。一行写着 "executing task" 不算。
+上面 frida hook 打的行算数最硬，直接对回它的规则。
+报告里的示例行会脱敏，token/password/bearer/jwt 形状
+都剥掉。抓包里混了二进制垃圾也能解析，一个坏字节不
+杀整份报告。
+
 ## 它不做什么
 
 - dex 检查是引用级别。它知道 dex 引用了 Runtime.exec。
@@ -611,7 +634,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-785 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+804 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 resources.arsc 表、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，

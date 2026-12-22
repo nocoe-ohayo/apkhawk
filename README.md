@@ -608,6 +608,30 @@ fire prove nothing, call may be dead code or behind
 reflection/native. your device, your frida-server, apkhawk
 never talk to device. android only, ipa get refused.
 
+already got a logcat capture? map it back:
+
+```bash
+adb logcat --pid=$(adb shell pidof com.example.app) > capture.log
+apkhawk logcat app.apk capture.log
+apkhawk logcat app.apk capture.log --format json
+```
+
+three piles. observed: static finding + runtime signal in
+capture. runtime-only: signal, no static finding, that how
+reflection/native/packed code look, or another process if
+capture wasn't per-app. static-only: finding, no signal,
+dead code or you just didn't tap that button. absence in one
+capture prove nothing. manifest/signing/native finding logcat
+can't see either way, listed separate, not called static-only.
+
+signal is specific shape, Runtime.exec / DexClassLoader /
+cleartext-blocked platform message, that kind. line saying
+"executing task" don't count. frida hook line from above
+count double, it map straight back to its rule. example line
+in report redacted, token/password/bearer/jwt shape stripped.
+capture with binary junk in it still parse, bad byte don't
+kill whole report.
+
 ## what it don't do
 
 - dex check is reference level. it know dex refers to Runtime.exec.
@@ -664,7 +688,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-785 tests. they build own binary AXML (nsc/backup/fileprovider config
+804 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), resources.arsc table, real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

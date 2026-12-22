@@ -8,6 +8,15 @@ call ever runs. Two bridges, both offline, both honest about it:
   extra unless ``--all``). You run it on your own device/emulator
   with your own frida-server. apkhawk never talks to a device.
 
+- ``parse_logcat`` / ``correlate_logcat``: read a logcat capture
+  you took (``adb logcat --pid=...``), map runtime signals back
+  to rule ids, and split the result three ways: observed (static
+  finding + runtime signal), static-only (finding, no signal in
+  this capture — dead code, or just not exercised), runtime-only
+  (signal, no static finding — reflection/native/packed code
+  looks exactly like that). Manifest findings that logcat can't
+  see either way are listed separately, not called static-only.
+
 Not verified on a real device by the test suite. The generated JS
 is syntax-checked with node when node is around, and the target
 selection / escaping is unit-tested, but "hook fired on a phone"
@@ -574,3 +583,328 @@ def frida_script(result: ScanResult, *, include_all: bool = False,
             .replace("__FULL_ARGS__", "true" if full_args else "false")
             .replace("__TARGETS__", targets_js))
     return "\n".join(lines) + body.lstrip("\n")
+
+
+# ------------------------------------------------------------------
+# Logcat correlation.
+#
+# A signal is a line shape, not a vibe. Every pattern names the
+# API / platform message it keys on, because "line contains exec"
+# would fire on "executing task" in every app ever. Our own frida
+# output ("[apkhawk] AH090 java.lang.Runtime.exec(...)") is the
+# strongest signal and maps straight back to its rule.
+#
+# What this can't do: prove a call came from this app if the
+# capture mixes processes. Capture per-app (adb logcat --pid=)
+# or the runtime-only list is just "somebody on this phone did
+# it". README says so, report header says so.
+# ------------------------------------------------------------------
+
+_MAX_LOGCAT_LINES = 500_000
+_MAX_EXAMPLES = 5
+_EXAMPLE_CHARS = 240
+
+# (rule_id, pattern, label). Order matters only for label choice
+# when two patterns of the same rule match one line.
+_LOGCAT_SIGNALS: list[tuple[str, re.Pattern, str]] = []
+
+
+def _sig(rule: str, pattern: str, label: str) -> None:
+    _LOGCAT_SIGNALS.append((rule, re.compile(pattern), label))
+
+
+_sig("AH001", r"Waiting for debugger|JDWP|jdwp", "debugger attach")
+_sig("AH004",
+     r"[Cc]leartext (?:HTTP )?traffic .*not permitted|"
+     r"CLEARTEXT communication .*not permitted",
+     "cleartext blocked by platform")
+_sig("AH090", r"java\.lang\.Runtime\.exec|Runtime\.exec\(|"
+              r"java\.lang\.ProcessBuilder|ProcessBuilder\.start",
+     "command execution")
+_sig("AH091", r"DexClassLoader|InMemoryDexClassLoader|"
+              r"dalvik\.system\.DexFile|\bloadDex\b",
+     "dynamic code loading")
+_sig("AH092", r"addJavascriptInterface|"
+              r"setAllowUniversalAccessFromFileURLs|"
+              r"setAllowFileAccessFromFileURLs",
+     "webview bridge / file access")
+_sig("AH093",
+     r"(?:Cipher|MessageDigest|Mac|SecretKeyFactory|KeyGenerator)"
+     r"\.getInstance\([^)]*(?:DES|RC4|ECB|MD5|SHA-?1|HmacMD5)",
+     "weak crypto requested")
+_sig("AH094",
+     r"SslErrorHandler\.proceed|onReceivedSslError|"
+     r"SSLHandshakeException|CertificateException|"
+     r"CertPathValidatorException|HostnameVerifier|"
+     r"Trust anchor for certification path not found",
+     "tls verification event")
+_sig("AH095", r"\bgetDeviceId\b|\bgetImei\b|\bgetMeid\b|"
+              r"\bgetSubscriberId\b|\bgetSimSerialNumber\b|"
+              r"\bgetLine1Number\b|\bgetIccId\b",
+     "device identifier read")
+_sig("AH096", r"ObjectInputStream\.readObject|\breadObject\(\)|"
+              r"InvalidClassException",
+     "java deserialization")
+_sig("AH097", r"setWebContentsDebuggingEnabled|"
+              r"webview_devtools_remote|DevTools listening",
+     "webview debugging")
+_sig("AH098", r"MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE|"
+              r"getExternalStorageDirectory|"
+              r"getExternalStoragePublicDirectory",
+     "world/public storage")
+_sig("AH099", r"sendTextMessage|sendMultipartTextMessage|"
+              r"sendDataMessage|SmsManager",
+     "sms sending")
+_sig("AH119", r"FLAG_MUTABLE|PendingIntent mutability",
+     "mutable pendingintent")
+_sig("AH124", r"DevicePolicyManager|\bwipeData\b|\blockNow\b",
+     "device admin action")
+_sig("AH125", r"PackageInstaller|installPackage",
+     "package install")
+_sig("AH131", r"getPrimaryClip|ClipboardManager|"
+              r"[Dd]enying clipboard access",
+     "clipboard access")
+_sig("AH132", r"MediaProjection|createVirtualDisplay|"
+              r"takeScreenshot",
+     "screen capture")
+_sig("AH133",
+     r"content://(?:sms|mms|mms-sms|call_log|contacts|calendar|"
+     r"com\.android\.contacts|com\.android\.calendar|"
+     r"com\.android\.browser)(?:/|\b)",
+     "sensitive provider uri")
+_sig("AH134", r"queryUsageStats|queryEvents|"
+              r"getActiveNotifications|UsageStatsManager",
+     "usage/notification reading")
+_sig("AH144", r"requestLocationUpdates|requestSingleUpdate|"
+              r"FusedLocationProviderClient",
+     "location updates")
+_sig("AH145", r"performGlobalAction|dispatchGesture",
+     "accessibility input injection")
+_sig("AH146", r"TYPE_APPLICATION_OVERLAY|TYPE_SYSTEM_ALERT|"
+              r"overlay window|WindowManager.*addView",
+     "overlay window")
+_sig("AH147", r"AccountManager.*(?:getPassword|peekAuthToken|"
+              r"getAuthToken)|\bpeekAuthToken\b",
+     "account credential read")
+_sig("AH152", r"getAdvertisingIdInfo|getAppSetIdInfo|"
+              r"ANDROID_ID|getPropertyByteArray",
+     "tracking identifier")
+_sig("AH153", r"AudioRecord|startRecording|MediaRecorder\.start|"
+              r"openCamera",
+     "audio/camera capture")
+_sig("AH154", r"getInstalledPackages|getInstalledApplications",
+     "package enumeration")
+_sig("AH155", r"getScanResults|WifiManager.*startScan|"
+              r"BluetoothLeScanner",
+     "wifi/bluetooth scan")
+_sig("AH168", r"setAccessible\(true\)|Accessing hidden (?:method|"
+              r"field)|getDeclared(?:Field|Method|Constructor)",
+     "reflection access bypass")
+_sig("AH169", r"VpnService|establish.*[Vv]pn|VPN.*established",
+     "vpn tunnel")
+_sig("AH170", r"requestDismissKeyguard|disableKeyguard",
+     "keyguard dismiss")
+_sig("AH171", r"(?:PrivateKey|SecretKey).*getEncoded|"
+              r"getEncoded.*(?:PrivateKey|SecretKey)",
+     "key material export")
+_sig("AH192",
+     r"/system/(?:bin|xbin)/su\b|/sbin/su\b|"
+     r"(?:^|[\s\"'=:(])su\s+-c\b|"
+     r"(?:^|[\s\"'=:(])su:\s*(?:permission denied|not found)",
+     "su execution")
+_sig("AH193", r"getRootInActiveWindow|"
+              r"findAccessibilityNodeInfosBy(?:Text|ViewId)",
+     "accessibility screen reading")
+_sig("AH194", r"setComponentEnabledSetting|"
+              r"setApplicationEnabledSetting|deletePackage",
+     "package hide/disable")
+_sig("AH195", r"grantUriPermission", "uri permission grant")
+
+# Rules a logcat capture can plausibly confirm or leave
+# unobserved. Everything else (manifest flags, signing, native
+# headers, ipa rules) is "not runtime-checkable here", which is
+# a different statement from "static-only".
+LOGCAT_RULES = {rule for rule, _pat, _label in _LOGCAT_SIGNALS}
+
+_FRIDA_LINE = re.compile(r"\[apkhawk\]\s+(AH\d{3})\b")
+
+# threadtime: 12-23 04:00:00.123  1234  5678 D Tag: message
+# (year-prefixed variant too: 2026-12-23 04:00:00.123 ...)
+_THREADTIME = re.compile(
+    r"^(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+"
+    r"(\d+)\s+(\d+)\s+([VDIWEFA])\s+(.*?)\s*:\s?(.*)$")
+# brief: D/Tag( 1234): message
+_BRIEF = re.compile(r"^([VDIWEFA])/(.+?)\(\s*(\d+)\):\s?(.*)$")
+# print: D/Tag: message (no pid)
+_PRINT = re.compile(r"^([VDIWEFA])/(.+?):\s(.*)$")
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+# Log lines carry whatever the app felt like printing, tokens
+# included. Examples in the report get the same treatment as
+# frida args: shape kept, secret gone.
+_SECRET_SHAPES = [
+    (re.compile(r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic)\s+)"
+                r"[A-Za-z0-9._\-+/=]{8,}"), r"\1<redacted>"),
+    (re.compile(r"(?i)\b((?:api[_-]?key|access[_-]?token|token|"
+                r"password|passwd|secret|auth)\s*[:=]\s*)"
+                r"[^\s\"',;]{4,}"), r"\1<redacted>"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<redacted-aws-key>"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "<redacted-gh-token>"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"), "<redacted-sk>"),
+    (re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
+                r"\.[A-Za-z0-9_\-]{5,}\b"), "<redacted-jwt>"),
+    (re.compile(r"(https?://)[^/@\s:]+:[^/@\s]+@"), r"\1<redacted>@"),
+]
+
+
+def redact_log_line(text: str) -> str:
+    text = _ANSI.sub("", text)
+    text = _CONTROL.sub("", text)
+    for pattern, repl in _SECRET_SHAPES:
+        text = pattern.sub(repl, text)
+    return text
+
+
+@dataclass
+class LogLine:
+    number: int
+    pid: str = ""
+    level: str = ""
+    tag: str = ""
+    message: str = ""
+    parsed: bool = False
+
+
+def parse_logcat_line(number: int, raw: str) -> LogLine:
+    line = raw.rstrip("\r\n")
+    match = _THREADTIME.match(line)
+    if match:
+        pid, _tid, level, tag, message = match.groups()
+        return LogLine(number, pid, level, tag.strip(), message, True)
+    match = _BRIEF.match(line)
+    if match:
+        level, tag, pid, message = match.groups()
+        return LogLine(number, pid, level, tag.strip(), message, True)
+    match = _PRINT.match(line)
+    if match:
+        level, tag, message = match.groups()
+        return LogLine(number, "", level, tag.strip(), message, True)
+    # Unparsed lines still get scanned (stack traces, frida
+    # output pasted into the capture, "--------- beginning of
+    # main" banners). parsed=False just feeds the honesty count.
+    return LogLine(number, message=line)
+
+
+def correlate_logcat(result: ScanResult, lines) -> dict:
+    """Map a logcat capture back to this scan's findings.
+
+    ``lines`` is any iterable of strings (file object works).
+    Returns a plain dict, json-ready. Counts every matching line,
+    keeps a few redacted examples per rule."""
+    signals: dict[str, dict] = {}
+    total = parsed = 0
+    truncated = False
+    for raw in lines:
+        total += 1
+        if total > _MAX_LOGCAT_LINES:
+            truncated = True
+            break
+        entry = parse_logcat_line(total, raw)
+        if entry.parsed:
+            parsed += 1
+        text = entry.message
+        if not text.strip():
+            continue
+        matched: dict[str, str] = {}
+        frida = _FRIDA_LINE.search(text)
+        if frida:
+            matched[frida.group(1)] = "frida hook fired"
+        for rule, pattern, label in _LOGCAT_SIGNALS:
+            if rule not in matched and pattern.search(text):
+                matched[rule] = label
+        for rule, label in matched.items():
+            bucket = signals.setdefault(
+                rule, {"count": 0, "labels": [], "examples": []})
+            bucket["count"] += 1
+            if label not in bucket["labels"]:
+                bucket["labels"].append(label)
+            if len(bucket["examples"]) < _MAX_EXAMPLES:
+                example = redact_log_line(text.strip())
+                if len(example) > _EXAMPLE_CHARS:
+                    example = example[:_EXAMPLE_CHARS] + "..."
+                bucket["examples"].append({
+                    "line": entry.number,
+                    "level": entry.level,
+                    "tag": redact_log_line(entry.tag)[:64],
+                    "text": example,
+                })
+
+    fired = []
+    for finding in result.findings:
+        if finding.rule_id not in fired:
+            fired.append(finding.rule_id)
+    observed = [r for r in fired if r in signals]
+    static_only = [r for r in fired
+                   if r not in signals and r in LOGCAT_RULES]
+    not_checkable = [r for r in fired
+                     if r not in signals and r not in LOGCAT_RULES]
+    runtime_only = sorted(r for r in signals if r not in fired)
+    return {
+        "target": result.target,
+        "package": result.manifest.package,
+        "lines_total": total if not truncated else _MAX_LOGCAT_LINES,
+        "lines_parsed": parsed,
+        "truncated": truncated,
+        "observed": observed,
+        "static_only": static_only,
+        "runtime_only": runtime_only,
+        "not_runtime_checkable": not_checkable,
+        "signals": {r: signals[r] for r in sorted(signals)},
+    }
+
+
+def logcat_to_text(report: dict) -> str:
+    lines = [
+        f"APKHawk logcat: {report['target']}",
+        f"  package : {report['package'] or '(unknown)'}",
+        f"  lines   : {report['lines_total']} "
+        f"({report['lines_parsed']} parsed as logcat"
+        + (", truncated at cap" if report["truncated"] else "")
+        + ")",
+        "",
+    ]
+
+    def section(title: str, rules: list[str], note: str) -> None:
+        lines.append(f"{title} ({len(rules)}) — {note}")
+        for rule in rules:
+            bucket = report["signals"].get(rule)
+            if bucket:
+                lines.append(
+                    f"  {rule}  x{bucket['count']}  "
+                    + ", ".join(bucket["labels"]))
+                for ex in bucket["examples"]:
+                    where = f"L{ex['line']}"
+                    if ex["level"]:
+                        where += f" {ex['level']}/{ex['tag']}"
+                    lines.append(f"      {where}: {ex['text']}")
+            else:
+                lines.append(f"  {rule}")
+        lines.append("")
+
+    section("observed", report["observed"],
+            "static finding + runtime signal in this capture")
+    section("runtime-only", report["runtime_only"],
+            "signal with no static finding; reflection/native/"
+            "packed code, or another process if capture wasn't "
+            "per-app")
+    section("static-only", report["static_only"],
+            "finding, no signal here; dead code or just not "
+            "exercised — absence in one capture proves nothing")
+    if report["not_runtime_checkable"]:
+        lines.append(
+            "not runtime-checkable in logcat: "
+            + ", ".join(report["not_runtime_checkable"])
+            + " (manifest/signing/native shape, logcat can't "
+            "confirm or clear those)")
+    return "\n".join(lines).rstrip() + "\n"

@@ -11,7 +11,8 @@ from .axml import AxmlError
 from .diff import (apply_baseline, baseline_document, diff_results,
                    diff_to_json, diff_to_markdown, diff_to_text,
                    load_baseline_doc)
-from .dynamic import frida_script, select_hooks
+from .dynamic import (correlate_logcat, frida_script, logcat_to_text,
+                      select_hooks)
 from .models import SEVERITIES, SEVERITY_RANK
 from .report import to_html, to_json, to_markdown, to_sarif, to_text
 from .scanner import scan_path
@@ -45,7 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
                     "a suspicious eye. "
                     "Subcommands: `apkhawk diff OLD NEW` compares two builds, "
                     "`apkhawk frida APP.apk` writes a Frida hook script for "
-                    "the dangerous APIs the scan found.",
+                    "the dangerous APIs the scan found, "
+                    "`apkhawk logcat APP.apk CAPTURE.log` maps a logcat "
+                    "capture back to findings.",
     )
     parser.add_argument("target", help="path to an .apk / .ipa (or a plain/binary AndroidManifest.xml)")
     # type=str.lower everywhere a choice is taken: `--format SARIF`
@@ -140,6 +143,26 @@ def build_frida_parser() -> argparse.ArgumentParser:
                         help="log full argument/return strings instead "
                              "of length+head summaries (your own app, "
                              "your own log)")
+    return parser
+
+
+def build_logcat_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="apkhawk logcat",
+        description="Correlate a logcat capture with this APK's "
+                    "static findings: observed / runtime-only / "
+                    "static-only. Capture per-app "
+                    "(adb logcat --pid=...) or runtime-only may "
+                    "be some other process. Android only.",
+    )
+    parser.add_argument("target", help="path to an .apk (or manifest)")
+    parser.add_argument("capture",
+                        help="logcat capture file, or - for stdin")
+    parser.add_argument("-f", "--format", type=str.lower,
+                        choices=("text", "json"), default="text",
+                        help="report format (default: text)")
+    parser.add_argument("-o", "--output",
+                        help="write the report to this file instead of stdout")
     return parser
 
 
@@ -308,12 +331,43 @@ def _frida_main(argv: list[str]) -> int:
     return 0
 
 
+def _logcat_main(argv: list[str]) -> int:
+    args = build_logcat_parser().parse_args(argv)
+    inputs = [args.target] + ([] if args.capture == "-"
+                              else [args.capture])
+    if _refuse_overwrite(args.output, inputs):
+        return 2
+    try:
+        result = scan_path(args.target)
+        if result.metadata.get("kind") == "ipa":
+            print("apkhawk: logcat correlation is Android only; "
+                  "that target is an ipa", file=sys.stderr)
+            return 2
+        if args.capture == "-":
+            report = correlate_logcat(result, sys.stdin)
+        else:
+            # errors="replace": a capture with binary junk in it
+            # is still a capture, don't die on one bad byte.
+            with open(args.capture, encoding="utf-8",
+                      errors="replace") as fh:
+                report = correlate_logcat(result, fh)
+    except _SCAN_ERRORS as exc:
+        print(f"apkhawk: {exc}", file=sys.stderr)
+        return 2
+    text = (json.dumps(report, indent=2, ensure_ascii=False)
+            if args.format == "json" else logcat_to_text(report))
+    failure = _emit(text, args.output)
+    return failure if failure is not None else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "diff":
         return _diff_main(argv[1:])
     if argv and argv[0] == "frida":
         return _frida_main(argv[1:])
+    if argv and argv[0] == "logcat":
+        return _logcat_main(argv[1:])
     if argv and argv[0] == "scan":
         argv = argv[1:]
     return _scan_main(argv)
