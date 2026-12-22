@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-105 条规则。id 从 AH001 到 AH143。每条 finding 有严重程度、
+109 条规则。id 从 AH001 到 AH147。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -234,6 +234,15 @@ pip install .
   UsageStatsManager queryUsageStats/queryEvents 和
   NotificationListenerService.getActiveNotifications medium，
   发通知没事
+  dex 再挖 AH144-AH147：定位 AH144 requestLocationUpdates
+  medium（LocationManager + fused client），一次性
+  last-known/current low，普通 plumbing 没事。无障碍注入
+  AH145 performGlobalAction / dispatchGesture / 节点
+  performAction medium，读树没事。悬浮窗 AH146
+  WindowManager.addView + overlay LayoutParams 类型同 dex
+  medium，单半边 low，ViewGroup.addView 不是它。账号凭据
+  AH147 getPassword/peekAuthToken/getAuthToken medium，
+  枚举账号 low，同名别的 owner 没事
   它解析每个 .dex 的 string_ids/type_ids/field_ids/method_ids，
   assets 里的载荷也算。owner+name 匹配，子类 owner 通过
   类层次解析，所以 MyWebView 的 bridge 也算。
@@ -434,7 +443,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-547 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+568 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
 不需要样本二进制。

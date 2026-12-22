@@ -1,5 +1,5 @@
 """DEX API-reference scanning (AH090-AH099, AH119, AH124-AH125,
-AH131-AH134).
+AH131-AH134, AH144-AH147).
 
 This parses the dex id tables — string_ids, type_ids, field_ids,
 method_ids, plus class_defs for implemented interfaces — and matches
@@ -96,12 +96,24 @@ _RELEVANT_METHOD_NAMES = {
     # AH133 pairing: ContentResolver verbs next to a sensitive
     # content:// string in the same dex.
     "query", "insert", "update", "delete",
+    # AH144-AH147 location / accessibility injection / overlay
+    # window / account credentials. "addView" and "performAction"
+    # are everywhere; owner decides, as usual.
+    "requestLocationUpdates", "requestSingleUpdate",
+    "getLastKnownLocation", "getLastLocation", "getCurrentLocation",
+    "performGlobalAction", "dispatchGesture", "performAction",
+    "addView",
+    "getPassword", "peekAuthToken", "getAuthToken",
+    "getAccounts", "getAccountsByType",
+    "getAccountsByTypeAndFeatures",
 }
 _RELEVANT_FIELD_NAMES = {
     "ALLOW_ALL_HOSTNAME_VERIFIER",
     "MIXED_CONTENT_ALWAYS_ALLOW",
     "MODE_WORLD_READABLE", "MODE_WORLD_WRITEABLE",
     "FLAG_MUTABLE",
+    # AH146 overlay window types (WindowManager.LayoutParams).
+    "TYPE_APPLICATION_OVERLAY", "TYPE_SYSTEM_ALERT", "TYPE_PHONE",
 }
 
 
@@ -595,6 +607,55 @@ _SURVEILLANCE_APIS = {
      "queryAndAggregateUsageStats"): "medium",
     ("Landroid/service/notification/NotificationListenerService;",
      "getActiveNotifications"): "medium",
+}
+
+# Location. Subscribing to updates is the tracking shape
+# (medium); a one-shot last-known/current fix is low — weather
+# widgets do that. The runtime permission still gates both, and
+# getProviders/removeUpdates-style plumbing stays out.
+_LOCATION_APIS = {
+    ("Landroid/location/LocationManager;",
+     "requestLocationUpdates"): "medium",
+    ("Landroid/location/LocationManager;",
+     "requestSingleUpdate"): "medium",
+    ("Lcom/google/android/gms/location/FusedLocationProviderClient;",
+     "requestLocationUpdates"): "medium",
+    ("Landroid/location/LocationManager;",
+     "getLastKnownLocation"): "low",
+    ("Landroid/location/LocationManager;",
+     "getCurrentLocation"): "low",
+    ("Lcom/google/android/gms/location/FusedLocationProviderClient;",
+     "getLastLocation"): "low",
+    ("Lcom/google/android/gms/location/FusedLocationProviderClient;",
+     "getCurrentLocation"): "low",
+}
+# Accessibility injection, as opposed to reading: global actions
+# (back/home/recents), dispatched gestures and node performAction
+# clicks are the code driving other apps' UI. Reading the tree
+# (getRootInActiveWindow, findFocus) is not graded here — AH020
+# already grades declaring the service at all.
+_ACCESSIBILITY_ACTION_APIS = {
+    ("Landroid/accessibilityservice/AccessibilityService;",
+     "performGlobalAction"): "medium",
+    ("Landroid/accessibilityservice/AccessibilityService;",
+     "dispatchGesture"): "medium",
+    ("Landroid/view/accessibility/AccessibilityNodeInfo;",
+     "performAction"): "medium",
+}
+# Account credentials. getPassword/peekAuthToken hand back the
+# stored secret itself; getAuthToken mints a token for an
+# account. Enumerating accounts is the softer version. All of
+# it needs the account type's cooperation / permissions, which
+# is why this is medium, not high.
+_ACCOUNT_APIS = {
+    ("Landroid/accounts/AccountManager;", "getPassword"): "medium",
+    ("Landroid/accounts/AccountManager;", "peekAuthToken"): "medium",
+    ("Landroid/accounts/AccountManager;", "getAuthToken"): "medium",
+    ("Landroid/accounts/AccountManager;", "getAccounts"): "low",
+    ("Landroid/accounts/AccountManager;",
+     "getAccountsByType"): "low",
+    ("Landroid/accounts/AccountManager;",
+     "getAccountsByTypeAndFeatures"): "low",
 }
 
 # Public shared storage: anything written there is readable by
@@ -1278,6 +1339,107 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
         "the user turned on, keep it on-device where possible, "
         "and say so in the privacy policy.",
         _SURVEILLANCE_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    finding = _method_rule(
+        "AH144", "Location tracking APIs referenced in dex",
+        "The dex references location APIs. Subscribing to "
+        "requestLocationUpdates is the tracking shape — a stream "
+        "of fixes, background included if the permission allows; "
+        "a one-shot last-known/current fix is the softer version. "
+        "Navigation and weather have a reason; an SDK quietly "
+        "collecting where the user goes is the other story. "
+        "Reference-level: it doesn't show the update interval, "
+        "the accuracy, or whether updates ever stop.",
+        "Request the coarsest accuracy and slowest interval the "
+        "feature needs, stop updates when it ends, and keep "
+        "background location out unless it's the product.",
+        _LOCATION_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    finding = _method_rule(
+        "AH145", "Accessibility input-injection APIs in dex",
+        "The dex references accessibility actions that drive "
+        "other apps' UI: performGlobalAction (back/home/recents), "
+        "dispatchGesture, or AccessibilityNodeInfo.performAction "
+        "clicks. AH020 grades declaring the service; this is the "
+        "code pressing buttons in apps the user didn't touch. "
+        "Automation and switch-access tools do this on purpose; "
+        "banking trojans approve their own transfers with it.",
+        "Inject input only for a feature the user explicitly "
+        "turned on, and never into banking/payment flows.",
+        _ACCESSIBILITY_ACTION_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    # AH146 overlay window. SYSTEM_ALERT_WINDOW (AH020) says the
+    # app may draw over others; WindowManager.addView with an
+    # overlay LayoutParams type in the same dex is the code
+    # doing it. Either half alone is low: addView also serves
+    # ordinary window plumbing, and the type constant alone may
+    # be a dead reference. ViewGroup.addView is a different
+    # owner and stays quiet.
+    overlay_hits, overlay_severities, overlay_notes = _Hits(), [], []
+    _OVERLAY_TYPES = {"TYPE_APPLICATION_OVERLAY", "TYPE_SYSTEM_ALERT",
+                      "TYPE_PHONE"}
+    for where, refs in per_file.items():
+        types = sorted({
+            name for owner, name in refs.fields
+            if name in _OVERLAY_TYPES and
+            "Landroid/view/WindowManager$LayoutParams;"
+            in hierarchy.chain(owner)})
+        add_view = any(
+            name == "addView" and hierarchy.resolve(
+                owner, name,
+                {("Landroid/view/WindowManager;", name): None})
+            for owner, name in refs.methods)
+        for type_name in types:
+            overlay_hits.add(
+                "android.view.WindowManager.LayoutParams."
+                + type_name, where)
+        if add_view:
+            overlay_hits.add(
+                "android.view.WindowManager.addView", where)
+        if types and add_view:
+            overlay_severities.append("medium")
+            overlay_notes.append(
+                "WindowManager.addView and overlay window type "
+                + "/".join(types)
+                + " sit in the same dex: code that puts a window "
+                "over other apps (chat heads and screen filters "
+                "do this; fake login screens do too)")
+        elif types or add_view:
+            overlay_severities.append("low")
+            overlay_notes.append(
+                "an overlay window type is referenced without "
+                "WindowManager.addView in the same dex"
+                if types else
+                "WindowManager.addView is referenced without an "
+                "overlay window type in the same dex")
+    if overlay_hits:
+        findings.append(Finding(
+            "AH146", _max_severity(overlay_severities),
+            "Overlay window APIs referenced in dex",
+            "Draw-over-other-apps surface: "
+            + "; ".join(dict.fromkeys(overlay_notes)) + ".",
+            overlay_hits.evidence(),
+            "Draw over other apps only for a feature the user "
+            "turned on; never overlay credential entry."))
+
+    finding = _method_rule(
+        "AH147", "Account credential APIs referenced in dex",
+        "The dex references AccountManager credential APIs: "
+        "getPassword / peekAuthToken read the stored secret, "
+        "getAuthToken mints a token for an account, "
+        "getAccounts(ByType) enumerates the user's accounts. "
+        "Sync adapters and authenticators do this on purpose; "
+        "an app harvesting account names for fingerprinting is "
+        "the other common story.",
+        "Touch only your own account type, and prefer a "
+        "token flow over reading stored passwords.",
+        _ACCOUNT_APIS, per_file, hierarchy)
     if finding:
         findings.append(finding)
 

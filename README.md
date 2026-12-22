@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-105 rules. ids AH001 to AH143. every finding got severity, evidence,
+109 rules. ids AH001 to AH147. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -264,6 +264,16 @@ inside) also sniffed.
   UsageStatsManager queryUsageStats/queryEvents and
   NotificationListenerService.getActiveNotifications medium,
   posting notification quiet
+  more dex shapes AH144-AH147: location AH144
+  requestLocationUpdates medium (LocationManager + fused
+  client), one-shot last-known/current low, plumbing quiet.
+  accessibility injection AH145 performGlobalAction /
+  dispatchGesture / node performAction medium, reading tree
+  quiet. overlay window AH146 WindowManager.addView + overlay
+  LayoutParams type same dex medium, either half alone low,
+  ViewGroup.addView not it. account credentials AH147
+  getPassword/peekAuthToken/getAuthToken medium, enumerate
+  accounts low, same name other owner quiet
   it parse string_ids/type_ids/field_ids/method_ids in every .dex,
   assets payload included. owner+name match, and subclass owner
   resolve through class hierarchy, so MyWebView bridge still count.
@@ -472,7 +482,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-547 tests. they build own binary AXML (nsc/backup/fileprovider config
+568 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.
