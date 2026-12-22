@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-121 条规则。id 从 AH001 到 AH159。每条 finding 有严重程度、
+125 条规则。id 从 AH001 到 AH163。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -334,6 +334,18 @@ finding 标题会写是哪个 extension。extension 的 plist
   的 profile 不比，它本来就写 extension 的包名。空的隐私
   usage description AH151 low，key 在但字符串是空的，弹窗
   显示空白理由，清单 AH107 照样列它
+- mach-o load command AH160/AH161 现在真读，不只 header：
+  MH_ALLOW_STACK_EXECUTION AH160 medium 按 slice，xcode
+  正常构建不设这个。LC_RPATH + dylib 路径 AH161 相对/
+  tmp/共享存储 medium，绝对非系统 low，@rpath 和
+  @executable_path/Frameworks 没事，extension 爬
+  ../../Frameworks 也没事，那个正常。强 entitlement
+  AH162 critical-alerts / family-controls / vpn /
+  packet-tunnel / 通配 keychain medium，正常 TEAM.bundle
+  keychain 组没事。只有带 profile 的构建看得见，app
+  store ipa 没 profile，那边没报证明不了啥。zip entry
+  穿越名 AH163 medium，apk 和 ipa 都查，../ 段 / 开头
+  斜杠 / 盘符 / ..\\ 形状，foo..bar 文件名没事
 - 外加对每个 bundle 文件同样的密钥 grep + http endpoint +
   --endpoints。GoogleService-Info.plist 的 key 降到 low，
   跟 google-services.json 一样，它本来就该发
@@ -457,7 +469,8 @@ for finding in result.findings:
 - ipa：主 app + .appex + Watch app 的 plist 都查。
   framework 在 json 元数据里列了但不逐个扫（它的
   Info.plist 里 ATS 也不生效，主 app 的规则说了算）。
-  mach-o 检查只有头标志，没反汇编，加密的 app store 二进制
+  mach-o 检查只有头标志 + load command 路径，没反汇编，
+  framework 二进制不做 mach-o 检查，加密的 app store 二进制
   字符串还是加密的，所以那儿密钥 grep 看得少。
   这是真限制，不是我藏的 bug
 - split apk：指 base apk。.aab 会拒，先用 bundletool 抠 base
@@ -475,7 +488,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-618 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+632 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
 不需要样本二进制。

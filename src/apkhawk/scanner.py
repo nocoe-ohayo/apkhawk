@@ -580,6 +580,42 @@ def _safe_name(name: str) -> str:
     return _redact_secret_shapes(str(name))
 
 
+def _traversal_findings(names: list[str]) -> list[Finding]:
+    """AH163: zip entry names that walk out of the archive.
+
+    A normal APK/IPA entry is a plain relative path. A name
+    with a `..` segment, a leading `/`, a drive prefix or a
+    `..\\` Windows segment is crafted: extractors that join
+    the name onto a directory without checking write outside
+    it (zip-slip), and different readers disagree about where
+    the entry even lives. A filename that merely contains
+    dots (`foo..bar`, `.../x`) is not traversal and is quiet.
+    """
+    bad = []
+    for name in names:
+        segments = name.split("/")
+        if (".." in segments or name.startswith("/")
+                or "..\\" in name or name.startswith("\\\\")
+                or re.match(r"^[A-Za-z]:", name)):
+            bad.append(name)
+    if not bad:
+        return []
+    shown = ", ".join(_safe_name(n) for n in sorted(set(bad))[:5])
+    return [Finding(
+        "AH163", "medium",
+        "Zip entry name escapes the archive (path traversal)",
+        f"{len(set(bad))} entr"
+        f"{'y has' if len(set(bad)) == 1 else 'ies have'} a "
+        f"traversal-shaped name ({shown}). Extractors that "
+        "join entry names onto a folder without checking "
+        "write outside it, and readers disagree about where "
+        "such an entry lives — a crafted-archive shape, not "
+        "something a normal build produces.",
+        shown,
+        "Rebuild the archive with plain relative entry "
+        "names; treat this file as crafted until explained.")]
+
+
 def _normalize_url(raw: str) -> dict | None:
     raw = raw.rstrip(".,;:!?")
     # Trim unbalanced closers picked up from surrounding code/text.
@@ -966,6 +1002,7 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
             result.findings.extend(extra_findings)
             result.findings = _dedupe_findings(result.findings)
 
+        result.findings.extend(_traversal_findings(names))
         dex = [n for n in names if re.fullmatch(r"classes\d*\.dex", n)]
         native: dict[str, list[str]] = {}
         for name in names:
@@ -1875,6 +1912,75 @@ def _profile_findings(blob: bytes, where: str,
                     f"{_safe_name(bundle_id)}",
                     "Re-sign with the profile issued for this "
                     "bundle id."))
+        # AH162: powerful entitlements beyond get-task-allow /
+        # aps-environment. Only visible when a profile ships
+        # (App Store builds carry none, so absence here says
+        # nothing — the detail says so). Normal keychain
+        # groups (TEAM.bundle) and ordinary capabilities stay
+        # quiet; wildcard keychain access is the risky shape.
+        powerful: list[tuple[str, str]] = []  # (severity, label)
+        if as_bool(entitlements.get(
+                "com.apple.developer.usernotifications"
+                ".critical-alerts")):
+            powerful.append((
+                "medium",
+                "critical-alerts (bypasses silent mode / "
+                "Do Not Disturb)"))
+        if as_bool(entitlements.get(
+                "com.apple.developer.family-controls")):
+            powerful.append((
+                "medium",
+                "family-controls (Screen Time control over "
+                "other apps)"))
+        vpn_api = entitlements.get(
+            "com.apple.developer.networking.vpn.api")
+        if isinstance(vpn_api, list) and vpn_api:
+            powerful.append((
+                "medium",
+                "networking.vpn.api (can configure a VPN)"))
+        net_ext = entitlements.get(
+            "com.apple.developer.networking.networkextension")
+        if isinstance(net_ext, list) and net_ext:
+            kinds = [str(k) for k in net_ext]
+            tunnel = any("packet-tunnel" in k
+                         or "app-proxy" in k for k in kinds)
+            powerful.append((
+                "medium" if tunnel else "low",
+                "networkextension (" + ", ".join(
+                    _safe_name(k) for k in kinds[:4]) + ")"))
+        keychain = entitlements.get("keychain-access-groups")
+        if isinstance(keychain, list):
+            wild = [str(g) for g in keychain
+                    if str(g).strip() == "*"
+                    or str(g).strip().endswith(".*")]
+            if wild:
+                powerful.append((
+                    "medium",
+                    "keychain-access-groups wildcard ("
+                    + ", ".join(_safe_name(g) for g in wild[:3])
+                    + ")"))
+        if powerful:
+            info["powerful_entitlements"] = [
+                label for _sev, label in powerful]
+            findings.append(Finding(
+                "AH162",
+                "medium" if any(sev == "medium"
+                                for sev, _l in powerful)
+                else "low",
+                "Powerful entitlements in provisioning profile",
+                "The profile grants: "
+                + "; ".join(label for _sev, label in powerful)
+                + ". These need Apple approval for a reason — "
+                "critical alerts, VPN/packet-tunnel, Screen "
+                "Time control and wildcard keychain access are "
+                "exactly what a repackaged build would want. "
+                "Only profile-carrying builds show this; an "
+                "App Store IPA has no profile, so no finding "
+                "there proves nothing either way.",
+                f"{_safe_name(where)} Entitlements: "
+                + "; ".join(label for _sev, label in powerful),
+                "Confirm each entitlement matches a shipped "
+                "feature and the App Store approval for it."))
     return findings, info
 
 
@@ -1882,8 +1988,49 @@ _MACHO_ARCH = {7: "i386", 0x01000007: "x86_64", 12: "arm",
                0x0100000C: "arm64", 0x0200000C: "arm64_32"}
 
 
+def _macho_path_risk(path: str) -> str | None:
+    """Severity for an LC_RPATH / dylib load path, or None.
+
+    @rpath/... and @executable_path/Frameworks are the normal
+    shapes and stay quiet — the rpath entries themselves are
+    what's graded. An extension reaching
+    @executable_path/../../Frameworks is also normal (it lives
+    in PlugIns/, the frameworks don't), so that exact climb
+    into Frameworks is quiet; climbing further, or climbing
+    somewhere else, is not. Relative paths and shared/tmp
+    locations are the dylib-hijack shape (AH161), same idea as
+    ELF AH148. Absolute paths outside the system dirs are low:
+    they mostly don't exist on a stock device."""
+    if not path:
+        return "medium"  # empty search path entry
+    if path.startswith(("/tmp/", "/var/tmp/", "/private/tmp/",
+                        "/var/mobile/Media", "/private/var/mobile")):
+        return "medium"
+    if path.startswith("/"):
+        if path.startswith(("/usr/lib/", "/System/",
+                            "/Library/Frameworks/")):
+            return None
+        return "low"
+    for prefix in ("@executable_path/", "@loader_path/"):
+        if path.startswith(prefix):
+            rest = path[len(prefix):]
+            ups = 0
+            while rest.startswith("../"):
+                ups += 1
+                rest = rest[3:]
+            if ups == 0:
+                return None
+            if rest.startswith("Frameworks") and ups <= 2:
+                return None
+            return "medium" if ups >= 3 else "low"
+    if path.startswith("@rpath/"):
+        return None
+    return "medium"  # relative: resolved against cwd/search
+
+
 def _macho_slice(head: bytes, offset: int) -> dict | None:
-    """One thin Mach-O header at `offset`: arch, PIE flag, cryptid.
+    """One thin Mach-O header at `offset`: arch, PIE/stack-exec
+    flags, cryptid, LC_RPATH + dylib load paths (AH160/AH161).
     None if the bytes there aren't a Mach-O header we can read."""
     if offset < 0 or offset + 28 > len(head):
         return None
@@ -1897,6 +2044,8 @@ def _macho_slice(head: bytes, offset: int) -> dict | None:
     cputype, _sub, _ftype, ncmds, sizeofcmds, flags = struct.unpack_from(
         endian + "IIIIII", head, offset + 4)
     cryptid = None
+    rpaths: list[str] = []
+    dylib_paths: list[str] = []
     pos = offset + (32 if is64 else 28)
     end = min(len(head), pos + sizeofcmds)
     for _ in range(min(ncmds, 4096)):
@@ -1908,10 +2057,29 @@ def _macho_slice(head: bytes, offset: int) -> dict | None:
             break
         if cmd in (0x21, 0x2C) and pos + 20 <= len(head):  # LC_ENCRYPTION_INFO(_64)
             cryptid = struct.unpack_from(endian + "I", head, pos + 16)[0]
+        # LC_RPATH / dylib commands carry a string offset at +8;
+        # the string must sit inside this command, not wander
+        # into whatever follows it.
+        if cmd in (0x8000001C, 0x0C, 0x80000018, 0x1F,
+                   0x80000023, 0x20) and pos + 12 <= end:
+            str_off = struct.unpack_from(
+                endian + "I", head, pos + 8)[0]
+            if 12 <= str_off < cmdsize:
+                raw = head[pos + str_off:pos + cmdsize]
+                text = raw.split(b"\x00", 1)[0][:512].decode(
+                    "utf-8", "replace")
+                if cmd == 0x8000001C:
+                    rpaths.append(text)
+                else:
+                    dylib_paths.append(text)
         pos += cmdsize
     return {"arch": _MACHO_ARCH.get(cputype, f"cpu{cputype:#x}"),
             "pie": bool(flags & 0x200000),  # MH_PIE
-            "cryptid": cryptid}
+            # MH_ALLOW_STACK_EXECUTION: stack pages executable.
+            "stack_exec": bool(flags & 0x20000),
+            "cryptid": cryptid,
+            "rpaths": rpaths[:32],
+            "dylib_paths": dylib_paths[:64]}
 
 
 def _macho_findings(head: bytes, where: str) -> tuple[list[Finding], dict]:
@@ -1961,6 +2129,57 @@ def _macho_findings(head: bytes, where: str) -> tuple[list[Finding], dict]:
             f"{_safe_name(where)} MH_PIE missing ({', '.join(no_pie)})",
             "Build with Xcode's default PIE setting (don't pass "
             "-no_pie)."))
+    # AH160: MH_ALLOW_STACK_EXECUTION. Xcode doesn't set this
+    # for ordinary apps; an executable stack turns a memory
+    # bug into shellcode on the stack. Per-slice, like PIE.
+    stack_exec = [s["arch"] for s in slices if s.get("stack_exec")]
+    if stack_exec:
+        findings.append(Finding(
+            "AH160", "medium",
+            "Executable allows stack execution",
+            "MH_ALLOW_STACK_EXECUTION is set for slice(s): "
+            + ", ".join(stack_exec)
+            + ". Stack pages are executable, so injected "
+            "shellcode doesn't need a separate mapping. "
+            "Normal Xcode builds don't set this.",
+            f"{_safe_name(where)} MH_ALLOW_STACK_EXECUTION "
+            f"({', '.join(stack_exec)})",
+            "Drop -Wl,-allow_stack_execute / the linker flag "
+            "that set it."))
+    # AH161: LC_RPATH / dylib load paths that point somewhere
+    # another app (or a dropped file) can plant a library.
+    # Normal @rpath + Frameworks shapes are quiet (see
+    # _macho_path_risk); load commands past the read window
+    # simply aren't in the lists, so no negative claim.
+    risky: list[tuple[str, str]] = []  # (severity, evidence)
+    for s in slices:
+        for kind, paths in (("LC_RPATH", s.get("rpaths") or []),
+                            ("dylib", s.get("dylib_paths") or [])):
+            for path in paths:
+                severity = _macho_path_risk(path)
+                if severity:
+                    risky.append((severity,
+                                  f"{kind} {path or '(empty)'} "
+                                  f"[{s['arch']}]"))
+    if risky:
+        severity = "medium" if any(
+            sev == "medium" for sev, _e in risky) else "low"
+        shown = "; ".join(_safe_name(e) for _sev, e in risky[:6])
+        findings.append(Finding(
+            "AH161", severity,
+            "Dylib search/load path points outside the bundle",
+            "Load commands name library paths that resolve "
+            "outside the app bundle / system dirs: " + shown
+            + ". A relative, tmp/shared-storage or "
+            "bundle-escaping search path is where a planted "
+            "dylib gets loaded instead of the real one "
+            "(same shape as ELF AH148). @rpath and "
+            "@executable_path/Frameworks are the normal "
+            "shapes and aren't listed.",
+            f"{_safe_name(where)} {shown}",
+            "Keep LC_RPATH at @executable_path/Frameworks "
+            "(extensions: ../../Frameworks) and load system "
+            "dylibs by their /usr/lib or /System paths."))
     if unchecked:
         findings.append(Finding(
             "AH080", "info",
@@ -2277,6 +2496,7 @@ def _scan_ipa(path: Path, *, scan_secrets: bool,
                 sample,
                 "Rebuild the IPA without duplicate entries."))
 
+        findings.extend(_traversal_findings(names))
         primary_plist: dict = {}
         primary_app = apps[0]
         for app in apps[:8]:

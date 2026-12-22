@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-121 rules. ids AH001 to AH159. every finding got severity, evidence,
+125 rules. ids AH001 to AH163. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -373,6 +373,19 @@ which extension. broken extension plist is AH080, not dead scan:
   empty privacy usage description AH151 low, key present but
   string empty, prompt show blank reason, inventory AH107
   still list it
+- mach-o load commands AH160/AH161 now read, not just header:
+  MH_ALLOW_STACK_EXECUTION AH160 medium per slice, xcode
+  normal build don't set that. LC_RPATH + dylib path AH161
+  relative/tmp/shared-storage medium, absolute non-system
+  low, @rpath and @executable_path/Frameworks quiet,
+  extension ../../Frameworks climb quiet too, that normal.
+  powerful entitlement AH162 critical-alerts / family-
+  controls / vpn / packet-tunnel / wildcard keychain medium,
+  normal TEAM.bundle keychain group quiet. only profile
+  build show it, app store ipa no profile so nothing there
+  prove nothing. zip entry traversal name AH163 medium,
+  apk and ipa both, ../ segment / leading slash / drive /
+  ..\\ shape, foo..bar filename quiet
 - plus same secret grep + http endpoint + --endpoints pass over
   every bundle file. GoogleService-Info.plist key downgraded low,
   same as google-services.json, it ship by design
@@ -499,7 +512,8 @@ for finding in result.findings:
 - ipa: main app + .appex + Watch app plists checked. frameworks
   listed in json metadata but not scanned one by one (their
   Info.plist ATS don't even apply, host app rules win).
-  mach-o check is header flags only, no disassembly,
+  mach-o check is header flags + load-command paths only,
+  no disassembly, framework binaries not mach-o checked,
   encrypted app store binary strings stay encrypted so secret grep
   see less there. that's real limit, not bug i hide
 - split apk: point at base apk. .aab rejected, extract base with
@@ -518,7 +532,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-618 tests. they build own binary AXML (nsc/backup/fileprovider config
+632 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.
