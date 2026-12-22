@@ -1,0 +1,284 @@
+[English](README.md) | 简体中文
+
+```
+$ PYTHONPATH=src python3 -m apkhawk examples/sketchy-manifest.xml
+APKHawk scan: examples/sketchy-manifest.xml
+  package : com.example.quicktorch  version 3.2.1_fix2 (214)
+  sdk     : min 21 / target 29
+  score   : 0/100 (F)   critical=1  high=4  medium=10  low=0  info=1
+
+[CRITICAL] AH001 App is debuggable
+           ...
+```
+
+上面这个 manifest 在 examples/ 里。编的手电筒 app，
+从 2023 年就没人收拾过，debuggable 的 TODO 注释都在。
+它得了 0 分。该。666
+
+同一个 app，ios 版。也是 0：
+
+```
+$ python3 examples/make_sketchy_ipa.py && apkhawk sketchy.ipa
+  score   : 0/100 (F)   critical=0  high=5  medium=4  low=3  info=1
+[HIGH    ] AH100 ATS disabled (arbitrary loads allowed)
+[HIGH    ] AH103 App is debuggable (get-task-allow)
+[HIGH    ] AH109 No code signature in bundle
+[HIGH    ] AH112 Key material in bundle: signing.p12
+... 二进制里的 aws key、过期的 dev profile、文件共享开着 ...
+```
+
+同一个 app 做成真 apk。有人把 targetSdk 升到 35，
+.so 还是 2023 年编的。16 KB 页大小说不行：
+
+```
+$ python3 examples/make_sketchy_apk.py && apkhawk sketchy.apk
+  score   : 0/100 (F)   critical=1  high=6  medium=9  low=0  info=1
+[HIGH    ] AH113 Native library not 16 KB page-size aligned: libtorch.so
+[HIGH    ] AH114 Stored native library not 16 KB aligned in the APK: libtorch.so
+```
+
+# apkhawk
+
+快速看一眼 apk 或 ipa。它明显有什么毛病。就这些。
+
+![scan](docs/apkhawk-scan.png)
+
+python 3.10+。没依赖。不联网。没 jvm、没 jadx、没 web ui。
+MobSF 想深挖的时候很好。有时候我手里就一个 apk 文件和
+五分钟 bro。所以这东西存在。
+
+它自己解析二进制 AndroidManifest.xml。真 AXML，不是 apktool
+的输出。也查签名块。grep dex/assets 里人忘在里面的 key。
+解析 dex id 表，看代码引用了哪些危险 api。还解析每个 .so 的
+ELF program header，查 16 KB 页大小对齐，因为那个会在
+上传的时候咬人。
+
+ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
+标准库所以还是零依赖）、ATS 例外、provisioning profile 和
+里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
+同样的密钥 grep。
+
+57 条规则。id 从 AH001 到 AH115。每条 finding 有严重程度、
+证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
+不是「安全」。记住这点。
+
+## 安装
+
+```bash
+pip install apkhawk
+apkhawk app.apk
+apkhawk app.ipa
+```
+
+上 PyPI 了。仓库版本在发版之间可能比 pypi 新，
+想要跟这份代码一模一样的：
+
+```bash
+git clone https://github.com/nocoe-ohayo/apkhawk
+cd apkhawk
+pip install .
+```
+
+不装也行：`PYTHONPATH=src python3 -m apkhawk app.apk`
+
+裸 AndroidManifest.xml 也行。纯 xml 还是从 apk 里抠的二进制
+的，它自己闻。改了名的 .ipa（里面有 Payload/*.app 的 zip）
+也闻得出来。
+
+## 它查什么
+
+- 标志：debuggable、testOnly、allowBackup（没设默认 true，
+  那个坑也算）、明文传输、旧版外部存储
+- 没签名权限守着的导出 activity/service/receiver/provider。
+  launcher activity 不报，它本来就该导出。BOOT_COMPLETED
+  这种受保护广播也不报，只有系统能发
+- 权限：装包、悬浮窗、无障碍/设备管理员/通知监听服务、
+  危险权限堆积、READ_SMS + INTERNET 这种组合
+- protectionLevel=normal 的自定义权限在守你的东西
+- 网络配置：允许明文、信任用户 CA。只看 manifest 真引用
+  的那个配置，res/xml 里没用的示例文件不算生效，不报
+- 签名：debug 证书、只有 v1、没有签名材料
+- dex/assets/manifest meta-data 里的密钥：AWS、Google/Firebase、
+  Slack、GitHub（包括 fine-grained PAT）、私钥块、Stripe
+  secret key、Telegram bot token，还有一堆 token 形状。
+  证据打码，只留前 4 个字符。Stripe 的 `pk_` publishable
+  不报，那个本来就该发。YOUR_API_KEY 这种占位符不会把
+  同文件后面真 key 藏住
+- dex api 引用 AH090-AH096：Runtime.exec / ProcessBuilder、
+  DexClassLoader 一家、WebView addJavascriptInterface、
+  弱加密 DES/RC4/AES-ECB/MD5/SHA-1/HmacMD5/PBE、SslErrorHandler.proceed
+  和自制 TrustManager 这种 TLS 捷径、设备 id api（IMEI、
+  序列号、MAC……）、ObjectInputStream.readObject。
+  它解析每个 .dex 的 string_ids/type_ids/field_ids/method_ids，
+  assets 里的载荷也算。owner+name 匹配，子类 owner 通过
+  类层次解析，所以 MyWebView 的 bridge 也算。
+  一个光写着 "exec" 的字符串不会触发
+- 16 KB 页大小 AH113-AH115：apk 里每个 .so，ELF program
+  header 我自己解析，32/64 位 LE/BE 都行。64 位 PT_LOAD 的
+  p_align 低于 16384 是 AH113。stored 未压缩的 .so 还要数据
+  在 zip 里的偏移 16 KB 对齐，那是 AH114，从 zip local header
+  读，所以 zipalign 填充算得对。extractNativeLibs=true 跳过
+  偏移那部分，反正安装时会解压。32 位库故意跳过，16 KB
+  设备只有 64 位，要求不适用于它们。位数从 ELF 头读，
+  不看文件夹名。解析不了的 .so 是 AH115 info，不沉默。
+  targetSdk 35+ 是 high，更旧是 medium，Play 的要求在 35 咬人。
+  json 元数据 page_size_16k 说 checked/skipped/ready，
+  ready 只有每个 64 位库真查过且过了才 true
+- 旧 minSdk/targetSdk 和它们留着的旧行为
+- 扫描撞到解压预算，那就是 AH080 finding。
+  部分扫描永远不装干净
+
+ipa 检查 AH100-AH112：
+
+- ATS：NSAllowsArbitraryLoads、web-content/media/local-networking
+  变体、逐域名 http 例外、弱 TLS 下限 / 没前向保密的例外
+- bundle 里嵌的 provisioning profile（app store 版没有）、
+  过期 profile、设备 UDID 数、里面的 entitlements：
+  get-task-allow 可调试、aps-environment development
+- 没有 _CodeSignature、executable 不是 PIE（没 ASLR，fat
+  binary 每个 slice 分开查）、MinimumOSVersion 太旧
+- UIFileSharingEnabled 文档暴露、谁都能抢的自定义 URL scheme、
+  隐私 usage key 清单
+- bundle 里的 key 文件：.p12/.pfx、.key、.pem
+- 外加对每个 bundle 文件同样的密钥 grep + http endpoint +
+  --endpoints。GoogleService-Info.plist 的 key 降到 low，
+  跟 google-services.json 一样，它本来就该发
+
+两个额外清单，不影响分数：
+
+```bash
+apkhawk app.apk --sdks       # 捆的国产 SDK，cn-sdk-atlas 的 63 个指纹
+apkhawk app.apk --endpoints  # dex/assets/配置里的 url/host/ip，url 里的凭据打码
+```
+
+--sdks 只对 android，指纹是包名。在 ipa 上它说 skipped，
+不装空。--endpoints 两个都行。--sdks 用内嵌的 cn-sdk-atlas
+快照，离线能用。装了 cn-sdk-atlas 就用那份更新的数据。
+检测来自 dex 包名、lib/*.so 名、meta-data key。光共享
+meta-key 只有低置信度。写进合规文档之前先核实。
+
+--endpoints 列表上限 500。1.2.3.4 这种版本串有时候会混成
+"ip"。是线索，不是圣旨。
+
+## 输出 / ci
+
+```bash
+apkhawk app.apk --format json
+apkhawk app.apk --format markdown
+apkhawk app.apk --format sarif -o results.sarif
+apkhawk app.apk --format html -o report.html
+apkhawk app.apk --min-severity high   # 只影响显示，分数还是全算
+apkhawk app.apk --fail-on high        # high 或更重就 exit 1
+apkhawk app.apk --no-secrets
+apkhawk app.apk --no-dex
+```
+
+比两个构建：
+
+```bash
+apkhawk diff old.apk new.apk
+apkhawk diff old.apk new.apk --format markdown
+apkhawk diff old.apk new.apk --fail-on-new high
+```
+
+已经有已知 findings，不想 ci 永远红？baseline：
+
+```bash
+apkhawk app.apk --write-baseline baseline.json
+apkhawk app.apk --baseline baseline.json --fail-on high
+```
+
+旧的 `--format json` 报告也能当 baseline 文件。一条 baseline
+压一次出现，第二个长得一样的 finding 还会露出来。
+别的包名的 baseline 会警告，不沉默。
+
+github action 现成的。它扫描、把 SARIF 传到 code scanning、
+然后 --fail-on 触发了就挂 job。先传，不然 finding 永远到不了
+Security 标签页。
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+
+steps:
+  - uses: actions/checkout@v4
+  # 在这里构建你的 apk
+  - uses: nocoe-ohayo/apkhawk@v1
+    with:
+      apk-path: app/build/outputs/apk/release/app-release.apk
+      fail-on: high
+      sdks: true
+```
+
+inputs：`apk-path`（必填）、`fail-on`、`min-severity`、`format`
+（默认 `sarif`）、`output`（默认 `apkhawk.sarif`）、`sdks`、
+`endpoints`、`no-secrets`、`no-dex`、`baseline`、`upload-sarif`
+（默认 `true`）、`python-version`。
+outputs：`report-file`、`exit-code`。
+fork PR：SARIF 上传跳过，那里的 token 写不了 security events。
+扫描出错 exit 2 永远不传旧报告。
+想自己传？设 `upload-sarif: false`，然后用
+github/codeql-action/upload-sarif@v3，sarif_file: apkhawk.sarif。
+
+当库用：
+
+```python
+from apkhawk import scan_path
+
+result = scan_path("app.apk")
+print(result.score, result.grade)
+for finding in result.findings:
+    print(finding.severity, finding.rule_id, finding.title)
+```
+
+## 它不做什么
+
+- dex 检查是引用级别。它知道 dex 引用了 Runtime.exec。
+  不知道够不够得着，不知道它跑什么。没反编译、没调用图、
+  没数据流。反射/native/加固代码看不见。校验做得好好的
+  导出 activity 照样报。去读它，这正是目的
+- 资源引用不解析。`@7f0d0001` 就还是 `@7f0d0001`
+- 密钥扫描是正则。混淆/拆开的密钥会漏。有时候报测试
+  fixture。干净不等于没密钥
+- endpoint 提取也是正则。运行时拼的 url 不会露
+- 签名检查是存在性检查。不验签名。那个用
+  `apksigner verify` / `codesign --verify`
+- 16 KB 检查只有头。p_align + zip 偏移，就这些。
+  不加载 .so，不查 RELRO segment，看不见运行时假设 4 KB
+  页的代码（mmap 长度、mprotect……）。嵌套 zip/jar 里的
+  .so 不查。ready=true 是头对齐了，不保证 app 真能在
+  16 KB 设备上跑
+- ipa：只看主 app 的 Info.plist。app extension（.appex）的
+  plist 还没查，framework 在 json 元数据里列了但不逐个扫。
+  mach-o 检查只有头标志，没反汇编，加密的 app store 二进制
+  字符串还是加密的，所以那儿密钥 grep 看得少。
+  这是真限制，不是我藏的 bug
+- split apk：指 base apk。.aab 会拒，先用 bundletool 抠 base
+
+jadx 之前的第一遍。不是审计。别因为 apkhawk 说 ok
+就发银行 app lol
+
+真拿它跟 apkleaks 跑过，数字 + 我输在哪：
+docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
+基本打平。引用我之前先读它。
+
+## 开发
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+290 个测试。它们自己搭二进制 AXML、真 dex fixture、假
+ipa（plist + mach-o 头）和合成 ELF .so（好的、坏的、畸形的）
+在临时目录里，不需要样本二进制。
+
+误报？开 issue 带上触发它的 manifest 片段。那个最有用。
+
+MIT license，看 LICENSE。
+
+我做的别的：[MetaXray](https://github.com/nocoe-ohayo/metaxray)、
+[cn-sdk-atlas](https://github.com/nocoe-ohayo/cn-sdk-atlas)（63 个国产 SDK 指纹，
+--sdks 用这个）、
+[android-vuln-hunter-skills](https://github.com/nocoe-ohayo/android-vuln-hunter-skills)（19 个 agent skill）、
+[VulnTriage MCP](https://github.com/nocoe-ohayo/vulntriage-mcp)

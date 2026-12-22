@@ -1,3 +1,5 @@
+English | [Chinese](README.zh-CN.md)
+
 ```
 $ PYTHONPATH=src python3 -m apkhawk examples/sketchy-manifest.xml
 APKHawk scan: examples/sketchy-manifest.xml
