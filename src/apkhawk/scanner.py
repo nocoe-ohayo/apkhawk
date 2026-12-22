@@ -2,7 +2,11 @@
 run the checks, then look at the bits around the manifest — network
 security config, signing, bundled secrets.
 
-The APK is untrusted input, so every decompression path here is
+.IPA files go through here too (also just a zip): Info.plist instead
+of AndroidManifest.xml, ATS/entitlements instead of exported
+components, same secret/endpoint pass over the bundle.
+
+The APK/IPA is untrusted input, so every decompression path here is
 budgeted: a 200 KiB zip must not turn into gigabytes of RAM in CI.
 """
 
@@ -14,10 +18,12 @@ import hashlib
 import io
 import ipaddress
 import json
+import plistlib
 import re
 import struct
 import zipfile
 import zlib
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable, NamedTuple
@@ -27,7 +33,7 @@ from .axml import AxmlError, parse_xml_bytes
 from .checks import run_manifest_checks
 from .dex import DexError, dex_findings, parse_dex
 from .manifest import manifest_from_tree
-from .models import Finding, ScanResult, as_bool
+from .models import Component, Finding, Manifest, ScanResult, as_bool
 
 # Decompression budgets. Per-entry caps alone don't stop a zip bomb
 # made of many medium entries, so the secrets/NSC scans also share a
@@ -383,7 +389,10 @@ _HTTP_RE = re.compile(
 _HTTP_IGNORE = {"schemas.android.com", "www.w3.org", "ns.adobe.com",
                 "schemas.microsoft.com", "java.sun.com",
                 "schemas.openxmlformats.org", "schemas.xmlsoap.org",
-                "purl.org"}
+                "purl.org",
+                # plist DOCTYPE: http://www.apple.com/DTDs/... is in
+                # every XML plist ever written, never fetched
+                "www.apple.com"}
 
 # ---- endpoint inventory (--endpoints) -----------------------------------
 # URLs are the easy part. Bare hosts are only counted when they carry
@@ -742,7 +751,17 @@ def scan_path(path: str | Path, *, scan_secrets: bool = True,
             f"{path} is an Android App Bundle (.aab), which apkhawk "
             "doesn't support yet (protobuf manifest). Extract the base "
             "APK with bundletool, or point apkhawk at a built .apk.")
+    if suffix == ".ipa":
+        return _scan_ipa(path, scan_secrets=scan_secrets,
+                         include_sdks=include_sdks,
+                         include_endpoints=include_endpoints)
     if suffix in (".apk", ".zip"):
+        # A renamed .ipa is still an .ipa. Sniff the zip before
+        # committing to the APK path and dying on "no manifest".
+        if suffix == ".zip" and _looks_like_ipa(path):
+            return _scan_ipa(path, scan_secrets=scan_secrets,
+                             include_sdks=include_sdks,
+                             include_endpoints=include_endpoints)
         return _scan_apk(path, scan_secrets=scan_secrets,
                          include_sdks=include_sdks,
                          include_endpoints=include_endpoints,
@@ -991,6 +1010,616 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
             matches, source = detect_sdks_in_apk(path)
             result.sdks = [m.to_dict() for m in matches]
             result.sdk_source = source
+    _sort(result)
+    return result
+
+
+# ---- IPA (iOS) ------------------------------------------------------
+# Rule block AH100-AH112. Same deal as the Android side: a first pass
+# over what the bundle declares — Info.plist (ATS, URL schemes, file
+# sharing, privacy keys), the provisioning profile and the
+# entitlements inside it, Mach-O header flags — plus the shared
+# secret/endpoint pass over every bundle file. No disassembly, and
+# code-signature presence is checked, never verified (that's
+# `codesign --verify`, same as apksigner on the Android side).
+
+_APP_PLIST_RE = re.compile(r"^Payload/([^/]+\.app)/Info\.plist$")
+_MAX_PROFILE_BYTES = 4 * 1024 * 1024
+_MAX_MACHO_HEAD = 16 * 1024 * 1024  # headers + load commands live up front
+_MAX_ATS_DOMAINS = 128
+
+
+def _looks_like_ipa(path: Path) -> bool:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return any(_APP_PLIST_RE.match(name)
+                       for name in archive.namelist()[:_MAX_ENTRIES])
+    except _ZIP_ERRORS:
+        return False
+
+
+def _plist_dict(blob: bytes, what: str) -> dict:
+    """Parse an XML or binary plist that must be a dict at the top.
+    plistlib is stdlib, so binary plists cost no dependency — that
+    is most of why IPA support fits in this tool at all."""
+    try:
+        value = plistlib.loads(blob)
+    except Exception as exc:  # malformed binary plists raise widely
+        raise ValueError(f"cannot parse {what}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"{what} is not a plist dictionary")
+    return value
+
+
+def _ats_findings(plist: dict, where: str) -> list[Finding]:
+    findings: list[Finding] = []
+    ats = plist.get("NSAppTransportSecurity")
+    if not isinstance(ats, dict):
+        return findings
+    if as_bool(ats.get("NSAllowsArbitraryLoads")):
+        findings.append(Finding(
+            "AH100", "high", "ATS disabled (arbitrary loads allowed)",
+            "NSAllowsArbitraryLoads=true turns App Transport Security "
+            "off for the whole app: plain http and weak TLS everywhere, "
+            "no per-domain justification.",
+            f"{where} NSAppTransportSecurity/NSAllowsArbitraryLoads=true",
+            "Remove it and add narrow NSExceptionDomains entries for "
+            "the hosts that truly need them."))
+        # With ATS fully off, per-domain exceptions are moot noise.
+        return findings
+    for key, label in (
+            ("NSAllowsArbitraryLoadsInWebContent", "web content"),
+            ("NSAllowsArbitraryLoadsForMedia", "media loads")):
+        if as_bool(ats.get(key)):
+            findings.append(Finding(
+                "AH102", "medium", f"ATS arbitrary loads for {label}",
+                f"{key}=true lets {label} load over plain http / weak "
+                "TLS even though the rest of the app is ATS-bound.",
+                f"{where} NSAppTransportSecurity/{key}=true",
+                "Scope it down or drop it; load that content over "
+                "https like everything else."))
+    if as_bool(ats.get("NSAllowsLocalNetworking")):
+        findings.append(Finding(
+            "AH102", "low", "ATS allows local networking loads",
+            "NSAllowsLocalNetworking=true permits insecure loads to "
+            "local-network hosts. Sometimes needed (IoT setup), "
+            "always worth a second look.",
+            f"{where} NSAppTransportSecurity/NSAllowsLocalNetworking=true",
+            "Keep only if the app really talks to LAN devices."))
+    domains = ats.get("NSExceptionDomains")
+    if isinstance(domains, dict):
+        names = sorted(str(d) for d in domains)
+        if len(names) > _MAX_ATS_DOMAINS:
+            findings.append(Finding(
+                "AH080", "medium",
+                "Scan incomplete: too many ATS exception domains",
+                f"{len(names)} NSExceptionDomains entries; only the "
+                f"first {_MAX_ATS_DOMAINS} were checked.",
+                where,
+                "Trim the exception list; that many exceptions is "
+                "ATS-off with extra steps."))
+            names = names[:_MAX_ATS_DOMAINS]
+        for domain in names:
+            spec = domains.get(domain)
+            if not isinstance(spec, dict):
+                continue
+            insecure = (as_bool(spec.get(
+                            "NSExceptionAllowsInsecureHTTPLoads"))
+                        or as_bool(spec.get(
+                            "NSTemporaryExceptionAllowsInsecureHTTPLoads")))
+            if insecure:
+                sub = " (including subdomains)" if as_bool(
+                    spec.get("NSIncludesSubdomains")) else ""
+                findings.append(Finding(
+                    "AH101", "medium",
+                    f"ATS exception allows http: {domain}",
+                    f"NSExceptionDomains lets {_safe_name(domain)}{sub} "
+                    "load over plain http. Anyone on the network path "
+                    "can read and rewrite that traffic.",
+                    f"{where} NSExceptionDomains/{_safe_name(domain)}",
+                    "Move the host to https and delete the exception."))
+            tls = spec.get("NSExceptionMinimumTLSVersion") or spec.get(
+                "NSTemporaryExceptionMinimumTLSVersion")
+            weak_tls = isinstance(tls, str) and tls.strip() in (
+                "TLSv1.0", "TLSv1.1")
+            no_fs = spec.get("NSExceptionRequiresForwardSecrecy") is False
+            if weak_tls or no_fs:
+                bits = []
+                if weak_tls:
+                    bits.append(f"minimum TLS {tls.strip()}")
+                if no_fs:
+                    bits.append("forward secrecy not required")
+                findings.append(Finding(
+                    "AH101", "low",
+                    f"ATS exception weakens TLS: {domain}",
+                    f"NSExceptionDomains entry for {_safe_name(domain)}: "
+                    + ", ".join(bits) + ".",
+                    f"{where} NSExceptionDomains/{_safe_name(domain)}",
+                    "Raise the floor to TLS 1.2+ with forward secrecy, "
+                    "or drop the exception."))
+    return findings
+
+
+def _url_schemes(plist: dict) -> list[str]:
+    schemes: list[str] = []
+    types = plist.get("CFBundleURLTypes")
+    if isinstance(types, list):
+        for entry in types:
+            if not isinstance(entry, dict):
+                continue
+            raw = entry.get("CFBundleURLSchemes")
+            if isinstance(raw, list):
+                for scheme in raw:
+                    if isinstance(scheme, str) and scheme.strip() \
+                            and scheme.strip() not in schemes:
+                        schemes.append(scheme.strip())
+    return schemes
+
+
+def _privacy_keys(plist: dict) -> list[str]:
+    return sorted(k for k in plist
+                  if isinstance(k, str) and k.endswith("UsageDescription"))
+
+
+def _plist_findings(plist: dict, where: str) -> list[Finding]:
+    findings = _ats_findings(plist, where)
+    if as_bool(plist.get("UIFileSharingEnabled")):
+        findings.append(Finding(
+            "AH105", "medium", "File sharing enabled (Documents exposed)",
+            "UIFileSharingEnabled=true exposes the app Documents "
+            "folder over USB/Finder file sharing. Anything the app "
+            "drops there is one cable away from anyone holding the "
+            "unlocked phone.",
+            f"{where} UIFileSharingEnabled=true",
+            "Turn it off unless users really need file access; keep "
+            "sensitive data out of Documents either way."))
+    if as_bool(plist.get("LSSupportsOpeningDocumentsInPlace")):
+        findings.append(Finding(
+            "AH105", "low", "Opens documents in place",
+            "LSSupportsOpeningDocumentsInPlace=true lets other apps "
+            "open this app's documents in place instead of copies.",
+            f"{where} LSSupportsOpeningDocumentsInPlace=true",
+            "Keep only if the app is a document editor that needs it."))
+    schemes = _url_schemes(plist)
+    if schemes:
+        shown = ", ".join(f"{_safe_name(s)}://" for s in schemes[:10])
+        findings.append(Finding(
+            "AH106", "low",
+            f"Custom URL scheme(s) claimed: {shown}",
+            "Any installed app can claim the same scheme and "
+            "intercept these links (iOS picks a winner, not "
+            "necessarily you). Tokens or auth callbacks riding a "
+            "custom scheme can land in the wrong app.",
+            f"{where} CFBundleURLTypes: {shown}",
+            "Prefer universal links (associated domains) for "
+            "anything sensitive; treat scheme input as untrusted."))
+    privacy = _privacy_keys(plist)
+    if privacy:
+        findings.append(Finding(
+            "AH107", "info",
+            f"{len(privacy)} privacy permission(s) declared",
+            "Usage-description keys in Info.plist: "
+            + ", ".join(privacy[:20])
+            + (f" (+{len(privacy) - 20} more)" if len(privacy) > 20 else "")
+            + ". Inventory only — the question is whether the app "
+            "needs each one.",
+            f"{where} " + ", ".join(privacy[:5]),
+            "Drop keys for permissions the app no longer uses."))
+    minimum = plist.get("MinimumOSVersion")
+    if isinstance(minimum, str):
+        match = re.match(r"(\d+)", minimum.strip())
+        if match and int(match.group(1)) <= 13:
+            findings.append(Finding(
+                "AH111", "low",
+                f"Very old minimum iOS version ({minimum.strip()})",
+                "MinimumOSVersion this old keeps the app installable "
+                "on iOS releases that no longer get security fixes, "
+                "and usually means old SDK defaults ride along.",
+                f"{where} MinimumOSVersion={_safe_name(minimum.strip())}",
+                "Raise the deployment target to a supported iOS."))
+    return findings
+
+
+def _profile_findings(blob: bytes, where: str) -> tuple[list[Finding], dict]:
+    """embedded.mobileprovision is a CMS-signed plist; the plist is
+    plain XML inside the DER wrapper, so slice it out and parse.
+    Presence alone is a finding: App Store IPAs don't carry one,
+    dev/ad-hoc builds do — with device UDIDs and certs inside."""
+    info: dict = {"path": _safe_name(where)}
+    findings: list[Finding] = []
+    start = blob.find(b"<?xml")
+    end = blob.rfind(b"</plist>")
+    profile: dict = {}
+    if start >= 0 and end > start:
+        try:
+            profile = _plist_dict(blob[start:end + len(b"</plist>")], where)
+        except ValueError:
+            profile = {}
+    name = profile.get("Name")
+    devices = profile.get("ProvisionedDevices")
+    device_count = len(devices) if isinstance(devices, list) else 0
+    expiry = profile.get("ExpirationDate")
+    expired = isinstance(expiry, datetime) and expiry < datetime.now(
+        timezone.utc).replace(tzinfo=None)
+    if isinstance(name, str):
+        info["name"] = _safe_name(name)
+    info["provisioned_devices"] = device_count
+    if isinstance(expiry, datetime):
+        info["expires"] = expiry.date().isoformat()
+    info["expired"] = bool(expired)
+    detail = ("A provisioning profile is embedded in the bundle. "
+              "App Store builds don't ship one; dev/ad-hoc builds do, "
+              "and it carries signing certs"
+              + (f" and {device_count} device UDID(s)" if device_count
+                 else "")
+              + (f". Profile '{_safe_name(name)}'" if isinstance(name, str)
+                 else "")
+              + (f" expired {expiry.date().isoformat()}." if expired
+                 else (f" expires {expiry.date().isoformat()}."
+                       if isinstance(expiry, datetime) else ".")))
+    findings.append(Finding(
+        "AH108", "medium", "Provisioning profile embedded in IPA",
+        detail, _safe_name(where),
+        "Ship an App Store / TestFlight build for distribution; "
+        "don't pass dev-signed IPAs around."))
+    entitlements = profile.get("Entitlements")
+    if isinstance(entitlements, dict):
+        if as_bool(entitlements.get("get-task-allow")):
+            info["get_task_allow"] = True
+            findings.append(Finding(
+                "AH103", "high", "App is debuggable (get-task-allow)",
+                "The provisioning profile's entitlements set "
+                "get-task-allow=true: anyone with the device can "
+                "attach a debugger and read process memory. This is "
+                "a development build.",
+                f"{_safe_name(where)} Entitlements/get-task-allow=true",
+                "Distribute a release build signed without "
+                "get-task-allow."))
+        aps = entitlements.get("aps-environment")
+        if isinstance(aps, str):
+            info["aps_environment"] = _safe_name(aps)
+            if aps.strip() == "development":
+                findings.append(Finding(
+                    "AH104", "medium",
+                    "Push entitlement is development (aps-environment)",
+                    "aps-environment=development means this build "
+                    "talks to the APNs sandbox; production pushes "
+                    "won't reach it. Usually a dev build that escaped.",
+                    f"{_safe_name(where)} Entitlements/"
+                    "aps-environment=development",
+                    "Sign the distribution build with the production "
+                    "aps-environment."))
+    return findings, info
+
+
+_MACHO_ARCH = {7: "i386", 0x01000007: "x86_64", 12: "arm",
+               0x0100000C: "arm64", 0x0200000C: "arm64_32"}
+
+
+def _macho_slice(head: bytes, offset: int) -> dict | None:
+    """One thin Mach-O header at `offset`: arch, PIE flag, cryptid.
+    None if the bytes there aren't a Mach-O header we can read."""
+    if offset < 0 or offset + 28 > len(head):
+        return None
+    magic = head[offset:offset + 4]
+    # magic as stored: FE ED FA CF = 64-bit BE, CF FA ED FE = 64 LE...
+    layouts = {b"\xfe\xed\xfa\xcf": (">", True), b"\xcf\xfa\xed\xfe": ("<", True),
+               b"\xfe\xed\xfa\xce": (">", False), b"\xce\xfa\xed\xfe": ("<", False)}
+    if magic not in layouts:
+        return None
+    endian, is64 = layouts[magic]
+    cputype, _sub, _ftype, ncmds, sizeofcmds, flags = struct.unpack_from(
+        endian + "IIIIII", head, offset + 4)
+    cryptid = None
+    pos = offset + (32 if is64 else 28)
+    end = min(len(head), pos + sizeofcmds)
+    for _ in range(min(ncmds, 4096)):
+        if pos + 8 > end:
+            break
+        cmd, cmdsize = struct.unpack_from(endian + "II", head, pos)
+        if cmdsize < 8 or pos + cmdsize > offset + (32 if is64 else 28) \
+                + sizeofcmds + 8:
+            break
+        if cmd in (0x21, 0x2C) and pos + 20 <= len(head):  # LC_ENCRYPTION_INFO(_64)
+            cryptid = struct.unpack_from(endian + "I", head, pos + 16)[0]
+        pos += cmdsize
+    return {"arch": _MACHO_ARCH.get(cputype, f"cpu{cputype:#x}"),
+            "pie": bool(flags & 0x200000),  # MH_PIE
+            "cryptid": cryptid}
+
+
+def _macho_findings(head: bytes, where: str) -> tuple[list[Finding], dict]:
+    findings: list[Finding] = []
+    slices: list[dict] = []
+    unchecked = 0
+    if head[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+        is64 = head[:4] == b"\xca\xfe\xba\xbf"
+        if len(head) >= 8:
+            count = struct.unpack_from(">I", head, 4)[0]
+            step = 32 if is64 else 20
+            for i in range(min(count, 32)):
+                entry = 8 + i * step
+                if entry + step > len(head):
+                    unchecked += 1
+                    continue
+                offset = struct.unpack_from(
+                    ">Q" if is64 else ">I", head,
+                    entry + 8)[0]
+                parsed = _macho_slice(head, offset)
+                if parsed is None:
+                    unchecked += 1
+                else:
+                    slices.append(parsed)
+    else:
+        parsed = _macho_slice(head, 0)
+        if parsed is not None:
+            slices.append(parsed)
+    info: dict = {"slices": slices}
+    if not slices:
+        findings.append(Finding(
+            "AH080", "info", "Executable is not a readable Mach-O",
+            "The bundle executable's header didn't parse as Mach-O "
+            "(or its slices sit past the read window), so header "
+            "checks like PIE didn't run.",
+            _safe_name(where),
+            "Check the executable separately (file / otool -hv)."))
+        return findings, info
+    no_pie = [s["arch"] for s in slices if not s["pie"]]
+    if no_pie:
+        findings.append(Finding(
+            "AH110", "medium", "Executable not built as PIE (no ASLR)",
+            "MH_PIE is missing for slice(s): " + ", ".join(no_pie)
+            + ". Without position-independent code the executable "
+            "loads at a fixed address, which makes memory-corruption "
+            "exploits much easier to aim.",
+            f"{_safe_name(where)} MH_PIE missing ({', '.join(no_pie)})",
+            "Build with Xcode's default PIE setting (don't pass "
+            "-no_pie)."))
+    if unchecked:
+        findings.append(Finding(
+            "AH080", "info",
+            "Scan incomplete: some Mach-O slices not checked",
+            f"{unchecked} fat-binary slice(s) sit past the "
+            f"{_MAX_MACHO_HEAD // (1024 * 1024)} MiB header read "
+            "window, so their PIE flag went unchecked.",
+            _safe_name(where),
+            "Check the remaining slices with otool -hv."))
+    info["encrypted"] = any(s["cryptid"] for s in slices)
+    return findings, info
+
+
+def _key_file_findings(names: list[str]) -> list[Finding]:
+    findings: list[Finding] = []
+    for name in names:
+        lower = name.lower()
+        if lower.endswith((".p12", ".pfx")):
+            severity, what = "high", "PKCS#12 bundle (private key + cert)"
+        elif lower.endswith(".key"):
+            severity, what = "medium", "key file"
+        elif lower.endswith(".pem"):
+            severity, what = "low", "PEM file (cert or key)"
+        else:
+            continue
+        findings.append(Finding(
+            "AH112", severity, f"Key material in bundle: {name.rsplit('/', 1)[-1]}",
+            f"A {what} ships inside the app bundle. Anyone can unzip "
+            "the IPA and take it; if it's a private key, it is not "
+            "private anymore.",
+            _safe_name(name),
+            "Remove it from the bundle and rotate whatever it "
+            "protected. Public certs for pinning are the one "
+            "legit case — confirm that's what this is."))
+        if len(findings) >= 20:
+            break
+    return findings
+
+
+def _scan_ipa(path: Path, *, scan_secrets: bool,
+              include_sdks: bool = False,
+              include_endpoints: bool = False) -> ScanResult:
+    try:
+        archive = zipfile.ZipFile(path)
+    except _ZIP_ERRORS as exc:
+        raise ValueError(f"{path} is not a zip/IPA: {exc}") from exc
+
+    with archive:
+        infos = archive.infolist()
+        if len(infos) > _MAX_ENTRIES:
+            raise ValueError(f"IPA has {len(infos)} entries "
+                             f"(limit {_MAX_ENTRIES}); refusing to scan")
+        counts: dict[str, int] = {}
+        for info in infos:
+            counts[info.filename] = counts.get(info.filename, 0) + 1
+        names = list(counts)
+        dup_names = sorted(n for n, c in counts.items() if c > 1)
+        apps = sorted({m.group(1) for n in names
+                       if (m := _APP_PLIST_RE.match(n))})
+        if not apps:
+            raise ValueError(
+                "IPA has no Payload/*.app/Info.plist — not an iOS "
+                "app bundle (or a very creative one)")
+
+        findings: list[Finding] = []
+        if dup_names:
+            sample = ", ".join(_safe_name(n) for n in dup_names[:5])
+            findings.append(Finding(
+                "AH080", "info", "Duplicate zip entries",
+                f"{len(dup_names)} entr{'y has' if len(dup_names) == 1 else 'ies have'} "
+                f"more than one copy in the IPA ({sample}). Readers "
+                "disagree on which copy wins, so all Info.plist "
+                "copies were scanned and the worst result kept.",
+                sample,
+                "Rebuild the IPA without duplicate entries."))
+
+        primary_plist: dict = {}
+        primary_app = apps[0]
+        for app in apps[:8]:
+            plist_name = f"Payload/{app}/Info.plist"
+            copies = [i for i in infos if i.filename == plist_name]
+            for n, info in enumerate(copies):
+                try:
+                    blob = _read_bounded(archive, info,
+                                         _MAX_MANIFEST_BYTES)
+                except _ZIP_ERRORS as exc:
+                    raise ValueError(
+                        f"cannot read {plist_name}: {exc}") from exc
+                plist = _plist_dict(blob, plist_name)
+                # last copy is the one zip readers resolve to;
+                # earlier copies still get checked (hiding place)
+                if app == primary_app and n == len(copies) - 1:
+                    primary_plist = plist
+                findings.extend(_plist_findings(plist, plist_name))
+            if f"Payload/{app}/_CodeSignature/CodeResources" not in counts:
+                findings.append(Finding(
+                    "AH109", "high", "No code signature in bundle",
+                    f"Payload/{_safe_name(app)} has no "
+                    "_CodeSignature/CodeResources. Unsigned or "
+                    "signature-stripped build — it won't install on a "
+                    "stock device, and nothing vouches for its "
+                    "contents. (Presence check only; apkhawk doesn't "
+                    "verify signatures.)",
+                    f"Payload/{_safe_name(app)}/_CodeSignature/",
+                    "Sign the build properly; treat unsigned IPAs "
+                    "from the internet as hostile."))
+        if len(apps) > 8:
+            findings.append(Finding(
+                "AH080", "medium",
+                "Scan incomplete: extra .app bundles not checked",
+                f"{len(apps)} .app bundles under Payload/; only the "
+                "first 8 had their Info.plist checked.",
+                "Payload/",
+                "Inspect the extra bundles separately."))
+
+        manifest = Manifest(
+            package=str(primary_plist.get("CFBundleIdentifier") or ""),
+            version_name=str(
+                primary_plist.get("CFBundleShortVersionString") or ""),
+            version_code=str(primary_plist.get("CFBundleVersion") or ""),
+            application={
+                "label": str(primary_plist.get("CFBundleDisplayName")
+                             or primary_plist.get("CFBundleName") or ""),
+                "executable": str(
+                    primary_plist.get("CFBundleExecutable") or ""),
+                "minimum_os_version": str(
+                    primary_plist.get("MinimumOSVersion") or ""),
+                "platform": str(primary_plist.get("DTPlatformName") or ""),
+            },
+            permissions=_privacy_keys(primary_plist),
+            components=[Component(kind="url-scheme", name=f"{s}://")
+                        for s in _url_schemes(primary_plist)],
+        )
+        _scrub_labels(manifest)
+        result = ScanResult(target=str(path), manifest=manifest)
+        result.findings = findings
+
+        profiles = []
+        profile_names = [n for n in names
+                         if n.lower().endswith(".mobileprovision")]
+        for name in profile_names[:16]:
+            info = next(i for i in infos if i.filename == name)
+            try:
+                blob = _read_bounded(archive, info, _MAX_PROFILE_BYTES)
+            except (ValueError, *_ZIP_ERRORS):
+                result.findings.append(Finding(
+                    "AH108", "medium", "Provisioning profile embedded in IPA",
+                    "A provisioning profile is embedded but too large "
+                    "or unreadable to parse, so its entitlements "
+                    "(get-task-allow!) went unchecked.",
+                    _safe_name(name),
+                    "Inspect the profile separately; ship an App "
+                    "Store build for distribution."))
+                profiles.append({"path": _safe_name(name),
+                                 "unreadable": True})
+                continue
+            profile_findings, profile_info = _profile_findings(blob, name)
+            result.findings.extend(profile_findings)
+            profiles.append(profile_info)
+
+        macho_info: dict = {}
+        exe_name = manifest.application["executable"]
+        exe_path = f"Payload/{primary_app}/{exe_name}"
+        if exe_name and "/" not in exe_name and exe_path in counts:
+            info = next(i for i in infos if i.filename == exe_path)
+            head = bytearray()
+            try:
+                with archive.open(info) as fh:
+                    while len(head) < _MAX_MACHO_HEAD:
+                        chunk = fh.read(min(_CHUNK,
+                                            _MAX_MACHO_HEAD - len(head)))
+                        if not chunk:
+                            break
+                        head += chunk
+            except _ZIP_ERRORS:
+                head = bytearray()
+            macho_findings, macho_info = _macho_findings(
+                bytes(head), exe_path)
+            result.findings.extend(macho_findings)
+        elif exe_name:
+            result.findings.append(Finding(
+                "AH080", "medium",
+                "Scan incomplete: bundle executable not found",
+                f"Info.plist names CFBundleExecutable="
+                f"{_safe_name(exe_name)} but Payload/"
+                f"{_safe_name(primary_app)}/{_safe_name(exe_name)} "
+                "isn't in the IPA, so Mach-O header checks didn't run.",
+                f"Payload/{_safe_name(primary_app)}/Info.plist",
+                "Rebuild the IPA; a bundle without its executable "
+                "is broken or tampered with."))
+
+        result.findings.extend(_key_file_findings(names))
+
+        sha = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(_CHUNK), b""):
+                sha.update(chunk)
+        frameworks = sorted({
+            m.group(1) for n in names
+            if (m := re.match(
+                r"Payload/[^/]+\.app/Frameworks/([^/]+\.framework)/", n))})
+        extensions = sorted({
+            m.group(1) for n in names
+            if (m := re.match(r"Payload/[^/]+\.app/PlugIns/([^/]+\.appex)/",
+                              n))})
+        result.metadata = {
+            "kind": "ipa",
+            "size_bytes": path.stat().st_size,
+            "sha256": sha.hexdigest(),
+            "entries": len(infos),
+            "duplicate_entries": [_safe_name(n) for n in dup_names[:20]],
+            "apps": [_safe_name(a) for a in apps],
+            "minimum_os_version": manifest.application[
+                "minimum_os_version"],
+            "frameworks": [_safe_name(f) for f in frameworks[:50]],
+            "app_extensions": [_safe_name(e) for e in extensions[:50]],
+            "provisioning_profiles": profiles,
+            "code_signature_present": (
+                f"Payload/{primary_app}/_CodeSignature/CodeResources"
+                in counts),
+            "macho": macho_info,
+        }
+
+        collector = _EndpointCollector() if include_endpoints else None
+        secret_findings, budget_note = _secret_findings(
+            archive, infos, scan_secrets=scan_secrets,
+            endpoints=collector, http_all=True,
+            http_where="the app bundle")
+        result.findings.extend(secret_findings)
+        if budget_note:
+            result.metadata["scan_budget"] = budget_note
+        if collector is not None:
+            result.endpoints = collector.finalize()
+            result.endpoints_truncated = collector.truncated
+            result.endpoints_requested = True
+            if collector.truncated:
+                result.metadata["endpoints_truncated"] = (
+                    f"endpoint inventory capped at {_MAX_ENDPOINTS}; "
+                    "later endpoints were not listed")
+        if include_sdks:
+            # cn-sdk-atlas fingerprints are Android package names;
+            # pretending they apply to an IPA would be fake coverage.
+            result.sdk_source = ("cn-sdk-atlas fingerprints are "
+                                 "Android-only; skipped for .ipa")
+    result.findings = _dedupe_findings(result.findings)
     _sort(result)
     return result
 
@@ -1749,12 +2378,13 @@ def _secret_finding(pat: SecretPattern, where: str, secret: bytes,
                       "abuse is. (Evidence is redacted.)")
         elif severity == "medium":
             detail = ("A credential-shaped string is bundled in the "
-                      "APK. It may be test-mode, short-lived or "
+                      "app. It may be test-mode, short-lived or "
                       "meant to be public — verify before treating "
                       "it as compromised. (Evidence is redacted.)")
         else:
             detail = ("A credential-shaped string is bundled in the "
-                      "APK. Anything shipped in an APK is public — "
+                      "app. Anything shipped in an app bundle is "
+                      "public — "
                       "treat it as compromised. (Evidence is redacted.)")
         if pat.note:
             detail += " " + pat.note
@@ -1876,7 +2506,8 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
                  budget: _Budget, findings: list[Finding],
                  http_hosts: set[str], depth: int = 0,
                  endpoints: _EndpointCollector | None = None,
-                 unreadable: list[str] | None = None) -> None:
+                 unreadable: list[str] | None = None,
+                 http_all: bool = False) -> None:
     """Stream one entry through the secret/http patterns. Findings are
     deduped per pattern per entry; nested archives recurse a few
     levels (zip-in-zip used to be a silent hiding place: the inner
@@ -1957,7 +2588,8 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
                                         http_hosts=http_hosts,
                                         depth=depth + 1,
                                         endpoints=endpoints,
-                                        unreadable=unreadable)
+                                        unreadable=unreadable,
+                                        http_all=http_all)
                             except _ZIP_ERRORS:
                                 unreadable.append(
                                     f"{name}!{info.filename}")
@@ -2011,7 +2643,11 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
                         break
                     if key in found:
                         break
-        if name.lower().endswith(".dex"):
+        # AH056: dex only on Android (http strings in resources are
+        # mostly namespace URIs and dead text). An IPA has no dex;
+        # the executable and plists are where its http strings live,
+        # so the IPA pass sets http_all and takes every entry.
+        if http_all or name.lower().endswith(".dex"):
             for variant in variants:
                 for match in _HTTP_RE.finditer(variant):
                     host = match.group(1).decode("ascii", errors="replace").lower()
@@ -2022,7 +2658,9 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
 def _secret_findings(archive: zipfile.ZipFile,
                      infos: list[zipfile.ZipInfo], *,
                      scan_secrets: bool,
-                     endpoints: _EndpointCollector | None = None
+                     endpoints: _EndpointCollector | None = None,
+                     http_all: bool = False,
+                     http_where: str = "dex code"
                      ) -> tuple[list[Finding], str]:
     findings: list[Finding] = []
     http_hosts: set[str] = set()
@@ -2032,9 +2670,9 @@ def _secret_findings(archive: zipfile.ZipFile,
         name = info.filename
         if info.is_dir() or name == "AndroidManifest.xml":
             continue
-        if not scan_secrets and endpoints is None \
+        if not scan_secrets and endpoints is None and not http_all \
                 and not name.lower().endswith(".dex"):
-            continue  # AH056 only needs dex
+            continue  # AH056 only needs dex (or, http_all, everything)
         if budget.remaining <= 0:
             budget.exhausted = True
             break
@@ -2043,7 +2681,7 @@ def _secret_findings(archive: zipfile.ZipFile,
                 _scan_stream(fh, name, scan_secrets=scan_secrets,
                              budget=budget, findings=findings,
                              http_hosts=http_hosts, endpoints=endpoints,
-                             unreadable=unreadable)
+                             unreadable=unreadable, http_all=http_all)
         except _ZIP_ERRORS:
             # corrupt/encrypted/unsupported entry. used to be a bare
             # `continue`, i.e. a perfect hiding spot with a clean
@@ -2067,9 +2705,9 @@ def _secret_findings(archive: zipfile.ZipFile,
         sample = ", ".join(_safe_name(h) for h in sorted(http_hosts)[:5])
         findings.append(Finding(
             "AH056", "low", "Hardcoded http:// endpoints in code",
-            f"Found {len(http_hosts)} cleartext host(s) referenced in dex "
-            f"code ({sample}). Some may be dead strings; the live ones "
-            "leak traffic.",
+            f"Found {len(http_hosts)} cleartext host(s) referenced in "
+            f"{http_where} ({sample}). Some may be dead strings; the "
+            "live ones leak traffic.",
             sample,
             "Move endpoints to HTTPS.",
         ))

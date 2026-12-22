@@ -88,6 +88,14 @@ def to_json(result: ScanResult) -> str:
                       ensure_ascii=False)
 
 
+def _sdk_line(result: ScanResult) -> str:
+    m = result.manifest
+    if result.metadata.get("kind") == "ipa":
+        minimum = clean(result.metadata.get("minimum_os_version")) or "?"
+        return f"ios min {minimum}"
+    return f"min {m.min_sdk} / target {m.target_sdk}"
+
+
 def to_text(result: ScanResult) -> str:
     m = result.manifest
     counts = result.counts()
@@ -95,7 +103,7 @@ def to_text(result: ScanResult) -> str:
         f"APKHawk scan: {clean(result.target)}",
         f"  package : {clean(m.package) or '(unknown)'}"
         f"  version {clean(m.version_name) or '?'} ({clean(m.version_code) or '?'})",
-        f"  sdk     : min {m.min_sdk} / target {m.target_sdk}",
+        f"  sdk     : {_sdk_line(result)}",
         f"  score   : {result.score}/100 ({result.grade})   "
         + "  ".join(f"{s}={counts[s]}" for s in reversed(SEVERITIES)),
         "",
@@ -131,7 +139,7 @@ def to_markdown(result: ScanResult) -> str:
         + " · ".join(f"{s}: {counts[s]}" for s in reversed(SEVERITIES)),
         "",
         f"- Version: {md_cell(m.version_name) or '?'} ({md_cell(m.version_code) or '?'})",
-        f"- SDK: min {m.min_sdk} / target {m.target_sdk}",
+        f"- SDK: {_sdk_line(result)}",
         f"- Permissions: {len(m.permissions)} · Components: {len(m.components)}",
         "",
         "| Severity | Rule | Finding | Evidence |",
@@ -190,6 +198,10 @@ def _truncate(text: str, limit: int = 255) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+def _platform_tag(result: ScanResult) -> str:
+    return "ios" if result.metadata.get("kind") == "ipa" else "android"
+
+
 def to_sarif(result: ScanResult) -> str:
     uri = _sarif_uri(result.target)
     rules: dict[str, dict] = {}
@@ -214,7 +226,8 @@ def to_sarif(result: ScanResult) -> str:
             "fullDescription": {"text": clean(f.detail)},
             "help": {"text": clean(f.remediation or f.detail)},
             "defaultConfiguration": {"level": _LEVEL[f.severity]},
-            "properties": {"severity": f.severity, "tags": ["security", "android"]},
+            "properties": {"severity": f.severity,
+                           "tags": ["security", _platform_tag(result)]},
         })
         fingerprint = hashlib.sha256(
             f"{f.rule_id}|{uri}|{f.title}|{f.evidence}".encode()).hexdigest()
@@ -527,7 +540,7 @@ code{{background:#f1f5f9;padding:.05rem .3rem;border-radius:.25rem}}
 <ul>
 <li>Target: <code>{esc(result.target)}</code></li>
 <li>Version: {esc(m.version_name or '?')} ({esc(m.version_code or '?')})</li>
-<li>SDK: min {esc(m.min_sdk)} / target {esc(m.target_sdk)}</li>
+<li>SDK: {esc(_sdk_line(result))}</li>
 <li>Permissions: {len(m.permissions)} · Components: {len(m.components)}</li>
 </ul>
 <h2>Findings</h2>

@@ -38,12 +38,13 @@ _SCAN_ERRORS = (FileNotFoundError, ValueError, AxmlError, OSError,
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="apkhawk",
-        description="Static security scan for Android APKs and manifests. "
-                    "No decompiler, no Java, no network — just the manifest, "
-                    "the signing block, and a suspicious eye. "
+        description="Static security scan for Android APKs, iOS IPAs "
+                    "and manifests. No decompiler, no Java, no network — "
+                    "just the manifest/Info.plist, the signing bits, and "
+                    "a suspicious eye. "
                     "Subcommands: `apkhawk diff OLD NEW` compares two builds.",
     )
-    parser.add_argument("target", help="path to an .apk (or a plain/binary AndroidManifest.xml)")
+    parser.add_argument("target", help="path to an .apk / .ipa (or a plain/binary AndroidManifest.xml)")
     # type=str.lower everywhere a choice is taken: `--format SARIF`
     # and `--fail-on High` used to die (or, via the Action's boolean
     # inputs, silently do nothing) over capitalization.
@@ -63,10 +64,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="skip the bundled-credential scan")
     parser.add_argument("--no-dex", action="store_true",
                         help="skip the dex API-reference scan "
-                             "(AH090-AH096)")
+                             "(AH090-AH096, Android only)")
     parser.add_argument("--sdks", action="store_true",
                         help="also fingerprint bundled Chinese SDKs "
-                             "(cn-sdk-atlas data; uses an installed "
+                             "(Android only; cn-sdk-atlas data; uses an installed "
                              "cn-sdk-atlas if present, else the embedded "
                              "snapshot)")
     parser.add_argument("--endpoints", action="store_true",
@@ -88,11 +89,11 @@ def build_parser() -> argparse.ArgumentParser:
 def build_diff_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="apkhawk diff",
-        description="Compare two APKs/manifests: permissions, components, "
+        description="Compare two APKs/IPAs/manifests: permissions, components, "
                     "bundled SDKs, signing, score and new findings.",
     )
-    parser.add_argument("old", help="path to the old .apk / manifest")
-    parser.add_argument("new", help="path to the new .apk / manifest")
+    parser.add_argument("old", help="path to the old .apk / .ipa / manifest")
+    parser.add_argument("new", help="path to the new .apk / .ipa / manifest")
     parser.add_argument("-f", "--format", type=str.lower,
                         choices=sorted(_DIFF_FORMATTERS), default="text",
                         help="report format (default: text)")
@@ -105,7 +106,7 @@ def build_diff_parser() -> argparse.ArgumentParser:
                         help="skip the bundled-credential scan")
     parser.add_argument("--no-dex", action="store_true",
                         help="skip the dex API-reference scan "
-                             "(AH090-AH096)")
+                             "(AH090-AH096, Android only)")
     parser.add_argument("--no-sdks", action="store_true",
                         help="skip Chinese SDK fingerprinting (on by default for diff)")
     return parser

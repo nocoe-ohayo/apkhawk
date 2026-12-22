@@ -1,8 +1,9 @@
-name: "APKHawk APK Security Scan"
+name: "APKHawk APK/IPA Security Scan"
 description: >-
-  Static security scan for Android APKs — debuggable/exported/cleartext,
-  signing, bundled secrets, Chinese SDK fingerprints. Zero dependencies,
-  SARIF upload to GitHub code scanning built in.
+  Static security scan for Android APKs and iOS IPAs —
+  debuggable/exported/cleartext, ATS/entitlements, signing, bundled
+  secrets, Chinese SDK fingerprints. Zero dependencies, SARIF upload
+  to GitHub code scanning built in.
 author: "nocoe"
 branding:
   icon: "shield"
@@ -10,7 +11,7 @@ branding:
 
 inputs:
   apk-path:
-    description: "Path to the .apk (or AndroidManifest.xml) to scan"
+    description: "Path to the .apk / .ipa (or AndroidManifest.xml) to scan"
     required: true
   fail-on:
     description: "Fail the job if any finding is at least this severe (info|low|medium|high|critical). Empty = never fail on findings."

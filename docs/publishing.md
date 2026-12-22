@@ -40,6 +40,10 @@ python3 -m venv /tmp/apkhawk-clean
 both sdist and wheel, clean venv install, `--help` fine, sketchy
 manifest scan fine. just not uploaded.
 
+0.6.0 (ipa support) passed the same on 2026-12-22: twine check
+PASSED sdist+wheel, clean venv install, sketchy.ipa + sketchy
+manifest both scan. also not uploaded, same token wait.
+
 ## upload
 
 dry run first, testpypi:
