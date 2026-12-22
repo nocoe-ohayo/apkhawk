@@ -1555,6 +1555,123 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
                     "Enable the target or delete the alias.",
                 ))
 
+    # ---- more declarations that bite later (AH156-AH159) --------
+    # AH156: same component class declared twice, both enabled.
+    # AH142 is two providers one authority; this is one class
+    # name wearing two declarations (activity+activity, or
+    # activity+service — a class can't be both). Manifest merge
+    # is supposed to collapse these before the APK is built, so
+    # a duplicate in the shipped manifest is a merge collision:
+    # which copy's exported/permission/filter wins is not
+    # something to discover on a device. One copy disabled is
+    # the deliberate override shape and stays quiet. Relative
+    # ".Main" and fully-qualified spellings are the same class.
+    if app_enabled:
+        def _resolve_comp(name: str) -> str:
+            name = str(name).strip()
+            if name.startswith("."):
+                return (m.package or "") + name
+            if "." not in name and m.package:
+                return f"{m.package}.{name}"
+            return name
+
+        by_class: dict[str, list[str]] = {}
+        for comp in m.components:
+            if as_bool(comp.attrs.get("enabled")) is False:
+                continue
+            if not comp.name or comp.name == "(unnamed)":
+                continue
+            by_class.setdefault(
+                _resolve_comp(comp.name), []).append(comp.kind)
+        for cls in sorted(by_class):
+            kinds = by_class[cls]
+            if len(kinds) < 2:
+                continue
+            findings.append(_f(
+                "AH156", "medium",
+                f"Component declared twice: {cls}",
+                f"{cls} is declared {len(kinds)} times "
+                f"({' + '.join(kinds)}), all enabled. A class "
+                "can only be one component; manifest merge "
+                "should have collapsed this before packaging, "
+                "so the shipped manifest carries a collision "
+                "and which declaration's exported/permission/"
+                "intent-filters take effect is anyone's guess.",
+                f"component {cls} kinds={kinds}",
+                "Keep one declaration per component class; if "
+                "a library copy must lose, disable it "
+                "explicitly instead of shipping both enabled.",
+            ))
+
+    # AH157: installLocation=preferExternal. The app asks to
+    # live on shared/external storage: on old devices that
+    # storage is readable by other apps, the app vanishes when
+    # the card is unmounted, and widgets/services break. AXML
+    # carries the enum int (1), plain XML the string. auto (2)
+    # lets the system decide and internalOnly (0) is the safe
+    # one; neither is graded.
+    _install_loc = m.install_location
+    if str(_install_loc).strip() in ("preferExternal", "1") \
+            and not isinstance(_install_loc, bool):
+        findings.append(_f(
+            "AH157", "low",
+            "App prefers external install location",
+            "android:installLocation=\"preferExternal\" asks to "
+            "install on shared/external storage. That storage "
+            "is readable by other apps on old devices, the app "
+            "disappears when it's unmounted, and anything "
+            "security-shaped in the APK sits outside the "
+            "internal-storage sandbox assumptions.",
+            f"manifest/@installLocation={_install_loc}",
+            "Drop installLocation (internal by default) "
+            "unless this is a huge game that truly needs it.",
+        ))
+
+    # AH158: defaultToDeviceProtectedStorage=true moves the
+    # app's default storage to device-protected storage, which
+    # is available before first unlock and not protected by
+    # the user's credential. Direct-boot-aware alarms have a
+    # reason; making it the default for everything means
+    # tokens/databases written with ordinary APIs land in the
+    # weaker bucket without anyone choosing that per-file.
+    if as_bool(app.get("defaultToDeviceProtectedStorage")):
+        findings.append(_f(
+            "AH158", "medium",
+            "Default storage is device-protected (pre-unlock)",
+            "android:defaultToDeviceProtectedStorage=true "
+            "makes device-protected storage the default: "
+            "available before the user first unlocks, and not "
+            "encrypted under their credential. Ordinary "
+            "file/database writes land there too, not just "
+            "the direct-boot bits that need it.",
+            "application/@defaultToDeviceProtectedStorage=true",
+            "Keep credential-protected storage the default; "
+            "use createDeviceProtectedStorageContext only "
+            "for the data that must exist pre-unlock.",
+        ))
+
+    # AH159: preserveLegacyExternalStorage=true keeps legacy
+    # (pre-scoped) storage access across the Android 11
+    # upgrade. AH006 grades requestLegacyExternalStorage;
+    # this is its quieter sibling and was invisible. Once
+    # minSdk reaches 31 the platform ignores it, so grading
+    # it there would be a false positive — dead, not risky.
+    if as_bool(app.get("preserveLegacyExternalStorage")) \
+            and not (m.min_sdk is not None and m.min_sdk >= 31):
+        findings.append(_f(
+            "AH159", "low",
+            "Legacy external storage preserved on upgrade",
+            "android:preserveLegacyExternalStorage=true keeps "
+            "pre-scoped-storage file access alive when the "
+            "device upgrades to Android 11. It only applies "
+            "on that upgrade path, but it means the storage "
+            "migration still isn't done and broad shared-"
+            "storage access survives longer than intended.",
+            "application/@preserveLegacyExternalStorage=true",
+            "Migrate to scoped storage / MediaStore and drop "
+            "the attribute.",
+        ))
+
     # ---- odds and ends -------------------------------------------------------
     if not m.package:
         findings.append(_f(

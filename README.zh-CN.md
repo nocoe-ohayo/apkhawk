@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-117 条规则。id 从 AH001 到 AH155。每条 finding 有严重程度、
+121 条规则。id 从 AH001 到 AH159。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -159,6 +159,14 @@ pip install .
   没事。activity-alias 的 targetActivity 指向没声明的
   activity AH143 medium，target 被禁用 low，相对的 .Main
   按包名解析没事
+- 以后才咬人的声明 AH156-AH159：同一个组件类声明两遍都
+  启用 AH156 medium，.Main 和全限定名是同一个类，禁用
+  那份是故意覆盖，没事。installLocation=preferExternal
+  AH157 low，axml 枚举 int 也读，auto/internalOnly 没事。
+  defaultToDeviceProtectedStorage=true AH158 medium，默认
+  存储首次解锁前就能读，正常写法写的 token 也落那。
+  preserveLegacyExternalStorage AH159 low，AH006 那个
+  安静的兄弟，minSdk 31+ 平台不看它所以没事，死了不危险
 - 网络配置 AH070-AH075，现在深查：按 scope 报明文（证据里写
   域名，只放 loopback 是 low）、信任用户 CA、pin-set 过期 /
   30 天内到期 / expiration 读不懂（pin 过期 app 不会坏，
@@ -467,7 +475,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-605 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+618 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
 不需要样本二进制。

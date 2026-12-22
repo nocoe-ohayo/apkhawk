@@ -24,6 +24,7 @@ def manifest_from_tree(root: ElementNode) -> Manifest:
         shared_user_id=str(root.attrs.get("sharedUserId") or ""),
         shared_user_max_sdk=as_int(
             root.attrs.get("sharedUserMaxSdkVersion")),
+        install_location=root.attrs.get("installLocation"),
     )
 
     # Repeated <uses-sdk>: take the oldest reading of each level.

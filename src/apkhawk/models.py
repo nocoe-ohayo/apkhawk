@@ -95,6 +95,9 @@ class Manifest:
     # Root attrs, not application attrs, so they need their own home.
     shared_user_id: str = ""
     shared_user_max_sdk: int | None = None
+    # <manifest android:installLocation> raw value (AH157):
+    # "preferExternal" in plain XML, enum int 1 in AXML.
+    install_location: Any = None
     min_sdk: int | None = None
     target_sdk: int | None = None
     max_sdk: int | None = None

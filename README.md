@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-117 rules. ids AH001 to AH155. every finding got severity, evidence,
+121 rules. ids AH001 to AH159. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -188,6 +188,16 @@ inside) also sniffed.
   same provider twice quiet. activity-alias targetActivity
   point at no declared activity AH143 medium, target disabled
   low, relative .Main resolve against package quiet
+- declarations that bite later AH156-AH159: same component
+  class declared twice both enabled AH156 medium, .Main and
+  fully-qualified same class, disabled copy is deliberate
+  override quiet. installLocation=preferExternal AH157 low,
+  axml enum int read too, auto/internalOnly quiet.
+  defaultToDeviceProtectedStorage=true AH158 medium, default
+  storage readable before first unlock, token written normal
+  way land there too. preserveLegacyExternalStorage AH159
+  low, AH006 quieter sibling, minSdk 31+ platform ignore it
+  so quiet there, dead not risky
 - network config AH070-AH075, deep now: cleartext per scope (domains
   named in evidence, loopback-only is low), trusting user CA,
   pin-set expired / expiring in 30 days / unreadable expiration
@@ -508,7 +518,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-605 tests. they build own binary AXML (nsc/backup/fileprovider config
+618 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.
