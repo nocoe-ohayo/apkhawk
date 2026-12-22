@@ -120,6 +120,12 @@ def to_text(result: ScanResult) -> str:
         lines.append("")
     if result.suppressed:
         lines.append(f"({len(result.suppressed)} finding(s) suppressed by baseline)")
+    if result.rule_only or result.rule_exclude:
+        lines.append(
+            f"({result.rule_filtered_out} finding(s) removed by "
+            f"rule filter only={result.rule_only or '-'} "
+            f"exclude={result.rule_exclude or '-'}; score/counts/"
+            "--fail-on above cover only the kept rules)")
     if result.hidden_count:
         lines.append(f"({result.hidden_count} finding(s) below "
                      f"--min-severity {result.display_floor} hidden; "
@@ -153,6 +159,13 @@ def to_markdown(result: ScanResult) -> str:
     if result.suppressed:
         lines.append("")
         lines.append(f"_{len(result.suppressed)} finding(s) suppressed by baseline._")
+    if result.rule_only or result.rule_exclude:
+        lines.append("")
+        lines.append(
+            f"_{result.rule_filtered_out} finding(s) removed by "
+            f"rule filter only={result.rule_only or '-'} "
+            f"exclude={result.rule_exclude or '-'}; score/counts "
+            "cover only the kept rules._")
     if result.hidden_count:
         lines.append("")
         lines.append(f"_{result.hidden_count} finding(s) below "
@@ -552,3 +565,68 @@ code{{background:#f1f5f9;padding:.05rem .3rem;border-radius:.25rem}}
 </body>
 </html>
 """
+
+
+# ---- GitHub Actions workflow commands -------------------------------
+# `::error title=...::message` lines become annotations on the
+# run. No file=/line= property: an APK is a binary blob, there is
+# no honest source line to point at, and a fake one sends people
+# hunting through the wrong file. SARIF is the format for the
+# Security tab; this one is for plain CI logs.
+_GITHUB_LEVEL = {"critical": "error", "high": "error",
+                 "medium": "warning", "low": "notice",
+                 "info": "notice"}
+_GITHUB_CAP = 50
+
+
+def _gh_data(text) -> str:
+    """Escape a workflow-command message. clean() first (ANSI,
+    bidi, secrets, newlines flattened), then % so a finding
+    title carrying %0A can't forge a second command line."""
+    return clean(text).replace("%", "%25")
+
+
+def _gh_property(text) -> str:
+    """Property values (title=) also escape : and , which are
+    the property separators."""
+    return (_gh_data(text).replace(":", "%3A")
+            .replace(",", "%2C"))
+
+
+def to_github(result: ScanResult) -> str:
+    counts = result.counts()
+    summary = (
+        f"score {result.score}/100 ({result.grade}) "
+        + " ".join(f"{s}={counts[s]}"
+                   for s in reversed(SEVERITIES))
+        + f" package={result.manifest.package or '(unknown)'}")
+    if result.suppressed:
+        summary += (f" baseline_suppressed="
+                    f"{len(result.suppressed)}")
+    if result.rule_only or result.rule_exclude:
+        summary += (f" rule_filtered_out="
+                    f"{result.rule_filtered_out} "
+                    f"only={','.join(result.rule_only) or '-'} "
+                    f"exclude={','.join(result.rule_exclude) or '-'}")
+    if result.hidden_count:
+        summary += (f" hidden_below_{result.display_floor}="
+                    f"{result.hidden_count}")
+    visible = result.visible_findings
+    if len(visible) > _GITHUB_CAP:
+        summary += (f" annotations_capped={_GITHUB_CAP}"
+                    f"/{len(visible)}")
+    lines = [f"::notice title=apkhawk::{_gh_data(summary)}"]
+    for f in visible[:_GITHUB_CAP]:
+        title = _gh_property(f"{f.rule_id} {f.title}")
+        message = _gh_data(
+            f"[{f.severity}] {f.detail}"
+            + (f" evidence: {f.evidence}" if f.evidence else "")
+            + (f" fix: {f.remediation}" if f.remediation else ""))
+        lines.append(
+            f"::{_GITHUB_LEVEL[f.severity]} title={title}::{message}")
+    if not visible:
+        lines.append("::notice title=apkhawk::no findings"
+                     + (" at or above --min-severity "
+                        + result.display_floor
+                        if result.hidden_count else ""))
+    return "\n".join(lines) + "\n"

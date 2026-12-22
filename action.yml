@@ -22,7 +22,7 @@ inputs:
     required: false
     default: "info"
   format:
-    description: "Report format: text|json|markdown|sarif|html"
+    description: "Report format: text|json|markdown|sarif|html|github (github = workflow-command annotations in the log; SARIF upload only applies to sarif)"
     required: false
     default: "sarif"
   output:
@@ -47,6 +47,14 @@ inputs:
     default: "false"
   baseline:
     description: "Baseline file of known findings to suppress (from `apkhawk --write-baseline`); fail-on then only counts new findings"
+    required: false
+    default: ""
+  only-rule:
+    description: "Only keep findings for these rule ids, comma-separated (e.g. AH001,AH090); score and fail-on cover only the kept rules"
+    required: false
+    default: ""
+  exclude-rule:
+    description: "Drop findings for these rule ids, comma-separated; wins over only-rule"
     required: false
     default: ""
   upload-sarif:
@@ -95,6 +103,8 @@ runs:
         NO_DEX: ${{ inputs.no-dex }}
         UPLOAD_SARIF: ${{ inputs.upload-sarif }}
         BASELINE: ${{ inputs.baseline }}
+        ONLY_RULE: ${{ inputs.only-rule }}
+        EXCLUDE_RULE: ${{ inputs.exclude-rule }}
       run: |
         # Boolean/case inputs are strings here; normalize once so
         # `sdks: True`, `format: SARIF`, `fail-on: High` all work
@@ -145,6 +155,8 @@ runs:
         truthy "$NO_SECRETS" && args+=(--no-secrets)
         truthy "$NO_DEX" && args+=(--no-dex)
         [ -n "$BASELINE" ] && args+=(--baseline="$BASELINE")
+        [ -n "$ONLY_RULE" ] && args+=(--only-rule="$ONLY_RULE")
+        [ -n "$EXCLUDE_RULE" ] && args+=(--exclude-rule="$EXCLUDE_RULE")
         args+=(-- "$APK_PATH")
         set +e
         apkhawk "${args[@]}"

@@ -475,11 +475,25 @@ apkhawk app.apk --format json
 apkhawk app.apk --format markdown
 apkhawk app.apk --format sarif -o results.sarif
 apkhawk app.apk --format html -o report.html
+apkhawk app.apk --format github      # ci 日志里 ::error/::warning 标注
 apkhawk app.apk --min-severity high   # 只影响显示，分数还是全算
 apkhawk app.apk --fail-on high        # high 或更重就 exit 1
+apkhawk app.apk --only-rule AH001,AH090 --fail-on high   # 只卡子集
+apkhawk app.apk --exclude-rule AH007
 apkhawk app.apk --no-secrets
 apkhawk app.apk --no-dex
 ```
+
+github 格式是 workflow command，一条 finding 一个标注，
+上限 50，截了摘要会写。不编假 file/line，apk 是二进制
+块，security 标签页那个是 sarif。title/detail 都转义，
+构造的组件名伪造不了第二行 ::error。
+
+only/exclude-rule 不是显示过滤。分数和 --fail-on 只算
+留下的规则，报告写过滤掉几条，json 带 rule_filter。
+exclude 赢 only。id 打错 exit 2，only-rule 留下 0 条会
+大声警告，不装干净。baseline 在过滤之后写，所以
+baseline 文件只含留下的规则。
 
 比两个构建：
 
@@ -521,7 +535,8 @@ steps:
 
 inputs：`apk-path`（必填）、`fail-on`、`min-severity`、`format`
 （默认 `sarif`）、`output`（默认 `apkhawk.sarif`）、`sdks`、
-`endpoints`、`no-secrets`、`no-dex`、`baseline`、`upload-sarif`
+`endpoints`、`no-secrets`、`no-dex`、`baseline`、`only-rule`、
+`exclude-rule`、`upload-sarif`
 （默认 `true`）、`python-version`。
 outputs：`report-file`、`exit-code`。
 fork PR：SARIF 上传跳过，那里的 token 写不了 security events。
@@ -686,7 +701,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-845 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+856 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 resources.arsc 表、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，

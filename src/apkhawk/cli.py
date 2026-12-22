@@ -14,7 +14,8 @@ from .diff import (apply_baseline, baseline_document, diff_results,
 from .dynamic import (correlate_logcat, frida_script, logcat_to_text,
                       select_hooks)
 from .models import SEVERITIES, SEVERITY_RANK
-from .report import to_html, to_json, to_markdown, to_sarif, to_text
+from .report import (to_github, to_html, to_json, to_markdown,
+                     to_sarif, to_text)
 from .scanner import scan_path
 
 _FORMATTERS = {
@@ -23,6 +24,7 @@ _FORMATTERS = {
     "markdown": to_markdown,
     "sarif": to_sarif,
     "html": to_html,
+    "github": to_github,
 }
 
 _DIFF_FORMATTERS = {
@@ -66,6 +68,19 @@ def build_parser() -> argparse.ArgumentParser:
                         default="info",
                         help="hide findings below this severity in the report "
                              "(display only: score and --fail-on still count everything)")
+    parser.add_argument("--only-rule", action="append", default=[],
+                        metavar="AH001[,AH090]",
+                        help="only keep findings for these rule ids "
+                             "(repeatable, comma-separated). Score "
+                             "and --fail-on then cover only the "
+                             "kept rules; the report says how many "
+                             "were filtered out")
+    parser.add_argument("--exclude-rule", action="append",
+                        default=[], metavar="AH001[,AH090]",
+                        help="drop findings for these rule ids "
+                             "(repeatable, comma-separated; wins "
+                             "over --only-rule). Same score/"
+                             "--fail-on semantics as --only-rule")
     parser.add_argument("--no-secrets", action="store_true",
                         help="skip the bundled-credential scan")
     parser.add_argument("--no-dex", action="store_true",
@@ -218,8 +233,32 @@ def _emit(report: str, output: str | None) -> int | None:
     return None
 
 
+def _parse_rule_list(values: list[str]) -> list[str] | None:
+    """--only-rule AH001,ah090 --only-rule AH200 -> sorted ids.
+    None on a malformed id: a typo'd rule in CI must fail loud
+    (exit 2), not quietly gate on nothing."""
+    out: list[str] = []
+    for value in values:
+        for part in value.split(","):
+            rule = part.strip().upper()
+            if not rule:
+                continue
+            if len(rule) != 5 or not rule.startswith("AH") \
+                    or not rule[2:].isdigit():
+                return None
+            if rule not in out:
+                out.append(rule)
+    return sorted(out)
+
+
 def _scan_main(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
+    only_rules = _parse_rule_list(args.only_rule)
+    exclude_rules = _parse_rule_list(args.exclude_rule)
+    if only_rules is None or exclude_rules is None:
+        print("apkhawk: rule ids look like AH001 "
+              "(--only-rule/--exclude-rule)", file=sys.stderr)
+        return 2
     if _refuse_overwrite(args.output, [args.target]):
         return 2
     if _refuse_overwrite(args.write_baseline, [args.target],
@@ -243,6 +282,23 @@ def _scan_main(argv: list[str]) -> int:
                            include_sdks=args.sdks,
                            include_endpoints=args.endpoints,
                            scan_dex=not args.no_dex)
+        if only_rules or exclude_rules:
+            before = len(result.findings)
+            result.findings = [
+                f for f in result.findings
+                if (not only_rules or f.rule_id in only_rules)
+                and f.rule_id not in exclude_rules]
+            result.rule_only = only_rules
+            result.rule_exclude = exclude_rules
+            result.rule_filtered_out = before - len(result.findings)
+            if only_rules and before and not result.findings:
+                # All filtered out is either a clean subset or a
+                # typo'd id. Either way it must not look like a
+                # clean scan with no explanation.
+                print("apkhawk: warning: --only-rule "
+                      + ",".join(only_rules)
+                      + f" kept 0 of {before} findings; check "
+                      "the rule ids", file=sys.stderr)
         # read the old baseline before writing anything, just in case
         known = None
         if args.baseline:

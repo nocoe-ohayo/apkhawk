@@ -524,11 +524,27 @@ apkhawk app.apk --format json
 apkhawk app.apk --format markdown
 apkhawk app.apk --format sarif -o results.sarif
 apkhawk app.apk --format html -o report.html
+apkhawk app.apk --format github      # ::error/::warning annotations in ci log
 apkhawk app.apk --min-severity high   # display only, score still count all
 apkhawk app.apk --fail-on high        # exit 1 if high or worse
+apkhawk app.apk --only-rule AH001,AH090 --fail-on high   # gate on subset
+apkhawk app.apk --exclude-rule AH007
 apkhawk app.apk --no-secrets
 apkhawk app.apk --no-dex
 ```
+
+github format is workflow commands, one annotation per
+finding, capped 50 and summary say if capped. no fake
+file/line, apk is binary blob, sarif is security-tab one.
+title/detail escaped, crafted component name can't forge
+second ::error line.
+
+only/exclude-rule is not display filter. score and
+--fail-on cover kept rules only, report count filtered
+out, json carry rule_filter. exclude win over only.
+typo id exit 2, only-rule keep 0 warn loud, not silent
+clean. baseline write after filter, so baseline file
+only contain kept rules.
 
 diff two builds:
 
@@ -570,7 +586,8 @@ steps:
 
 inputs: `apk-path` (required), `fail-on`, `min-severity`, `format`
 (default `sarif`), `output` (default `apkhawk.sarif`), `sdks`,
-`endpoints`, `no-secrets`, `no-dex`, `baseline`, `upload-sarif`
+`endpoints`, `no-secrets`, `no-dex`, `baseline`, `only-rule`,
+`exclude-rule`, `upload-sarif`
 (default `true`), `python-version`.
 outputs: `report-file`, `exit-code`.
 fork PR: SARIF upload skipped, token there can't write security
@@ -743,7 +760,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-845 tests. they build own binary AXML (nsc/backup/fileprovider config
+856 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), resources.arsc table, real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

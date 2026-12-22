@@ -7,7 +7,7 @@ before actually posting, numbers move fast in this repo lol.
 real numbers, no inflation:
 
 - 165 rules, AH001-AH203
-- 845 tests, all passing at time of writing
+- 856 tests, all passing at time of writing
 - zero dependencies, python 3.10+, no network, no jvm
 - benchmark vs apkleaks in docs/benchmark.md, including where
   apkhawk loses. link it, don't hide it

@@ -190,6 +190,14 @@ class ScanResult:
     # `findings` (so score / --fail-on reflect only new stuff) but kept
     # here so reports can say how many were waved through.
     suppressed: list[Finding] = field(default_factory=list)
+    # --only-rule/--exclude-rule: findings removed before score /
+    # --fail-on / baseline, kept as a count so reports can say
+    # the filter was on. Unlike display_floor this one really
+    # does change the score -- that is the point of asking for
+    # a subset gate, and the report must not hide it.
+    rule_only: list[str] = field(default_factory=list)
+    rule_exclude: list[str] = field(default_factory=list)
+    rule_filtered_out: int = 0
 
     @property
     def visible_findings(self) -> list[Finding]:
@@ -227,6 +235,11 @@ class ScanResult:
             "findings": [f.to_dict() for f in self.visible_findings],
             "hidden_findings": self.hidden_count,
             "baseline_suppressed": len(self.suppressed),
+            "rule_filter": (
+                {"only": list(self.rule_only),
+                 "exclude": list(self.rule_exclude),
+                 "filtered_out": self.rule_filtered_out}
+                if self.rule_only or self.rule_exclude else None),
             "sdks": list(self.sdks),
             "sdk_source": self.sdk_source,
             "endpoints": list(self.endpoints),
