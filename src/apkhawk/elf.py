@@ -3,9 +3,10 @@ questions: is this .so aligned for 16 KB pages, and was it linked
 with the basic hardening flags (NX stack, RELRO, position
 independent)? That lives in the program headers. The dynamic
 section + dynamic symbol table get read too now (AH135-AH137:
-text relocations, full vs partial RELRO, stack canary) — still
-headers/tables only, never code, and only from a bounded prefix
-of the file the scanner streams.
+text relocations, full vs partial RELRO, stack canary), plus
+relocation tables, PT_GNU_PROPERTY and segment geometry
+(AH184-AH187) — still headers/tables only, never code, and
+only from a bounded prefix of the file the scanner streams.
 
 Android 15+ devices can run 16 KB page size, and Play wants apps
 targeting API 35+ to support it. For a 64-bit .so that means every
@@ -30,6 +31,8 @@ PT_LOAD = 1
 PT_DYNAMIC = 2
 PT_GNU_RELRO = 0x6474E552
 PT_GNU_STACK = 0x6474E551
+PT_GNU_PROPERTY = 0x6474E553
+EM_386, EM_ARM, EM_X86_64, EM_AARCH64 = 3, 40, 62, 183
 PF_X, PF_W, PF_R = 1, 2, 4
 ET_REL, ET_EXEC, ET_DYN = 1, 2, 3
 
@@ -73,6 +76,8 @@ class Segment:
     vaddr: int
     align: int
     filesz: int = 0
+    memsz: int = 0
+    paddr: int = 0
 
 
 @dataclass
@@ -100,6 +105,14 @@ class DynamicInfo:
     # Unbounded libc imports (strcpy & friends) from a fully
     # read .dynsym; empty when the symbol table wasn't read.
     unsafe_imports: tuple[str, ...] = ()
+    # DT_PLTGOT address (AH186: is the GOT inside RELRO when
+    # BIND_NOW claims full RELRO?) and relocation targets that
+    # land in an executable PT_LOAD (AH185). relocations_parsed
+    # is False when a table sat past the read prefix; found
+    # text relocations are still a positive claim then.
+    pltgot: int | None = None
+    text_relocations: tuple[int, ...] = ()
+    relocations_parsed: bool = False
 
 
 @dataclass
@@ -111,6 +124,14 @@ class ElfInfo:
     elf_type: int = ET_DYN    # e_type: DYN = shared lib / PIE
     segments: list[Segment] = field(default_factory=list)
     dynamic: DynamicInfo = field(default_factory=DynamicInfo)
+    entry: int = 0            # e_entry
+    file_size: int = 0        # real entry size (AH187 geometry)
+    # PT_GNU_PROPERTY feature bits (AH184): BTI/PAC on AArch64,
+    # IBT/SHSTK on x86. present-but-unparsed must not read as
+    # "not protected"; absent segment is not graded at all.
+    gnu_property_present: bool = False
+    gnu_property_parsed: bool = False
+    gnu_features: int | None = None
 
     @property
     def gnu_stack_flags(self) -> int | None:
@@ -142,6 +163,8 @@ class _Ehdr:
     phoff: int
     phentsize: int
     phnum: int
+    entry: int = 0
+    file_size: int = 0
 
     @property
     def table_end(self) -> int:
@@ -170,9 +193,11 @@ def read_ehdr(head: bytes, file_size: int) -> _Ehdr:
         raise ElfError("truncated ELF header")
     elf_type, machine = struct.unpack_from(pre + "HH", head, 16)
     if bits == 64:
+        entry = struct.unpack_from(pre + "Q", head, 24)[0]
         phoff = struct.unpack_from(pre + "Q", head, 32)[0]
         phentsize, phnum = struct.unpack_from(pre + "HH", head, 54)
     else:
+        entry = struct.unpack_from(pre + "I", head, 24)[0]
         phoff = struct.unpack_from(pre + "I", head, 28)[0]
         phentsize, phnum = struct.unpack_from(pre + "HH", head, 42)
     if phnum == 0xFFFF:
@@ -185,7 +210,7 @@ def read_ehdr(head: bytes, file_size: int) -> _Ehdr:
     if phentsize < _PHDR_SIZE[bits]:
         raise ElfError(f"e_phentsize {phentsize} too small")
     ehdr = _Ehdr(bits, endian, machine, elf_type, phoff,
-                 phentsize, phnum)
+                 phentsize, phnum, entry, file_size)
     if ehdr.table_end > file_size:
         raise ElfError("program header table past end of file")
     if phnum * phentsize > MAX_PHDR_TABLE_BYTES:
@@ -211,16 +236,21 @@ def read_segments(head: bytes, ehdr: _Ehdr) -> list[Segment]:
         p_type = struct.unpack_from(pre + "I", head, off)[0]
         if ehdr.bits == 64:
             p_flags = struct.unpack_from(pre + "I", head, off + 4)[0]
-            p_offset, p_vaddr = struct.unpack_from(pre + "QQ", head, off + 8)
-            p_filesz = struct.unpack_from(pre + "Q", head, off + 32)[0]
+            p_offset, p_vaddr, p_paddr = struct.unpack_from(
+                pre + "QQQ", head, off + 8)
+            p_filesz, p_memsz = struct.unpack_from(
+                pre + "QQ", head, off + 32)
             p_align = struct.unpack_from(pre + "Q", head, off + 48)[0]
         else:
-            p_offset, p_vaddr = struct.unpack_from(pre + "II", head, off + 4)
-            p_filesz = struct.unpack_from(pre + "I", head, off + 16)[0]
+            p_offset, p_vaddr, p_paddr = struct.unpack_from(
+                pre + "III", head, off + 4)
+            p_filesz, p_memsz = struct.unpack_from(
+                pre + "II", head, off + 16)
             p_flags = struct.unpack_from(pre + "I", head, off + 24)[0]
             p_align = struct.unpack_from(pre + "I", head, off + 28)[0]
         segments.append(Segment(p_type, p_flags, p_offset,
-                                p_vaddr, p_align, p_filesz))
+                                p_vaddr, p_align, p_filesz,
+                                p_memsz, p_paddr))
     return segments
 
 
@@ -228,10 +258,67 @@ def elf_info(ehdr: _Ehdr, segments: list[Segment],
              blob: bytes = b"") -> ElfInfo:
     loads = [LoadSegment(s.offset, s.vaddr, s.align)
              for s in segments if s.type == PT_LOAD]
+    present, parsed, features = _gnu_property(
+        blob, ehdr, segments) if blob else (False, False, None)
     return ElfInfo(ehdr.bits, ehdr.endian, ehdr.machine, loads,
                    elf_type=ehdr.elf_type, segments=segments,
                    dynamic=parse_dynamic(blob, ehdr, segments)
-                   if blob else DynamicInfo())
+                   if blob else DynamicInfo(),
+                   entry=ehdr.entry, file_size=ehdr.file_size,
+                   gnu_property_present=present,
+                   gnu_property_parsed=parsed,
+                   gnu_features=features)
+
+
+def _gnu_property(blob: bytes, ehdr: _Ehdr,
+                  segments: list[Segment]):
+    """(present, parsed, feature_bits) from PT_GNU_PROPERTY.
+
+    The note carries NT_GNU_PROPERTY_TYPE_0 properties; the
+    feature property type is processor-specific (AArch64
+    FEATURE_1_AND 0xc0000000: BTI|PAC; x86 FEATURE_1_AND
+    0xc0000002: IBT|SHSTK). A present segment whose note sits
+    past the read prefix comes back parsed=False — "could not
+    check", never "not protected" (AH184)."""
+    segment = next((s for s in segments
+                    if s.type == PT_GNU_PROPERTY), None)
+    if segment is None:
+        return False, False, None
+    if not segment.filesz or segment.filesz > 1024 * 1024 \
+            or segment.offset + segment.filesz > len(blob):
+        return True, False, None
+    pre = "<" if ehdr.endian == "little" else ">"
+    feature_type = {EM_AARCH64: 0xC0000000,
+                    EM_X86_64: 0xC0000002,
+                    EM_386: 0xC0000002}.get(ehdr.machine)
+    pos = segment.offset
+    end = segment.offset + segment.filesz
+    features: int | None = None
+    while pos + 12 <= end:
+        namesz, descsz, note_type = struct.unpack_from(
+            pre + "III", blob, pos)
+        name_at = pos + 12
+        desc_at = name_at + ((namesz + 3) & ~3)
+        next_at = desc_at + ((descsz + 3) & ~3)
+        if namesz > 64 or desc_at > end or next_at > end:
+            return True, False, None
+        name = blob[name_at:name_at + namesz].rstrip(b"\x00")
+        if name == b"GNU" and note_type == 5 \
+                and feature_type is not None:
+            at = desc_at
+            pad = 8 if ehdr.bits == 64 else 4
+            while at + 8 <= desc_at + descsz:
+                pr_type, pr_datasz = struct.unpack_from(
+                    pre + "II", blob, at)
+                if at + 8 + pr_datasz > desc_at + descsz:
+                    return True, False, None
+                if pr_type == feature_type and pr_datasz >= 4:
+                    features = struct.unpack_from(
+                        pre + "I", blob, at + 8)[0]
+                at += 8 + ((pr_datasz + pad - 1) & ~(pad - 1))
+        pos = next_at
+    # Segment read fine; no feature property = bits are 0.
+    return True, True, features if features is not None else 0
 
 
 def parse_elf(blob: bytes) -> ElfInfo:
@@ -252,6 +339,11 @@ _DT_NULL, _DT_NEEDED, _DT_HASH, _DT_STRTAB, _DT_SYMTAB = 0, 1, 4, 5, 6
 _DT_STRSZ, _DT_SYMENT, _DT_RPATH, _DT_TEXTREL = 10, 11, 15, 22
 _DT_RUNPATH = 29
 _DT_BIND_NOW, _DT_FLAGS = 24, 30
+_DT_PLTRELSZ, _DT_PLTGOT = 2, 3
+_DT_RELA, _DT_RELASZ, _DT_RELAENT = 7, 8, 9
+_DT_REL, _DT_RELSZ, _DT_RELENT = 17, 18, 19
+_DT_PLTREL, _DT_JMPREL = 20, 23
+_MAX_RELOCATIONS = 1_000_000
 _DT_GNU_HASH = 0x6FFFFEF5
 _DT_FLAGS_1 = 0x6FFFFFFB
 _DF_TEXTREL, _DF_BIND_NOW = 0x4, 0x8
@@ -312,6 +404,76 @@ def _dynsym_count(blob: bytes, pre: str, bits: int,
     return None
 
 
+
+def _text_relocations(blob: bytes, pre: str, bits: int,
+                      tags: dict[int, int],
+                      segments: list[Segment]):
+    """(offsets, all_tables_read): relocation targets landing
+    in an executable PT_LOAD (AH185).
+
+    Normal relocations patch .data.rel.ro / .got — writable
+    segments. One whose r_offset sits in the R+X load means
+    the loader patches code/rodata pages writable at load
+    time, DT_TEXTREL's quieter cousin. Tables: DT_RELA/DT_REL
+    plus DT_JMPREL (whose entry flavour DT_PLTREL names),
+    deduplicated by address since JMPREL usually points into
+    the main table."""
+    tables: list[tuple[int, int, int, bool]] = []
+    if _DT_RELA in tags and tags.get(_DT_RELASZ):
+        tables.append((tags[_DT_RELA], tags[_DT_RELASZ],
+                       tags.get(_DT_RELAENT,
+                                24 if bits == 64 else 12), True))
+    if _DT_REL in tags and tags.get(_DT_RELSZ):
+        tables.append((tags[_DT_REL], tags[_DT_RELSZ],
+                       tags.get(_DT_RELENT,
+                                16 if bits == 64 else 8), False))
+    if _DT_JMPREL in tags and tags.get(_DT_PLTRELSZ):
+        is_rela = tags.get(_DT_PLTREL) == _DT_RELA
+        tables.append((tags[_DT_JMPREL], tags[_DT_PLTRELSZ],
+                       24 if bits == 64 and is_rela else
+                       16 if bits == 64 else
+                       12 if is_rela else 8, is_rela))
+    if not tables:
+        return (), True
+    exec_ranges = [(s.vaddr, s.vaddr + max(s.memsz, s.filesz))
+                   for s in segments
+                   if s.type == PT_LOAD and s.flags & PF_X]
+    found: list[int] = []
+    all_read = True
+    seen_tables: set[tuple[int, int]] = set()
+    budget = _MAX_RELOCATIONS
+    for addr, size, ent, _is_rela in tables:
+        if (addr, size) in seen_tables:
+            continue
+        seen_tables.add((addr, size))
+        minimum = 16 if bits == 64 else 8
+        if ent < minimum or ent > 256 or size % ent:
+            all_read = False
+            continue
+        count = size // ent
+        if count > budget:
+            all_read = False
+            continue
+        budget -= count
+        off = _vaddr_to_offset(segments, addr)
+        if off is None or off + size > len(blob):
+            all_read = False
+            continue
+        for i in range(count):
+            if bits == 64:
+                r_offset = struct.unpack_from(
+                    pre + "Q", blob, off + i * ent)[0]
+            else:
+                r_offset = struct.unpack_from(
+                    pre + "I", blob, off + i * ent)[0]
+            if any(lo <= r_offset < hi
+                   for lo, hi in exec_ranges):
+                found.append(r_offset)
+                if len(found) >= 64:
+                    return tuple(found), all_read
+    return tuple(found), all_read
+
+
 def parse_dynamic(blob: bytes, ehdr: _Ehdr,
                   segments: list[Segment]) -> DynamicInfo:
     """Read PT_DYNAMIC (+ .dynsym names) from a file prefix.
@@ -358,6 +520,10 @@ def parse_dynamic(blob: bytes, ehdr: _Ehdr,
                      or bool(tags.get(_DT_FLAGS_1, 0) & _DF_1_NOW))
     info.textrel = (_DT_TEXTREL in tags
                     or bool(tags.get(_DT_FLAGS, 0) & _DF_TEXTREL))
+    if _DT_PLTGOT in tags:
+        info.pltgot = tags[_DT_PLTGOT]
+    info.text_relocations, info.relocations_parsed = \
+        _text_relocations(blob, pre, ehdr.bits, tags, segments)
 
     # DT_NEEDED / RPATH strings need only .dynstr, not .dynsym.
     # Decode them only when the whole string table is inside the
@@ -401,16 +567,27 @@ def parse_dynamic(blob: bytes, ehdr: _Ehdr,
     if total is None or symtab + total * syment > len(blob):
         return info
     names = set()
+    undefined = set()
     for i in range(total):
-        name_off = struct.unpack_from(
-            pre + "I", blob, symtab + i * syment)[0]
+        at = symtab + i * syment
+        name_off = struct.unpack_from(pre + "I", blob, at)[0]
         if name_off == 0 or name_off >= strsz:
             continue
         start = strtab + name_off
         end = blob.find(b"\x00", start, strtab + strsz)
         if end == -1 or end - start > 256:
             continue
-        names.add(blob[start:end].decode("ascii", errors="replace"))
+        name = blob[start:end].decode("ascii", errors="replace")
+        names.add(name)
+        # st_shndx == SHN_UNDEF (0) is an import; a defined
+        # symbol is this lib's own implementation. A lib that
+        # defines its own strcpy is not importing the unbounded
+        # one (AH149 false positive), while a defined
+        # __stack_chk_fail still proves canary instrumentation.
+        shndx_at = at + (6 if ehdr.bits == 64 else 14)
+        if shndx_at + 2 <= len(blob) and struct.unpack_from(
+                pre + "H", blob, shndx_at)[0] == 0:
+            undefined.add(name)
     info.canary = "__stack_chk_fail" in names
     info.fortify_imports = sum(
         1 for n in names if n.startswith("__") and n.endswith("_chk")
@@ -418,7 +595,7 @@ def parse_dynamic(blob: bytes, ehdr: _Ehdr,
     # Unbounded string imports (AH149). The _chk FORTIFY variants
     # are different names and don't land here; memcpy/memset are
     # length-taking and stay out.
-    info.unsafe_imports = tuple(sorted(names & {
+    info.unsafe_imports = tuple(sorted(undefined & {
         "gets", "strcpy", "strcat", "stpcpy", "sprintf",
         "vsprintf"}))
     return info

@@ -33,8 +33,9 @@ from .arsc import ArscError, parse_resources
 from .axml import AxmlError, parse_xml_bytes
 from .checks import run_manifest_checks
 from .dex import DexError, dex_findings, parse_dex
-from .elf import (ET_DYN, ET_EXEC, PAGE_16K, PF_X, ElfError, ElfInfo,
-                  elf_info, read_ehdr, read_segments)
+from .elf import (EM_AARCH64, EM_X86_64, ET_DYN, ET_EXEC, PAGE_16K,
+                  PF_W, PF_X, PT_GNU_RELRO, PT_LOAD, ElfError,
+                  ElfInfo, elf_info, read_ehdr, read_segments)
 from .manifest import manifest_from_tree
 from .models import Component, Finding, Manifest, ScanResult, as_bool
 from .x509 import parse_certificate, parse_pkcs7
@@ -1382,6 +1383,134 @@ def _hardening_findings(elf: ElfInfo, name: str,
             "Build with -D_FORTIFY_SOURCE=2 (current NDK "
             "default) and replace unbounded copies with "
             "length-taking ones."))
+    # AH184: PT_GNU_PROPERTY present but BTI/PAC (arm64) or
+    # IBT/SHSTK (x86_64) feature bits missing. Absent segment
+    # is not graded — old toolchains ship none and that alone
+    # is not a finding; a property note that promises nothing
+    # is a build that opted out. Present-but-unparsed (past
+    # the read prefix) is not claimed either.
+    if elf.gnu_property_present and elf.gnu_property_parsed \
+            and elf.machine in (EM_AARCH64, EM_X86_64):
+        features = elf.gnu_features or 0
+        names = ("BTI", "PAC") if elf.machine == EM_AARCH64 \
+            else ("IBT", "SHSTK")
+        missing = [name for bit, name in enumerate(names)
+                   if not features & (1 << bit)]
+        if missing:
+            tags.append("no_branch_protection")
+            findings.append(Finding(
+                "AH184", "low",
+                f"Native library without branch protection: "
+                f"{base}",
+                f"{name} carries a PT_GNU_PROPERTY note but "
+                f"its feature bits ({features:#x}) don't "
+                f"promise {'/'.join(missing)}. Without "
+                + ("BTI/PAC, indirect branches and return "
+                   "addresses get no hardware check on "
+                   "arm64 devices that enforce them"
+                   if elf.machine == EM_AARCH64 else
+                   "IBT/SHSTK, indirect branches and return "
+                   "addresses get no CET check")
+                + ". Usually -mbranch-protection / "
+                "-fcf-protection was turned off or an SDK "
+                "built the .so without it.",
+                f"{name} GNU_PROPERTY features={features:#x} "
+                f"missing {'/'.join(missing)}",
+                "Rebuild with branch protection "
+                "(-mbranch-protection=standard on arm64, "
+                "-fcf-protection on x86_64) or update the "
+                "SDK shipping this .so."))
+    # AH185: relocation targets in an executable PT_LOAD.
+    if dyn.parsed and dyn.text_relocations:
+        tags.append("text_relocations")
+        shown = ", ".join(f"{off:#x}"
+                          for off in dyn.text_relocations[:6])
+        findings.append(Finding(
+            "AH185", "medium",
+            f"Native library relocations patch executable "
+            f"pages: {base}",
+            f"{name}: {len(dyn.text_relocations)}+ "
+            f"relocation(s) target the executable PT_LOAD "
+            f"({shown}). The loader has to map code/rodata "
+            "pages writable to apply them, so they don't "
+            "stay read-only — DT_TEXTREL's quieter cousin, "
+            "and a write primitive there rewrites code. "
+            "Normal relocations patch .data.rel.ro/.got in "
+            "the writable load.",
+            f"{name} reloc targets in exec load: {shown}",
+            "Rebuild all objects with -fPIC and link "
+            "-Wl,-z,text so this fails at build time."))
+    # AH186: BIND_NOW claims full RELRO, but DT_PLTGOT sits
+    # outside PT_GNU_RELRO — the GOT stays writable anyway.
+    # (No RELRO is AH117, no BIND_NOW is AH136; this is the
+    # geometry lying about which one you got.)
+    if dyn.parsed and dyn.bind_now and elf.has_relro \
+            and dyn.pltgot is not None:
+        relro_ranges = [
+            (s.vaddr, s.vaddr + max(s.memsz, s.filesz))
+            for s in elf.segments if s.type == PT_GNU_RELRO]
+        if not any(lo <= dyn.pltgot < hi
+                   for lo, hi in relro_ranges):
+            tags.append("got_outside_relro")
+            ranges = ", ".join(f"{lo:#x}-{hi:#x}"
+                               for lo, hi in relro_ranges)
+            findings.append(Finding(
+                "AH186", "medium",
+                f"Native library GOT outside RELRO despite "
+                f"BIND_NOW: {base}",
+                f"{name} has DT_BIND_NOW and PT_GNU_RELRO "
+                f"({ranges}), which reads as full RELRO — "
+                f"but DT_PLTGOT ({dyn.pltgot:#x}) sits "
+                "outside the RELRO segment, so the GOT "
+                "stays writable after relocation and a "
+                "write primitive can still hijack a PLT "
+                "entry. Custom linker script geometry, "
+                "usually.",
+                f"{name} DT_PLTGOT={dyn.pltgot:#x} "
+                f"RELRO={ranges}",
+                "Fix the linker script so .got falls inside "
+                "the RELRO segment, or rebuild with a "
+                "current NDK's default script."))
+    # AH187: PT_LOAD geometry that can't be what it claims.
+    geometry: list[str] = []
+    for seg in elf.segments:
+        if seg.type != PT_LOAD:
+            continue
+        if seg.filesz > seg.memsz:
+            geometry.append(
+                f"PT_LOAD filesz {seg.filesz} > memsz "
+                f"{seg.memsz}")
+        if elf.file_size and seg.filesz \
+                and seg.offset + seg.filesz > elf.file_size:
+            geometry.append(
+                f"PT_LOAD offset+filesz "
+                f"{seg.offset + seg.filesz} past EOF "
+                f"{elf.file_size}")
+        if seg.vaddr + seg.memsz >= (1 << elf.bits) \
+                and seg.memsz:
+            geometry.append(
+                f"PT_LOAD vaddr+memsz wraps "
+                f"({seg.vaddr:#x}+{seg.memsz:#x})")
+        if seg.align > 1 and not seg.align & (seg.align - 1) \
+                and (seg.vaddr - seg.offset) % seg.align:
+            geometry.append(
+                f"PT_LOAD vaddr/offset not congruent mod "
+                f"p_align {seg.align}")
+    if geometry:
+        tags.append("bad_load_geometry")
+        shown = "; ".join(sorted(set(geometry))[:4])
+        findings.append(Finding(
+            "AH187", "medium",
+            f"Native library load segment geometry is "
+            f"broken: {base}",
+            f"{name}: {shown}. A linker doesn't emit load "
+            "segments like that; the loader either refuses "
+            "the library or maps something other than what "
+            "the headers describe. Hand-edited phdrs or a "
+            "protector/packer rewriting them.",
+            f"{name} {shown}",
+            "Rebuild the .so with a real linker; treat "
+            "hand-edited program headers as tampered."))
     if dyn.parsed and dyn.canary is False:
         tags.append("no_canary")
         findings.append(Finding(
@@ -1405,7 +1534,9 @@ def _native_findings(path: Path, archive: zipfile.ZipFile,
     hardening: dict[str, list[str]] = {
         "exec_stack_or_wx": [], "no_relro": [], "not_dyn": [],
         "textrel": [], "partial_relro": [], "no_canary": [],
-        "rpath": [], "unsafe_imports": []}
+        "rpath": [], "unsafe_imports": [],
+        "no_branch_protection": [], "text_relocations": [],
+        "got_outside_relro": [], "bad_load_geometry": []}
     hardening_checked = 0
     checked = skipped_32 = unreadable = stored_checked = 0
     stored_skipped_extract = 0

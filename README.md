@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-145 rules. ids AH001 to AH183. every finding got severity, evidence,
+149 rules. ids AH001 to AH187. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -346,7 +346,19 @@ inside) also sniffed.
   dependency loaded by relative path medium, $ORIGIN and
   absolute system path quiet. unbounded libc import AH149
   gets medium, strcpy/strcat/sprintf low, _chk variant quiet.
-  json metadata native_hardening list which lib tripped what
+  json metadata native_hardening list which lib tripped what.
+  deeper now AH184-AH187: PT_GNU_PROPERTY note present but
+  BTI/PAC (arm64) or IBT/SHSTK (x86_64) bit missing AH184 low,
+  no property segment quiet, old toolchain not graded.
+  relocation table read (RELA/REL/JMPREL), target land in
+  executable PT_LOAD AH185 medium, loader patch code page
+  writable, normal .data.rel.ro/.got target quiet. BIND_NOW +
+  RELRO but DT_PLTGOT outside RELRO segment AH186 medium, full
+  RELRO on paper GOT still writable. PT_LOAD geometry broken
+  AH187 medium: filesz > memsz, offset+filesz past EOF,
+  vaddr+memsz wrap, vaddr/offset not congruent mod p_align.
+  dynsym defined vs undefined split too, lib define own strcpy
+  not import anymore
 - resources.arsc AH176-AH179 now parsed for real, package/type/
   config chunks down to the value. @7f0d0001 resolve to exact
   res/xml file, per config, so unreferenced sample config stop
@@ -586,7 +598,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-706 tests. they build own binary AXML (nsc/backup/fileprovider config
+721 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), resources.arsc table, real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

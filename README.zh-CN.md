@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-145 条规则。id 从 AH001 到 AH183。每条 finding 有严重程度、
+149 条规则。id 从 AH001 到 AH187。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -310,7 +310,18 @@ pip install .
   路径没事。无界 libc 导入 AH149 gets medium，
   strcpy/strcat/sprintf low，_chk 变体没事。表在 8 MiB
   读取前缀之外就是没查到，不下否定结论。json 元数据
-  native_hardening 列哪个库触发了什么
+  native_hardening 列哪个库触发了什么。再深一层
+  AH184-AH187：PT_GNU_PROPERTY note 在但 BTI/PAC（arm64）
+  或 IBT/SHSTK（x86_64）位缺失 AH184 low，没 property 段
+  不报，旧工具链不评。重定位表真读（RELA/REL/JMPREL），
+  目标落在可执行 PT_LOAD 里 AH185 medium，loader 要把
+  代码页改可写才能打补丁，正常 .data.rel.ro/.got 目标
+  没事。BIND_NOW + RELRO 但 DT_PLTGOT 在 RELRO 段外
+  AH186 medium，纸面 full RELRO，GOT 照样可写。PT_LOAD
+  几何坏了 AH187 medium：filesz > memsz、offset+filesz
+  超 EOF、vaddr+memsz 回绕、vaddr/offset 对 p_align 不
+  同余。dynsym 还分 defined/undefined，自己定义 strcpy
+  的库不再算导入
 - resources.arsc AH176-AH179 现在真解析，package/type/config
   chunk 一路读到 value。@7f0d0001 解析到确切 res/xml 文件，
   按 config 分，没被引用的样本配置不再被当成活的来评。
@@ -539,7 +550,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-706 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+721 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 resources.arsc 表、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
