@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-109 rules. ids AH001 to AH147. every finding got severity, evidence,
+113 rules. ids AH001 to AH151. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -299,8 +299,12 @@ inside) also sniffed.
   but no DT_BIND_NOW is partial RELRO low AH136, .dynsym fully
   read and no __stack_chk_fail import is no canary low AH137.
   tables past the 8 MiB read prefix mean not checked, negative
-  claim not made. json metadata native_hardening list which
-  lib tripped what
+  claim not made. DT_NEEDED/RPATH string decoded too AH148:
+  relative/empty(=cwd)/shared-storage search path medium,
+  dependency loaded by relative path medium, $ORIGIN and
+  absolute system path quiet. unbounded libc import AH149
+  gets medium, strcpy/strcat/sprintf low, _chk variant quiet.
+  json metadata native_hardening list which lib tripped what
 - embedded payload AH139: nested .apk / non-classes .dex /
   assets jar medium, .so outside lib/<abi>/ low. code manifest
   never declare, dropper/plugin shape. normal classes.dex +
@@ -338,6 +342,13 @@ which extension. broken extension plist is AH080, not dead scan:
   medium, voip/bluetooth/processing low, fetch + remote-
   notification quiet. app keep sensing with screen off, explain
   it in privacy label
+- profile for wrong app AH150: main app embedded profile
+  application-identifier bundle part != CFBundleIdentifier
+  medium, wildcard TEAM.* / TEAM.com.example.* quiet,
+  extension profile not compared, it name extension on purpose.
+  empty privacy usage description AH151 low, key present but
+  string empty, prompt show blank reason, inventory AH107
+  still list it
 - plus same secret grep + http endpoint + --endpoints pass over
   every bundle file. GoogleService-Info.plist key downgraded low,
   same as google-services.json, it ship by design
@@ -449,8 +460,9 @@ for finding in result.findings:
 - native check is headers/tables only. p_align + zip offset +
   phdr flags + PT_DYNAMIC/.dynsym names, that's it. don't load
   the .so, don't see code that assume 4 KB page at runtime
-  (mmap length, mprotect...), FORTIFY counted in metadata only
-  not graded, canary absence on tiny lib can be legit, finding
+  (mmap length, mprotect...), unsafe-import check is import
+  names only, careful strcpy still flag low, canary absence
+  on tiny lib can be legit, finding
   say so. .so inside nested zip/jar not checked. ready=true mean
   headers line up, not guarantee app actually run on 16 KB device
 - deep link: autoVerify taken at face value. offline tool can't
@@ -482,7 +494,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-568 tests. they build own binary AXML (nsc/backup/fileprovider config
+586 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

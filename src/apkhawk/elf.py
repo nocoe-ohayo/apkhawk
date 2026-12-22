@@ -91,6 +91,15 @@ class DynamicInfo:
     textrel: bool = False
     canary: bool | None = None
     fortify_imports: int | None = None
+    # DT_NEEDED names and DT_RPATH/DT_RUNPATH strings, decoded
+    # only when .dynstr was fully inside the read prefix —
+    # empty means "none seen", which is not claimed as "none
+    # there" when the string table wasn't reachable (AH148).
+    needed: tuple[str, ...] = ()
+    rpaths: tuple[str, ...] = ()
+    # Unbounded libc imports (strcpy & friends) from a fully
+    # read .dynsym; empty when the symbol table wasn't read.
+    unsafe_imports: tuple[str, ...] = ()
 
 
 @dataclass
@@ -239,8 +248,9 @@ def parse_elf(blob: bytes) -> ElfInfo:
 # __stack_chk_fail in .dynsym is the stack canary's import — its
 # absence in a fully-read symbol table means no canary (or no
 # function the compiler thought needed one; the finding says so).
-_DT_NULL, _DT_HASH, _DT_STRTAB, _DT_SYMTAB = 0, 4, 5, 6
-_DT_STRSZ, _DT_SYMENT, _DT_TEXTREL = 10, 11, 22
+_DT_NULL, _DT_NEEDED, _DT_HASH, _DT_STRTAB, _DT_SYMTAB = 0, 1, 4, 5, 6
+_DT_STRSZ, _DT_SYMENT, _DT_RPATH, _DT_TEXTREL = 10, 11, 15, 22
+_DT_RUNPATH = 29
 _DT_BIND_NOW, _DT_FLAGS = 24, 30
 _DT_GNU_HASH = 0x6FFFFEF5
 _DT_FLAGS_1 = 0x6FFFFFFB
@@ -323,6 +333,11 @@ def parse_dynamic(blob: bytes, ehdr: _Ehdr,
     if dynamic.offset + count * entry > len(blob):
         return info  # prefix didn't reach the whole segment
     tags: dict[int, int] = {}
+    # DT_NEEDED repeats (one per library) and RPATH/RUNPATH are
+    # string-table offsets, so the first-wins tags dict would
+    # lose all but one — collect those separately (AH148).
+    needed_offsets: list[int] = []
+    rpath_offsets: list[int] = []
     for i in range(count):
         off = dynamic.offset + i * entry
         if ehdr.bits == 64:
@@ -331,6 +346,11 @@ def parse_dynamic(blob: bytes, ehdr: _Ehdr,
             tag, value = struct.unpack_from(pre + "iI", blob, off)
         if tag == _DT_NULL:
             break
+        if tag == _DT_NEEDED and len(needed_offsets) < 512:
+            needed_offsets.append(value)
+        elif tag in (_DT_RPATH, _DT_RUNPATH) \
+                and len(rpath_offsets) < 16:
+            rpath_offsets.append(value)
         tags.setdefault(tag, value)
     info.parsed = True
     info.bind_now = (_DT_BIND_NOW in tags
@@ -338,6 +358,31 @@ def parse_dynamic(blob: bytes, ehdr: _Ehdr,
                      or bool(tags.get(_DT_FLAGS_1, 0) & _DF_1_NOW))
     info.textrel = (_DT_TEXTREL in tags
                     or bool(tags.get(_DT_FLAGS, 0) & _DF_TEXTREL))
+
+    # DT_NEEDED / RPATH strings need only .dynstr, not .dynsym.
+    # Decode them only when the whole string table is inside the
+    # prefix; a truncated table means not claimed, not "clean".
+    if _DT_STRTAB in tags:
+        strtab0 = _vaddr_to_offset(segments, tags[_DT_STRTAB])
+        strsz0 = tags.get(_DT_STRSZ, 0)
+        if strtab0 is not None and strsz0 \
+                and strtab0 + strsz0 <= len(blob):
+            def dynstr(offset: int) -> str | None:
+                if offset >= strsz0:
+                    return None
+                start = strtab0 + offset
+                end = blob.find(b"\x00", start, strtab0 + strsz0)
+                if end == -1 or end - start > 512:
+                    return None
+                return blob[start:end].decode(
+                    "utf-8", errors="replace")
+
+            info.needed = tuple(
+                s for s in (dynstr(o) for o in needed_offsets)
+                if s)
+            info.rpaths = tuple(
+                s for s in (dynstr(o) for o in rpath_offsets)
+                if s is not None)
 
     # Symbol names, for the canary + FORTIFY imports.
     if _DT_SYMTAB not in tags or _DT_STRTAB not in tags:
@@ -370,4 +415,10 @@ def parse_dynamic(blob: bytes, ehdr: _Ehdr,
     info.fortify_imports = sum(
         1 for n in names if n.startswith("__") and n.endswith("_chk")
         and n != "__stack_chk_fail")
+    # Unbounded string imports (AH149). The _chk FORTIFY variants
+    # are different names and don't land here; memcpy/memset are
+    # length-taking and stay out.
+    info.unsafe_imports = tuple(sorted(names & {
+        "gets", "strcpy", "strcat", "stpcpy", "sprintf",
+        "vsprintf"}))
     return info

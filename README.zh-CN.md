@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-109 条规则。id 从 AH001 到 AH147。每条 finding 有严重程度、
+113 条规则。id 从 AH001 到 AH151。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -265,8 +265,12 @@ pip install .
   这个库没 ASLR。dynamic section 现在真读了 AH135-AH137：
   DT_TEXTREL 文本重定位 medium，有 RELRO 段但没 DT_BIND_NOW
   是 partial RELRO low AH136，.dynsym 完整读完且没导入
-  __stack_chk_fail 是没 canary low AH137。表在 8 MiB 读取
-  前缀之外就是没查到，不下否定结论。json 元数据
+  __stack_chk_fail 是没 canary low AH137。DT_NEEDED/RPATH
+  字符串也解了 AH148：相对/空（=cwd）/共享存储的搜索路径
+  medium，依赖按相对路径加载 medium，$ORIGIN 和绝对系统
+  路径没事。无界 libc 导入 AH149 gets medium，
+  strcpy/strcat/sprintf low，_chk 变体没事。表在 8 MiB
+  读取前缀之外就是没查到，不下否定结论。json 元数据
   native_hardening 列哪个库触发了什么
 - 内嵌载荷 AH139：嵌套 .apk / 非 classes 的 .dex / assets
   里的 jar 是 medium，lib/<abi>/ 外面的 .so 是 low。manifest
@@ -303,6 +307,12 @@ finding 标题会写是哪个 extension。extension 的 plist
 - 后台模式 AH138：UIBackgroundModes location/audio 是
   medium，voip/bluetooth/processing 是 low，fetch + remote-
   notification 没事。息屏还在感知，隐私标签里解释清楚
+- profile 发错 app AH150：主 app 内嵌 profile 的
+  application-identifier 包名部分 != CFBundleIdentifier
+  medium，通配 TEAM.* / TEAM.com.example.* 没事，extension
+  的 profile 不比，它本来就写 extension 的包名。空的隐私
+  usage description AH151 low，key 在但字符串是空的，弹窗
+  显示空白理由，清单 AH107 照样列它
 - 外加对每个 bundle 文件同样的密钥 grep + http endpoint +
   --endpoints。GoogleService-Info.plist 的 key 降到 low，
   跟 google-services.json 一样，它本来就该发
@@ -411,7 +421,8 @@ for finding in result.findings:
 - native 检查只有头和表。p_align + zip 偏移 + phdr 标志 +
   PT_DYNAMIC/.dynsym 名字，就这些。不加载 .so，看不见
   运行时假设 4 KB 页的代码（mmap 长度、mprotect……），
-  FORTIFY 只在元数据计数不打分，小库没 canary 可能正常，
+  无界导入只看导入名，小心用的 strcpy 照样 low，小库
+  没 canary 可能正常，
   finding 里会写。嵌套 zip/jar 里的 .so 不查。ready=true
   是头对齐了，不保证 app
   真能在 16 KB 设备上跑
@@ -443,7 +454,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-568 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+586 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
 不需要样本二进制。

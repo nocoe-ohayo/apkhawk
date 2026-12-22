@@ -1248,6 +1248,76 @@ def _hardening_findings(elf: ElfInfo, name: str,
             f"{name} PT_GNU_RELRO present, DT_BIND_NOW absent",
             "Link with -Wl,-z,relro,-z,now (or update the SDK "
             "shipping this .so)."))
+    # AH148 library search path. DT_RPATH/DT_RUNPATH entries that
+    # are relative, empty (= current directory), or point at
+    # shared-writable storage let whoever plants a .so there
+    # win the load. $ORIGIN (the lib's own directory) and
+    # absolute system paths are the normal shapes and stay
+    # quiet. A DT_NEEDED name containing a slash is loaded by
+    # path, bypassing the search — relative/writable is the
+    # same hole, an absolute system path is just explicit.
+    if dyn.parsed and (dyn.rpaths or dyn.needed):
+        risky: list[str] = []
+        writable = ("/sdcard", "/storage/emulated",
+                    "/data/local/tmp", "/mnt/sdcard")
+        for raw in dyn.rpaths:
+            for part in raw.split(":"):
+                part = part.strip()
+                if not part:
+                    risky.append("empty RPATH entry (= cwd)")
+                elif part in (".", "..") or part.startswith(
+                        ("./", "../")):
+                    risky.append(f"RPATH {part!r} (relative)")
+                elif part.startswith(("$ORIGIN", "${ORIGIN}")):
+                    continue
+                elif not part.startswith("/"):
+                    risky.append(f"RPATH {part!r} (relative)")
+                elif part.startswith(writable):
+                    risky.append(f"RPATH {part!r} (shared storage)")
+        for needed in dyn.needed:
+            if "/" not in needed:
+                continue
+            if not needed.startswith("/") \
+                    or needed.startswith(writable):
+                risky.append(f"DT_NEEDED {needed!r} (by path)")
+        if risky:
+            tags.append("rpath")
+            shown = "; ".join(risky[:6]) + (
+                f"; +{len(risky) - 6} more" if len(risky) > 6
+                else "")
+            findings.append(Finding(
+                "AH148", "medium",
+                f"Native library with risky library search path: "
+                f"{base}",
+                f"{name}: {shown}. The loader searches these "
+                "places for this library's dependencies, so "
+                "anyone who can write there (another app, a "
+                "download, the current directory) can plant a "
+                ".so that gets loaded as part of this app.",
+                f"{name} {shown}",
+                "Drop the RPATH/RUNPATH, or keep it to $ORIGIN "
+                "and absolute system paths; load dependencies "
+                "by soname, not by relative path."))
+    if dyn.parsed and dyn.unsafe_imports:
+        tags.append("unsafe_imports")
+        names = ", ".join(dyn.unsafe_imports)
+        findings.append(Finding(
+            "AH149",
+            "medium" if "gets" in dyn.unsafe_imports else "low",
+            f"Native library imports unbounded libc functions: "
+            f"{base}",
+            f"{name} .dynsym imports {names} — the unbounded "
+            "string functions FORTIFY replaces with _chk "
+            "variants. "
+            + ("gets() has no safe use at all. "
+               if "gets" in dyn.unsafe_imports else "")
+            + "Plenty of careful code still imports these; "
+            "anything parsing untrusted input in C/C++ "
+            "shouldn't.",
+            f"{name} imports {names}",
+            "Build with -D_FORTIFY_SOURCE=2 (current NDK "
+            "default) and replace unbounded copies with "
+            "length-taking ones."))
     if dyn.parsed and dyn.canary is False:
         tags.append("no_canary")
         findings.append(Finding(
@@ -1270,7 +1340,8 @@ def _native_findings(path: Path, archive: zipfile.ZipFile,
     findings: list[Finding] = []
     hardening: dict[str, list[str]] = {
         "exec_stack_or_wx": [], "no_relro": [], "not_dyn": [],
-        "textrel": [], "partial_relro": [], "no_canary": []}
+        "textrel": [], "partial_relro": [], "no_canary": [],
+        "rpath": [], "unsafe_imports": []}
     hardening_checked = 0
     checked = skipped_32 = unreadable = stored_checked = 0
     stored_skipped_extract = 0
@@ -1632,6 +1703,29 @@ def _plist_findings(plist: dict, where: str) -> list[Finding]:
             "needs each one.",
             f"{where} " + ", ".join(privacy[:5]),
             "Drop keys for permissions the app no longer uses."))
+    # AH151: a usage-description key with an empty (or non-string)
+    # value is not a description. iOS shows that string in the
+    # permission prompt; empty means a blank prompt, an App
+    # Store rejection, and in some flows a crash when the
+    # permission is first requested. AH107 lists the key either
+    # way — this is the "declared but useless" half.
+    empty_usage = [k for k in privacy
+                   if not isinstance(plist.get(k), str)
+                   or not plist[k].strip()]
+    if empty_usage:
+        findings.append(Finding(
+            "AH151", "low",
+            "Empty privacy usage description(s): "
+            + ", ".join(empty_usage[:5]),
+            "These *UsageDescription keys are present but empty: "
+            + ", ".join(empty_usage)
+            + ". The permission prompt would show a blank "
+            "reason, which App Review rejects and users "
+            "rightly distrust.",
+            f"{where} " + ", ".join(
+                f"{k}=(empty)" for k in empty_usage[:5]),
+            "Write the actual reason, or drop the key and the "
+            "permission request behind it."))
     # AH138 background modes. location/audio keep the app
     # running (and sensing) with the screen off — the two modes
     # spyware and over-eager analytics both want. voip/bluetooth/
@@ -1680,7 +1774,8 @@ def _plist_findings(plist: dict, where: str) -> list[Finding]:
     return findings
 
 
-def _profile_findings(blob: bytes, where: str) -> tuple[list[Finding], dict]:
+def _profile_findings(blob: bytes, where: str,
+                      bundle_id: str = "") -> tuple[list[Finding], dict]:
     """embedded.mobileprovision is a CMS-signed plist; the plist is
     plain XML inside the DER wrapper, so slice it out and parse.
     Presence alone is a finding: App Store IPAs don't carry one,
@@ -1749,6 +1844,37 @@ def _profile_findings(blob: bytes, where: str) -> tuple[list[Finding], dict]:
                     "aps-environment=development",
                     "Sign the distribution build with the production "
                     "aps-environment."))
+        # AH150: the profile was issued for a different app.
+        # application-identifier is TEAMID.bundle-id (or a
+        # wildcard TEAMID.com.example.* / TEAMID.*). Only graded
+        # when the caller knows this profile belongs to the main
+        # app — an extension's profile legitimately names the
+        # extension's bundle id, so those pass bundle_id="".
+        app_id = entitlements.get("application-identifier")
+        if bundle_id and isinstance(app_id, str) \
+                and "." in app_id:
+            info["application_identifier"] = _safe_name(app_id)
+            _team, _dot, profile_bundle = app_id.partition(".")
+            wildcard = profile_bundle == "*" or (
+                profile_bundle.endswith(".*")
+                and bundle_id.startswith(profile_bundle[:-1]))
+            if profile_bundle and not wildcard \
+                    and profile_bundle != bundle_id:
+                findings.append(Finding(
+                    "AH150", "medium",
+                    "Provisioning profile is for a different app",
+                    f"The embedded profile's application-"
+                    f"identifier is {_safe_name(app_id)}, but "
+                    f"this bundle is {_safe_name(bundle_id)}. "
+                    "That profile doesn't authorize this app — "
+                    "wrong profile in the build, or a bundle id "
+                    "that changed after signing.",
+                    f"{_safe_name(where)} Entitlements/"
+                    f"application-identifier="
+                    f"{_safe_name(app_id)} bundle="
+                    f"{_safe_name(bundle_id)}",
+                    "Re-sign with the profile issued for this "
+                    "bundle id."))
     return findings, info
 
 
@@ -2238,7 +2364,15 @@ def _scan_ipa(path: Path, *, scan_secrets: bool,
                 profiles.append({"path": _safe_name(name),
                                  "unreadable": True})
                 continue
-            profile_findings, profile_info = _profile_findings(blob, name)
+            # AH150 compares the main app's own profile against
+            # its bundle id; a profile elsewhere (extension,
+            # Watch) names a different bundle on purpose.
+            expected_bundle = str(
+                primary_plist.get("CFBundleIdentifier") or "") \
+                if name == (f"Payload/{primary_app}/"
+                            "embedded.mobileprovision") else ""
+            profile_findings, profile_info = _profile_findings(
+                blob, name, bundle_id=expected_bundle)
             result.findings.extend(profile_findings)
             profiles.append(profile_info)
 
