@@ -165,10 +165,18 @@ def _component(el: ElementNode) -> Component:
     for prop in el.find_all("property"):
         if prop.attrs.get("name"):
             comp.properties.append(str(prop.attrs["name"]))
+    for grant in el.find_all("grant-uri-permission"):
+        comp.grant_uri_paths.append(dict(grant.attrs))
+    for path_perm in el.find_all("path-permission"):
+        comp.path_permissions.append(dict(path_perm.attrs))
     for filt in el.find_all("intent-filter"):
         comp.has_intent_filter = True
         entry: dict = {"actions": [], "categories": [],
                        "schemes": [], "hosts": [],
+                       # android:priority on the filter itself
+                       # (AH128): OTP-stealer receivers race the
+                       # real SMS app with priority=999.
+                       "priority": as_int(filt.attrs.get("priority")),
                        "auto_verify": as_bool(
                            filt.attrs.get("autoVerify")) is True}
         for action in filt.find_all("action"):

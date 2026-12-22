@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-88 条规则。id 从 AH001 到 AH126。每条 finding 有严重程度、
+92 条规则。id 从 AH001 到 AH130。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -134,6 +134,19 @@ pip install .
   INSTALL_PACKAGES / READ_LOGS / BIND_*，第三方永远拿不到，
   要么系统版要么复制粘贴。REQUEST_ 版本拿得到，不算这条。
   usage access + write-settings 特殊权限现在也算了
+- 组件坑 AH127-AH130：有 intent-filter 但没写
+  android:exported、targetSdk 31+ 是 AH127 medium，android 12+
+  直接拒绝安装，不是隐式导出。receiver 用 android:priority
+  抢 SMS / 外拨电话广播是 AH128，999 那种偷 OTP 的形状 medium，
+  小 priority low，priority 0 没事，exported=false 照样算，系统
+  广播照送。provider 路径规则 AH129：grant-uri-permission 覆盖
+  整个 provider（pathPrefix="/" 或没写路径）medium，scoped
+  前缀没事，grant 关着是死的。provider 本身签名守卫但
+  path-permission 用弱权限重开一条路径 medium，没守卫的
+  provider 是 AH030 的事不重复报。死存储权限 AH130 low：
+  WRITE_EXTERNAL_STORAGE targetSdk 30+ 就死了，READ 33+ 死，
+  没写 maxSdkVersion 上限就是平台根本不理它、存储代码没迁移。
+  上限卡在截止线下面没事，那才是对的写法
 - 网络配置 AH070-AH075，现在深查：按 scope 报明文（证据里写
   域名，只放 loopback 是 low）、信任用户 CA、pin-set 过期 /
   30 天内到期 / expiration 读不懂（pin 过期 app 不会坏，

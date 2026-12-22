@@ -8,7 +8,7 @@ but the scanner can't know which one it's looking at.
 
 from __future__ import annotations
 
-from .models import Finding, Manifest, as_bool
+from .models import Finding, Manifest, as_bool, as_int
 
 # Runtime ("dangerous") permissions worth calling out individually.
 DANGEROUS_PERMISSIONS = {
@@ -1054,6 +1054,220 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
                     "permission (and the specialUse subtype "
                     "property), or drop the type.",
                 ))
+
+
+    # ---- component traps the exported check walked past (AH127-AH130) ----
+    # AH127: Android 12 made android:exported mandatory on any
+    # activity/service/receiver with an intent-filter (targetSdk
+    # 31+). Missing it isn't "implicitly exported" any more, the
+    # package won't install at all (INSTALL_PARSE_FAILED_MANIFEST_
+    # MALFORMED). The implicit-export branch above only grades
+    # targetSdk < 31, so a 31+ manifest missing exported sailed
+    # through clean — and would fail on a real device.
+    if (m.target_sdk or 0) >= 31 and app_enabled:
+        for comp in m.components:
+            if comp.kind == "provider":
+                continue  # providers never needed the declaration
+            if as_bool(comp.attrs.get("enabled")) is False:
+                continue
+            if comp.has_intent_filter and comp.exported_attr is None:
+                findings.append(_f(
+                    "AH127", "medium",
+                    f"Missing android:exported (targetSdk 31+): {comp.name}",
+                    f"{comp.name} has an intent-filter but no "
+                    "android:exported declaration, and targetSdk "
+                    f"{m.target_sdk} >= 31. Android 12+ refuses to "
+                    "install that (INSTALL_PARSE_FAILED_MANIFEST_"
+                    "MALFORMED); it isn't implicitly exported, it's "
+                    "broken. If a library manifest merged this in, "
+                    "the merge dropped the declaration.",
+                    f"{comp.kind} {comp.name} intent-filter present, "
+                    "exported unset",
+                    "Declare android:exported explicitly (false "
+                    "unless other apps really must reach it).",
+                ))
+
+    # AH128: a receiver racing for SMS/call broadcasts. Ordered
+    # broadcasts go to the highest android:priority first, and
+    # the classic OTP stealer declares SMS_RECEIVED with
+    # priority=999 then abortBroadcast() so the real messaging
+    # app (and the user) never see the code. Priority 0/absent
+    # is the normal shape and stays quiet; these are protected
+    # broadcasts, so exported=false doesn't exempt — the system
+    # still delivers them.
+    _INTERCEPT_ACTIONS = {
+        "android.provider.Telephony.SMS_RECEIVED": "incoming SMS",
+        "android.provider.Telephony.SMS_DELIVER": "incoming SMS "
+        "(default-SMS-app action)",
+        "android.provider.Telephony.WAP_PUSH_RECEIVED": "WAP push / MMS",
+        "android.intent.action.NEW_OUTGOING_CALL": "outgoing calls",
+    }
+    if app_enabled:
+        for comp in m.components:
+            if comp.kind != "receiver" or \
+                    as_bool(comp.attrs.get("enabled")) is False:
+                continue
+            for filt in comp.intent_filters:
+                priority = as_int(filt.get("priority"))
+                if not priority or priority <= 0:
+                    continue
+                hits = [a for a in filt["actions"]
+                        if a in _INTERCEPT_ACTIONS]
+                if not hits:
+                    continue
+                what = ", ".join(_INTERCEPT_ACTIONS[a] for a in hits)
+                findings.append(_f(
+                    "AH128", "medium" if priority >= 100 else "low",
+                    f"High-priority intercept receiver: {comp.name}",
+                    f"{comp.name} listens for {what} with "
+                    f"android:priority={priority}. Ordered "
+                    "broadcasts reach high-priority receivers "
+                    "first, and abortBroadcast() there means the "
+                    "real app never sees the message — the OTP-"
+                    "stealer shape. A default SMS/dialer app has "
+                    "a reason; most apps don't.",
+                    f"receiver {comp.name} priority={priority} "
+                    f"actions={hits}",
+                    "Drop the priority unless this is the default "
+                    "SMS/dialer app; never abort broadcasts you "
+                    "don't own.",
+                ))
+                break
+
+    # AH129: provider path rules. Two holes the provider-level
+    # check (AH030) can't see: a <grant-uri-permission> that
+    # grants every URI under the provider (pathPrefix="/" or no
+    # path at all), and a <path-permission> that re-opens one
+    # path with a weak permission while the provider itself is
+    # signature-guarded. Scoped prefixes are the recommended
+    # FileProvider shape and stay quiet; grant rules on a
+    # provider with grantUriPermissions off are inert.
+    if app_enabled:
+        for comp in m.components:
+            if comp.kind != "provider" or \
+                    as_bool(comp.attrs.get("enabled")) is False:
+                continue
+            effective_permission = comp.permission \
+                if "permission" in comp.attrs else app_permission
+            if as_bool(comp.attrs.get("grantUriPermissions")):
+                for grant in comp.grant_uri_paths:
+                    path = str(grant.get("path") or "")
+                    prefix = str(grant.get("pathPrefix") or "")
+                    pattern = str(grant.get("pathPattern") or "")
+                    wide = (not path and not prefix and not pattern) \
+                        or path == "/" or prefix in ("/", "") \
+                        and not path and not pattern \
+                        or pattern in (".*", "/.*", ".*/", "/.*/.*")
+                    # pathPrefix="" alone is the no-path case
+                    # above; a scoped path next to it narrows.
+                    if prefix == "" and (path or pattern):
+                        wide = pattern in (".*", "/.*", ".*/",
+                                           "/.*/.*") or path == "/"
+                    if wide:
+                        findings.append(_f(
+                            "AH129", "medium",
+                            f"Provider grants every URI: {comp.name}",
+                            f"{comp.name} has grantUriPermissions on "
+                            "and a <grant-uri-permission> rule that "
+                            "covers the whole provider "
+                            f"(path={path or '-'} "
+                            f"pathPrefix={prefix or '-'} "
+                            f"pathPattern={pattern or '-'}). Any URI "
+                            "it can name, it can hand to another app "
+                            "with read/write access — the scoped-"
+                            "grant idea, unscoped.",
+                            f"provider {comp.name} grant-uri-"
+                            f"permission path={path or '-'} "
+                            f"pathPrefix={prefix or '-'} "
+                            f"pathPattern={pattern or '-'}",
+                            "Scope grants to the subpath you share "
+                            "(pathPrefix=/shared/), or turn "
+                            "grantUriPermissions off.",
+                        ))
+                        break
+            exported_provider = comp.exported_attr or (
+                comp.exported_attr is None
+                and (m.target_sdk or 0) < 17)
+            if not exported_provider:
+                continue
+            read_guard = str(comp.attrs.get("readPermission")
+                             or effective_permission)
+            write_guard = str(comp.attrs.get("writePermission")
+                              or effective_permission)
+            if not (guard_protects(read_guard)
+                    and guard_protects(write_guard)):
+                continue  # AH030 already tells this story
+            for path_perm in comp.path_permissions:
+                for side in ("readPermission", "writePermission"):
+                    perm = str(path_perm.get(side) or "")
+                    if perm and not guard_protects(perm):
+                        where = (path_perm.get("path")
+                                 or path_perm.get("pathPrefix")
+                                 or path_perm.get("pathPattern")
+                                 or "(path)")
+                        findings.append(_f(
+                            "AH129", "medium",
+                            f"Provider path-permission bypass: "
+                            f"{comp.name}",
+                            f"{comp.name} is signature-guarded at "
+                            f"the provider level, but its "
+                            f"<path-permission> for {where} sets "
+                            f"{side}={perm}, which any app can "
+                            "hold. That one path is open to "
+                            "everyone; the guard everywhere else "
+                            "is decoration.",
+                            f"provider {comp.name} path-permission "
+                            f"{where} {side}={perm}",
+                            "Guard the path with the same "
+                            "signature permission, or delete the "
+                            "path-permission.",
+                        ))
+                        break
+
+    # AH130: dead storage permissions. WRITE_EXTERNAL_STORAGE
+    # does nothing for targetSdk 30+, READ_EXTERNAL_STORAGE
+    # nothing for 33+ (scoped storage / media permissions took
+    # over). Still declaring them without maxSdkVersion means
+    # Play declarations, permission rationale UI and reviewers
+    # all chase a permission the platform ignores — and it
+    # usually means the storage code was never migrated.
+    # Properly capped (maxSdkVersion below the cutoff) is the
+    # correct pattern and stays quiet.
+    _DEAD_STORAGE = {
+        "android.permission.WRITE_EXTERNAL_STORAGE": 30,
+        "android.permission.READ_EXTERNAL_STORAGE": 33,
+    }
+    dead = []
+    for name, cutoff in _DEAD_STORAGE.items():
+        if name not in perms or (m.target_sdk or 0) < cutoff:
+            continue
+        details = [d for d in m.permission_details
+                   if d.get("name") == name]
+        # No details (manifest built by hand in a test, or an
+        # older parse): the permission is declared, cap unknown,
+        # grade it. A cap below the cutoff on every copy is the
+        # scoped pattern; one uncapped copy re-opens it.
+        uncapped = not details or any(
+            as_int(d.get("maxSdkVersion")) is None
+            or as_int(d.get("maxSdkVersion")) >= cutoff
+            for d in details)
+        if uncapped:
+            dead.append(f"{name.rsplit('.', 1)[-1]} "
+                        f"(dead since targetSdk {cutoff})")
+    if dead:
+        findings.append(_f(
+            "AH130", "low",
+            "Dead storage permission(s) declared",
+            "Declared but ignored by the platform at targetSdk "
+            f"{m.target_sdk}: " + ", ".join(dead)
+            + ". Scoped storage replaced these; the declaration "
+            "now only buys Play-review questions and suggests "
+            "the storage code still thinks it's 2019.",
+            ", ".join(dead),
+            "Cap them with android:maxSdkVersion below the "
+            "cutoff for old devices, or drop them and use "
+            "MediaStore / app-specific storage.",
+        ))
 
     # ---- shipped test/dev surface (AH121/AH122) ------------------------------
     # <profileable android:shell="true"> lets the shell profile a

@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-88 rules. ids AH001 to AH126. every finding got severity, evidence,
+92 rules. ids AH001 to AH130. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -160,6 +160,21 @@ inside) also sniffed.
   granted those, system build or copy-paste. REQUEST_ versions
   obtainable, not this rule. usage access + write-settings
   special permission now counted too
+- component traps AH127-AH130: intent-filter but no
+  android:exported at targetSdk 31+ is AH127 medium, android 12+
+  refuse install that, not implicit export. receiver racing SMS /
+  outgoing-call broadcast with android:priority AH128, 999 that
+  otp-stealer shape medium, small priority low, priority 0 quiet,
+  exported=false still count, system deliver protected broadcast
+  anyway. provider path rules AH129: grant-uri-permission covering
+  whole provider (pathPrefix="/" or no path) medium, scoped prefix
+  quiet, grants off inert. signature-guarded provider but
+  path-permission reopen one path with weak permission medium,
+  unguarded provider is AH030 story not double. dead storage
+  permission AH130 low: WRITE_EXTERNAL_STORAGE dead targetSdk 30+,
+  READ dead 33+, no maxSdkVersion cap mean platform ignore it and
+  storage code never migrated. capped below cutoff quiet, that the
+  right pattern
 - network config AH070-AH075, deep now: cleartext per scope (domains
   named in evidence, loopback-only is low), trusting user CA,
   pin-set expired / expiring in 30 days / unreadable expiration

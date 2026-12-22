@@ -69,6 +69,13 @@ class Component:
     # android:name of every <property> child (e.g. the specialUse
     # foreground-service subtype declaration AH035 looks for).
     properties: list[str] = field(default_factory=list)
+    # Provider children (AH129): <grant-uri-permission> path rules
+    # and <path-permission> per-path guards, attrs verbatim. The
+    # provider-level exported/permission view can't see either —
+    # a signature-guarded provider with a weak path-permission is
+    # guarded everywhere except the one path that matters.
+    grant_uri_paths: list[dict[str, Any]] = field(default_factory=list)
+    path_permissions: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def exported_attr(self) -> bool | None:
