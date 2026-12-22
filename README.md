@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-133 rules. ids AH001 to AH171. every finding got severity, evidence,
+137 rules. ids AH001 to AH175. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -404,6 +404,14 @@ which extension. broken extension plist is AH080, not dead scan:
   prove nothing. zip entry traversal name AH163 medium,
   apk and ipa both, ../ segment / leading slash / drive /
   ..\\ shape, foo..bar filename quiet
+- provenance / privacy surface AH172-AH175: cryptid=0
+  AH172 low, explicit not-encrypted, dev build or decrypted
+  repackage, cryptid=1 and no encryption command quiet.
+  always-on location key AH173 medium, WhenInUse-only quiet.
+  broad document type AH174 low, public.data/item/content
+  claim open-any-file, specific UTI quiet. query schemes
+  AH175 low, probing cydia/social/payment scheme or 10+
+  list is installed-app fingerprinting, one partner quiet
 - plus same secret grep + http endpoint + --endpoints pass over
   every bundle file. GoogleService-Info.plist key downgraded low,
   same as google-services.json, it ship by design
@@ -550,7 +558,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-664 tests. they build own binary AXML (nsc/backup/fileprovider config
+676 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

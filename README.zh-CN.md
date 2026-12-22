@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-133 条规则。id 从 AH001 到 AH171。每条 finding 有严重程度、
+137 条规则。id 从 AH001 到 AH175。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -364,6 +364,14 @@ finding 标题会写是哪个 extension。extension 的 plist
   store ipa 没 profile，那边没报证明不了啥。zip entry
   穿越名 AH163 medium，apk 和 ipa 都查，../ 段 / 开头
   斜杠 / 盘符 / ..\\ 形状，foo..bar 文件名没事
+- 来源 / 隐私表面 AH172-AH175：cryptid=0 AH172 low，
+  明确没加密，开发包或解密重打包，cryptid=1 和没有
+  加密命令都没事。常开定位 key AH173 medium，只有
+  WhenInUse 没事。宽文档类型 AH174 low，
+  public.data/item/content 声称啥文件都能开，具体 UTI
+  没事。查询 scheme AH175 low，探 cydia/社交/支付
+  scheme 或 10 个以上列表就是已装 app 指纹，一个合作
+  方没事
 - 外加对每个 bundle 文件同样的密钥 grep + http endpoint +
   --endpoints。GoogleService-Info.plist 的 key 降到 low，
   跟 google-services.json 一样，它本来就该发
@@ -506,7 +514,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-664 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+676 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
 不需要样本二进制。

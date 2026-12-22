@@ -1796,6 +1796,98 @@ def _plist_findings(plist: dict, where: str) -> list[Finding]:
                 "Drop modes the feature doesn't need; location/"
                 "audio in the background deserve a user-facing "
                 "switch and an honest privacy label."))
+    # AH173: always-on location declaration. AH107 inventories
+    # usage keys and AH138 grades the background mode; the
+    # Always keys are the ask itself — location even when the
+    # app isn't in use. WhenInUse-only is the normal shape and
+    # stays quiet (it's in the AH107 inventory already).
+    always_loc = [k for k in (
+        "NSLocationAlwaysUsageDescription",
+        "NSLocationAlwaysAndWhenInUseUsageDescription")
+        if k in plist]
+    if always_loc:
+        findings.append(Finding(
+            "AH173", "medium",
+            "Always-on location declared: "
+            + ", ".join(always_loc),
+            "Info.plist declares "
+            + ", ".join(always_loc)
+            + ": this app asks for location even when it isn't "
+            "in use. Navigation/geofencing have a reason; "
+            "anything else is background tracking with a "
+            "permission prompt. (WhenInUse-only doesn't fire "
+            "this.)",
+            f"{where} " + ", ".join(always_loc),
+            "Ask WhenInUse first and upgrade to Always only "
+            "for a feature the user turned on."))
+    # AH174: broad document-type claim. CFBundleDocumentTypes
+    # with public.data / public.item / public.content means
+    # "open any file with me" — every document type the system
+    # offers lands in this app's handler list, including ones
+    # it never tested. Specific UTIs (com.adobe.pdf) are the
+    # normal editor shape and stay quiet.
+    doc_types = plist.get("CFBundleDocumentTypes")
+    if isinstance(doc_types, list):
+        broad = []
+        for entry in doc_types:
+            if not isinstance(entry, dict):
+                continue
+            utis = entry.get("LSItemContentTypes")
+            if isinstance(utis, list):
+                broad.extend(
+                    str(u) for u in utis
+                    if str(u).strip().lower() in (
+                        "public.data", "public.item",
+                        "public.content"))
+        if broad:
+            shown = ", ".join(sorted(set(broad))[:4])
+            findings.append(Finding(
+                "AH174", "low",
+                f"Claims to open any file type ({shown})",
+                "CFBundleDocumentTypes claims " + shown
+                + ": this app offers itself as a handler for "
+                "essentially every file. Untrusted documents "
+                "of types it never tested get routed into its "
+                "parsers, and users see it in every Open-In "
+                "sheet.",
+                f"{where} CFBundleDocumentTypes "
+                f"LSItemContentTypes={shown}",
+                "Claim the specific UTIs the app really opens."))
+    # AH175: LSApplicationQueriesSchemes probing. Querying a
+    # scheme tells the app whether another app is installed —
+    # a couple of partner schemes is integration, a list
+    # probing jailbreak stores / social / payment apps (or a
+    # long list of anything) is installed-app fingerprinting.
+    queries = plist.get("LSApplicationQueriesSchemes")
+    if isinstance(queries, list):
+        schemes = [str(q).strip().lower() for q in queries
+                   if isinstance(q, str) and q.strip()]
+        _PROBE = {"cydia", "sileo", "zebra", "filza",
+                  "whatsapp", "tg", "telegram", "weixin",
+                  "wechat", "alipay", "fb", "instagram",
+                  "twitter", "snapchat", "line"}
+        probed = sorted(set(schemes) & _PROBE)
+        if probed or len(schemes) >= 10:
+            shown = ", ".join(
+                _safe_name(x) for x in (probed or schemes[:10]))
+            findings.append(Finding(
+                "AH175", "low",
+                "Probes installed apps via URL schemes: "
+                + shown,
+                f"LSApplicationQueriesSchemes lists "
+                f"{len(schemes)} scheme(s)"
+                + (f", including {shown} — asking iOS whether "
+                   "those apps are installed"
+                   if probed else
+                   " — a long probe list")
+                + ". A partner-app check or two is integration; "
+                "probing jailbreak/social/payment apps is "
+                "installed-app fingerprinting that belongs in "
+                "the privacy label.",
+                f"{where} LSApplicationQueriesSchemes="
+                f"{shown} ({len(schemes)} total)",
+                "Query only schemes of apps you actually "
+                "integrate with."))
     minimum = plist.get("MinimumOSVersion")
     if isinstance(minimum, str):
         match = re.match(r"(\d+)", minimum.strip())
@@ -2180,6 +2272,30 @@ def _macho_findings(head: bytes, where: str) -> tuple[list[Finding], dict]:
             "Keep LC_RPATH at @executable_path/Frameworks "
             "(extensions: ../../Frameworks) and load system "
             "dylibs by their /usr/lib or /System paths."))
+    # AH172: LC_ENCRYPTION_INFO present but cryptid=0. App
+    # Store binaries ship FairPlay-encrypted (cryptid=1); an
+    # explicit 0 means a dev/ad-hoc build or a decrypted
+    # (repackaged) binary. No encryption command at all is
+    # not graded — can't tell, don't pretend. Low: provenance
+    # signal, not a vulnerability.
+    unencrypted = [s["arch"] for s in slices
+                   if s.get("cryptid") == 0]
+    if unencrypted:
+        findings.append(Finding(
+            "AH172", "low",
+            "Executable is not FairPlay-encrypted (cryptid=0)",
+            "LC_ENCRYPTION_INFO says cryptid=0 for slice(s): "
+            + ", ".join(unencrypted)
+            + ". App Store builds are encrypted (cryptid=1); "
+            "this is a development/ad-hoc build or a decrypted "
+            "repackage. Strings and code are fully readable, "
+            "which is also why the secret grep sees more here "
+            "than it would on the store build.",
+            f"{_safe_name(where)} cryptid=0 "
+            f"({', '.join(unencrypted)})",
+            "Distribute the App Store / TestFlight build; "
+            "treat decrypted IPAs from elsewhere as "
+            "repackaged until proven otherwise."))
     if unchecked:
         findings.append(Finding(
             "AH080", "info",
