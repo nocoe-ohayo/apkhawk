@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-161 rules. ids AH001 to AH199. every finding got severity, evidence,
+165 rules. ids AH001 to AH203. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -339,6 +339,18 @@ inside) also sniffed.
   medium. grantUriPermission AH195 + write flag same dex
   medium, grant alone low, flag alone quiet, pairing
   per-dex not call site
+  paired shapes AH200-AH203 too, one half alone is normal
+  code: "SHA1PRNG" string + SecureRandom.getInstance same
+  dex AH200 medium, setSeed alone low, plain Random quiet.
+  zip entry reading + file-write sink same dex AH201
+  medium, zip-slip shape, entry alone low, write alone
+  quiet, careful extractor look same, finding say check
+  the path join. WebView loadUrl + intent extra/data read
+  same dex AH202 medium, either alone quiet, url may still
+  be hardcoded constant, no data flow claim. call-state
+  listen + recorder start same dex AH203 medium,
+  call-recording shape, listen alone low, recording alone
+  is AH153, audio source arg not visible
   don't pretend
   it parse string_ids/type_ids/field_ids/method_ids in every .dex,
   assets payload included. owner+name match, and subclass owner
@@ -723,7 +735,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-811 tests. they build own binary AXML (nsc/backup/fileprovider config
+833 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), resources.arsc table, real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

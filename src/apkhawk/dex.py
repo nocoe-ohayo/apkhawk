@@ -1,6 +1,6 @@
 """DEX API-reference scanning (AH090-AH099, AH119, AH124-AH125,
 AH131-AH134, AH144-AH147, AH152-AH155, AH168-AH171,
-AH192-AH195).
+AH192-AH195, AH200-AH203).
 
 This parses the dex id tables — string_ids, type_ids, field_ids,
 method_ids, plus class_defs for implemented interfaces — and matches
@@ -129,6 +129,14 @@ _RELEVANT_METHOD_NAMES = {
     "findAccessibilityNodeInfosByViewId",
     "setComponentEnabledSetting", "setApplicationEnabledSetting",
     "deletePackage", "grantUriPermission",
+    # AH200-AH203 predictable random / zip extraction / webview
+    # intent-url / call-state recording. "copy"/"write"/"listen"/
+    # "getData" are everywhere; owner decides, as usual.
+    "setSeed", "getNextEntry", "getNextJarEntry", "getInputStream",
+    "copy", "write", "newOutputStream",
+    "loadUrl", "loadDataWithBaseURL",
+    "getStringExtra", "getData", "getDataString", "getIntent",
+    "listen", "registerTelephonyCallback", "onCallStateChanged",
 }
 _RELEVANT_FIELD_NAMES = {
     "ALLOW_ALL_HOSTNAME_VERIFIER",
@@ -484,6 +492,11 @@ def _weak_algo_owners(raw: bytes) -> set[str]:
     The old cipher/digest split missed Mac/KDF entirely."""
     upper = raw.upper()
     owners: set[str] = set()
+    if upper == b"SHA1PRNG":
+        # AH200, not AH093: the owner is SecureRandom, and the
+        # AH093 pairing only intersects its own owner labels, so
+        # this string rides the same scan without double-firing.
+        owners.add("Ljava/security/SecureRandom;")
     if upper in _DIGEST_WEAK:
         owners.add(_DIGEST_OWNER)
     if upper in _MAC_WEAK:
@@ -853,6 +866,71 @@ _GRANT_URI_APIS = {
     ("Landroid/content/ContextWrapper;",
      "grantUriPermission"): "low",
     ("Landroid/app/Activity;", "grantUriPermission"): "low",
+}
+
+# Predictable-random shape (AH200, pairing in dex_findings):
+# SecureRandom.setSeed alone is low -- on modern Android it
+# supplements entropy rather than replacing it, and the seed
+# bytes aren't visible at reference level. The string
+# "SHA1PRNG" next to SecureRandom.getInstance in one dex is
+# medium: that provider is the historic seeded-PRNG footgun.
+# Plain Random / Math.random stay out, games use those fine,
+# and SecureRandom.<init>/nextBytes is the correct API.
+_RANDOM_SEED_APIS = {
+    ("Ljava/security/SecureRandom;", "setSeed"): "low",
+}
+# Zip extraction (AH201): reading entries alone is low (every
+# unzip feature does it), writing files alone is nothing.
+# Entry source + file-write sink in one dex is the zip-slip
+# shape, medium -- whether the entry name gets canonicalized
+# before it becomes a path is exactly what reference level
+# can't see, and the finding says so.
+_ZIP_ENTRY_APIS = {
+    ("Ljava/util/zip/ZipInputStream;", "getNextEntry"): "low",
+    ("Ljava/util/jar/JarInputStream;", "getNextEntry"): "low",
+    ("Ljava/util/jar/JarInputStream;", "getNextJarEntry"): "low",
+    ("Ljava/util/zip/ZipFile;", "getInputStream"): "low",
+}
+_ZIP_WRITE_APIS = {
+    ("Ljava/io/FileOutputStream;", "<init>"): None,
+    ("Ljava/nio/file/Files;", "copy"): None,
+    ("Ljava/nio/file/Files;", "write"): None,
+    ("Ljava/nio/file/Files;", "newOutputStream"): None,
+}
+# Intent-fed WebView (AH202): loadUrl alone is every hybrid
+# app, reading intent extras alone is every deep link. Both
+# in one dex is the shape where an exported activity takes a
+# url extra and loads it -- medium, pairing per-dex, not a
+# data-flow claim. loadData (local html) stays out.
+_WEBVIEW_LOAD_APIS = {
+    ("Landroid/webkit/WebView;", "loadUrl"): None,
+    ("Landroid/webkit/WebView;", "loadDataWithBaseURL"): None,
+}
+_INTENT_READ_APIS = {
+    ("Landroid/content/Intent;", "getStringExtra"): None,
+    ("Landroid/content/Intent;", "getData"): None,
+    ("Landroid/content/Intent;", "getDataString"): None,
+    ("Landroid/app/Activity;", "getIntent"): None,
+    # refs compile against the receiver type the code held
+    ("Landroidx/appcompat/app/AppCompatActivity;",
+     "getIntent"): None,
+    ("Landroidx/activity/ComponentActivity;", "getIntent"): None,
+}
+# Call-state + recording (AH203): watching call state alone
+# is low (dialers, voip, pause-on-call). Paired in one dex
+# with a recorder actually starting it's the call-recording
+# shape, medium. The audio source (VOICE_CALL vs MIC) is an
+# argument, invisible here; AH153 grades recording alone.
+_CALL_STATE_APIS = {
+    ("Landroid/telephony/TelephonyManager;", "listen"): "low",
+    ("Landroid/telephony/TelephonyManager;",
+     "registerTelephonyCallback"): "low",
+    ("Landroid/telephony/PhoneStateListener;",
+     "onCallStateChanged"): "low",
+}
+_RECORD_START_APIS = {
+    ("Landroid/media/MediaRecorder;", "start"): None,
+    ("Landroid/media/AudioRecord;", "startRecording"): None,
 }
 
 # Public shared storage: anything written there is readable by
@@ -1938,5 +2016,151 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
             grant_hits.evidence(),
             "Grant read-only, per-URI, short-lived access; "
             "revoke with revokeUriPermission when done."))
+
+    # ---- AH200-AH203: paired shapes. One half alone is
+    # ordinary code, both halves in one dex is the shape worth
+    # a look. Pairing is per-dex co-occurrence, never a traced
+    # call site, and every detail below says so.
+    def apis_in(refs, table):
+        out = []
+        for owner, name in refs.methods:
+            resolved = hierarchy.resolve(owner, name, table)
+            if resolved is not None:
+                out.append(_evidence_api(owner, name, resolved))
+        return sorted(set(out))
+
+    # AH200 predictable random.
+    rand_hits, rand_severities, rand_notes = _Hits(), [], []
+    for where, refs in per_file.items():
+        seed = apis_in(refs, _RANDOM_SEED_APIS)
+        sha1prng = (
+            any(a.upper() == "SHA1PRNG" for a in refs.algo_strings)
+            and hierarchy.has_method(
+                refs, "Ljava/security/SecureRandom;", "getInstance"))
+        if not seed and not sha1prng:
+            continue
+        for api in seed:
+            rand_hits.add(api, where)
+        if sha1prng:
+            rand_hits.add(
+                'SecureRandom.getInstance("SHA1PRNG")-shaped string',
+                where)
+            rand_severities.append("medium")
+            rand_notes.append(
+                "\"SHA1PRNG\" string and SecureRandom.getInstance "
+                "in the same dex")
+        else:
+            rand_severities.append("low")
+            rand_notes.append(
+                "SecureRandom.setSeed with no SHA1PRNG string in "
+                "the same dex (seed source not visible; modern "
+                "Android supplements entropy, so this can be "
+                "harmless)")
+    if rand_hits:
+        findings.append(Finding(
+            "AH200", _max_severity(rand_severities),
+            "Predictable-random shape in dex",
+            "Randomness that may not be random: "
+            + "; ".join(dict.fromkeys(rand_notes))
+            + ". Reference-level: the seed bytes and which string "
+            "reaches getInstance aren't visible here. Keys/tokens "
+            "from a seeded PRNG are guessable; a fixed test seed "
+            "in a library is not.",
+            rand_hits.evidence(),
+            "Use SecureRandom with no explicit seed (or "
+            "AndroidKeyStore) for anything security-shaped; "
+            "drop SHA1PRNG."))
+
+    # AH201 zip extraction.
+    zip_hits, zip_severities, zip_notes = _Hits(), [], []
+    for where, refs in per_file.items():
+        entries = apis_in(refs, _ZIP_ENTRY_APIS)
+        if not entries:
+            continue
+        writes = apis_in(refs, _ZIP_WRITE_APIS)
+        for api in entries + writes:
+            zip_hits.add(api, where)
+        if writes:
+            zip_severities.append("medium")
+            zip_notes.append(
+                "zip entry reading and file writing in the same "
+                "dex (zip-slip shape)")
+        else:
+            zip_severities.append("low")
+            zip_notes.append(
+                "zip entry reading with no file-write sink in "
+                "the same dex")
+    if zip_hits:
+        findings.append(Finding(
+            "AH201", _max_severity(zip_severities),
+            "Zip extraction APIs in dex",
+            "Archive entries turned into files: "
+            + "; ".join(dict.fromkeys(zip_notes))
+            + ". Reference-level: it doesn't show whether entry "
+            "names are canonicalized, so a careful extractor "
+            "and a zip-slip look the same from here. Entry "
+            "names like ../../ are the attack; check that path "
+            "join.",
+            zip_hits.evidence(),
+            "Canonicalize each entry path and reject anything "
+            "that escapes the target directory before writing."))
+
+    # AH202 intent-fed WebView. Neither half alone fires.
+    wv_hits = _Hits()
+    for where, refs in per_file.items():
+        loads = apis_in(refs, _WEBVIEW_LOAD_APIS)
+        reads = apis_in(refs, _INTENT_READ_APIS)
+        if loads and reads:
+            for api in loads + reads:
+                wv_hits.add(api, where)
+    if wv_hits:
+        findings.append(Finding(
+            "AH202", "medium",
+            "WebView load + intent read in same dex",
+            "WebView.loadUrl/loadDataWithBaseURL and intent "
+            "extra/data reading sit in the same dex: the shape "
+            "where an exported activity takes a url from an "
+            "intent and loads it, JS bridge and all (AH092 "
+            "grades the bridge). Pairing is per-dex "
+            "co-occurrence, not data flow -- the loaded url may "
+            "be a hardcoded constant and the extra may be a "
+            "title. Check what actually reaches loadUrl.",
+            wv_hits.evidence(),
+            "Allowlist hosts before loading intent-supplied "
+            "urls, or don't load them in a bridged WebView."))
+
+    # AH203 call-state watching + recording.
+    call_hits, call_severities, call_notes = _Hits(), [], []
+    for where, refs in per_file.items():
+        state = apis_in(refs, _CALL_STATE_APIS)
+        if not state:
+            continue
+        record = apis_in(refs, _RECORD_START_APIS)
+        for api in state + record:
+            call_hits.add(api, where)
+        if record:
+            call_severities.append("medium")
+            call_notes.append(
+                "call-state watching and a recorder starting "
+                "in the same dex (call-recording shape)")
+        else:
+            call_severities.append("low")
+            call_notes.append(
+                "call-state watching with no recorder start in "
+                "the same dex (pause-on-call looks like this)")
+    if call_hits:
+        findings.append(Finding(
+            "AH203", _max_severity(call_severities),
+            "Call-state / call-recording shape in dex",
+            "Phone call state: "
+            + "; ".join(dict.fromkeys(call_notes))
+            + ". Reference-level: the audio source argument "
+            "(VOICE_CALL vs MIC) and user consent aren't "
+            "visible here, and pairing is per-dex, not a call "
+            "site.",
+            call_hits.evidence(),
+            "Record only with explicit consent and a visible "
+            "indicator; drop call-state watching you don't "
+            "need."))
 
     return findings

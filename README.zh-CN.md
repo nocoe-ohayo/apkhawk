@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-161 条规则。id 从 AH001 到 AH199。每条 finding 有严重程度、
+165 条规则。id 从 AH001 到 AH203。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -301,6 +301,17 @@ pip install .
   alias 图标也这么干。禁用/删别人包 medium。
   grantUriPermission AH195 + 写 flag 同 dex medium，
   单有授权 low，单有 flag 没事，配对按 dex 不是调用点
+  配对形状 AH200-AH203 也查，一半单独出现都是正常代码：
+  "SHA1PRNG" 字符串 + SecureRandom.getInstance 同 dex
+  AH200 medium，单 setSeed low，普通 Random 没事。zip
+  entry 读取 + 写文件 sink 同 dex AH201 medium，zip-slip
+  形状，单读 entry low，单写文件没事，小心写的解压器
+  长得一样，finding 里会说去看路径拼接。WebView
+  loadUrl + 读 intent extra/data 同 dex AH202 medium，
+  哪个单独出现都没事，url 也可能还是写死的常量，不装
+  数据流。监听通话状态 + 录音器启动同 dex AH203
+  medium，通话录音形状，单监听 low，单录音是 AH153，
+  音频源参数看不见
   用户点的还是后台偷偷跑，不装
   它解析每个 .dex 的 string_ids/type_ids/field_ids/method_ids，
   assets 里的载荷也算。owner+name 匹配，子类 owner 通过
@@ -669,7 +680,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-811 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+833 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 resources.arsc 表、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
