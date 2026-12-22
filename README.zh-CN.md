@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-69 条规则。id 从 AH001 到 AH118。每条 finding 有严重程度、
+73 条规则。id 从 AH001 到 AH118。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -129,7 +129,16 @@ pip install .
   cloud backup 关掉加密能力检查。allowBackup=false 时规则
   不生效，不评。引用的规则文件找不到是 AH080，不沉默。
   json 元数据 backup_rules 列 section + 敏感 include
-- 签名：debug 证书、只有 v1、没有签名材料
+- 签名 AH060-AH066，现在真解析证书了（自己写的 DER 读取器，
+  零依赖）：debug 证书（看 subject CN，不再满文件搜子串）、
+  只有 v1、没有签名材料、证书过期 / 还没生效 / 90 天内到期
+  AH063、弱签名摘要 MD5/SHA-1 AH064（PSS 不带参数默认 SHA-1，
+  这个坑也算）、小密钥 RSA/DSA 低于 2048 或 EC 低于 P-224
+  AH065、v1 和 v2 签名者证书不一致 AH066（块是拼的；v3 轮换
+  lineage 豁免，PKCS#7 里的链证书不会被当成签名者）。PKCS#7
+  里一张证书都没有就是没签名。证书深解析不了是 AH080，
+  不沉默。json 元数据 signing.certificates 列 subject、issuer、
+  有效期、算法、密钥大小、sha256 指纹
 - dex/assets/manifest meta-data 里的密钥：AWS、Google/Firebase、
   Slack、GitHub（包括 fine-grained PAT）、私钥块、Stripe
   secret key、Telegram bot token，还有一堆 token 形状。
@@ -286,7 +295,8 @@ for finding in result.findings:
 - 密钥扫描是正则。混淆/拆开的密钥会漏。有时候报测试
   fixture。干净不等于没密钥
 - endpoint 提取也是正则。运行时拼的 url 不会露
-- 签名检查是存在性检查。不验签名。那个用
+- 签名检查读证书，不验签名。过期证书在 android 上照样能装，
+  所以是 medium 不是 critical。真验证用
   `apksigner verify` / `codesign --verify`
 - native 检查只有头。p_align + zip 偏移 + phdr 标志，
   就这些。不加载 .so，看不见运行时假设 4 KB 页的代码
@@ -322,8 +332,8 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-339 个测试。它们自己搭二进制 AXML（nsc/backup 配置也算）、
-真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）和合成 ELF .so
+360 个测试。它们自己搭二进制 AXML（nsc/backup 配置也算）、
+真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
 不需要样本二进制。
 

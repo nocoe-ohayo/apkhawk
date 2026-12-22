@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-69 rules. ids AH001 to AH118. every finding got severity, evidence,
+73 rules. ids AH001 to AH118. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -154,7 +154,17 @@ inside) also sniffed.
   allowBackup=false make rules inert, not graded. referenced
   rules file missing is AH080, not silence. json metadata
   backup_rules list sections + sensitive includes
-- signing: debug cert, v1-only, no signing material
+- signing AH060-AH066, cert actually parsed now (own DER reader,
+  zero deps): debug cert (subject CN, not substring hunt), v1-only,
+  no signing material, cert expired / not yet valid / expiring in
+  90 days AH063, weak signature digest MD5/SHA-1 AH064 (PSS with no
+  params defaults to SHA-1, that trap too), small key RSA/DSA under
+  2048 or EC under P-224 AH065, v1 and v2 signer certs differ
+  AH066 (spliced blocks; v3 rotation lineage exempt, chain cert in
+  the PKCS#7 is not mistaken for the signer). PKCS#7 with zero
+  certs in it signs nothing. cert that won't parse deep is AH080,
+  not silence. json metadata signing.certificates list subject,
+  issuer, validity, algorithm, key size, sha256 fingerprint
 - secrets in dex/assets/manifest meta-data: AWS, Google/Firebase,
   Slack, GitHub incl fine-grained PAT, private key block, Stripe
   secret key, Telegram bot token, and bunch more token shapes.
@@ -314,8 +324,10 @@ for finding in result.findings:
 - secret scan is regex. miss obfuscated/split secret. sometime flag
   test fixture. clean don't mean no secret
 - endpoint extraction also regex. runtime-built url won't show
-- signing check is presence check. don't verify signature. use
-  `apksigner verify` / `codesign --verify` for that
+- signing check reads the certificate, don't verify signature.
+  expired cert still install on android, that's why it's medium
+  not critical. use `apksigner verify` / `codesign --verify` for
+  actual verification
 - native check is headers only. p_align + zip offset + phdr
   flags, that's it. don't load the .so, don't see code that
   assume 4 KB page at runtime (mmap length, mprotect...), no
@@ -351,8 +363,8 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-339 tests. they build own binary AXML (nsc/backup config
-included), real dex fixture, fake ipa (plist + mach-o header, .appex included) and synthetic ELF
+360 tests. they build own binary AXML (nsc/backup config
+included), real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.
 

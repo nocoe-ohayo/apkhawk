@@ -36,6 +36,7 @@ from .elf import (ET_DYN, ET_EXEC, PAGE_16K, PF_X, ElfError, ElfInfo,
                   elf_info, read_ehdr, read_segments)
 from .manifest import manifest_from_tree
 from .models import Component, Finding, Manifest, ScanResult, as_bool
+from .x509 import parse_certificate, parse_pkcs7
 
 # Decompression budgets. Per-entry caps alone don't stop a zip bomb
 # made of many medium entries, so the secrets/NSC scans also share a
@@ -2319,17 +2320,23 @@ def _signing_block_pairs(path: Path) -> tuple[dict[int, bytes], set[int]]:
         return {}, set()
 
 
-def _signer_certs(value: bytes) -> tuple[bool, bool]:
-    """(valid signer with a certificate, debug cert?).
+# v3 key-rotation lineage attribute id in signed-data attributes.
+_LINEAGE_ATTR_ID = 0x3BA06F8C
 
-    Walk v2/v3 signer structure to the X.509 certificates and look
-    for the debug cert there — not just anywhere in the block. The
-    validity half matters: a signing-block pair with the v2 id and
-    an empty/garbage value used to count as "v2 signed", silencing
-    AH061/AH062 on a completely unsigned APK. signer: len-prefixed
-    sequence of signers; each signer starts with len-prefixed signed
-    data; signed data = digests, certificates, attributes (each
-    len-prefixed). Best effort, fully bounds-checked."""
+
+def _signer_certs(value: bytes) -> dict:
+    """Walk v2/v3 signer structure to the X.509 certificates.
+
+    Returns {valid, certs, primaries, lineage}: every DER-shaped
+    cert found, the first cert of each signer (that signer's own
+    cert; later ones are chain), and whether a rotation-lineage
+    attribute is present. The validity half matters: a signing-block
+    pair with the v2 id and an empty/garbage value used to count as
+    "v2 signed", silencing AH061/AH062 on a completely unsigned APK.
+    signer: len-prefixed sequence of signers; each signer starts
+    with len-prefixed signed data; signed data = digests,
+    certificates, attributes (each len-prefixed). Best effort,
+    fully bounds-checked."""
     def u32(buf: bytes, off: int) -> int:
         return struct.unpack_from("<I", buf, off)[0] if off + 4 <= len(buf) else -1
 
@@ -2339,7 +2346,9 @@ def _signer_certs(value: bytes) -> tuple[bool, bool]:
             return None
         return buf[off + 4:off + 4 + n], off + 4 + n
 
-    valid = debug = False
+    certs: list[bytes] = []
+    primaries: list[bytes] = []
+    lineage = False
     pos = 0
     while pos < len(value):
         signer = section(value, pos)
@@ -2353,10 +2362,11 @@ def _signer_certs(value: bytes) -> tuple[bool, bool]:
         digests = section(signed_data, 0)
         if digests is None:
             continue
-        certs = section(signed_data, digests[1])
-        if certs is None:
+        cert_section = section(signed_data, digests[1])
+        if cert_section is None:
             continue
-        cert_blob, cpos = certs[0], 0
+        cert_blob, cpos = cert_section[0], 0
+        first = True
         while cpos < len(cert_blob):
             cert = section(cert_blob, cpos)
             if cert is None or not cert[0]:
@@ -2365,11 +2375,24 @@ def _signer_certs(value: bytes) -> tuple[bool, bool]:
             # non-empty blob used to count, so a signer wrapping
             # b"X" silenced AH061/AH062 on an unsigned APK.
             if _looks_like_x509(cert[0]):
-                valid = True
-                if b"Android Debug" in cert[0]:
-                    debug = True
+                certs.append(cert[0])
+                if first:
+                    primaries.append(cert[0])
+                    first = False
             cpos = cert[1]
-    return valid, debug
+        attrs = section(signed_data, cert_section[1])
+        if attrs is not None:
+            blob, apos = attrs[0], 0
+            while apos < len(blob):
+                attr = section(blob, apos)
+                if attr is None or len(attr[0]) < 4:
+                    break
+                if struct.unpack_from("<I", attr[0], 0)[0] \
+                        == _LINEAGE_ATTR_ID:
+                    lineage = True
+                apos = attr[1]
+    return {"valid": bool(certs), "certs": certs,
+            "primaries": primaries, "lineage": lineage}
 
 
 def _signing_info(path: Path, infos: list[zipfile.ZipInfo],
@@ -2388,6 +2411,46 @@ def _signing_info(path: Path, infos: list[zipfile.ZipInfo],
     debug = False
     oversized, unreadable, malformed_v1, spent = [], [], [], 0
     v1: set[str] = set()
+    # Deep cert read (AH063-AH066): parsed certificates deduped by
+    # fingerprint across schemes, signer cert fingerprint per scheme,
+    # and a count of cert-shaped blobs that would not parse deep.
+    # The last one matters — "not checked" must not look like "fine".
+    certificates: dict[str, dict] = {}
+    signers: dict[str, set[str]] = {}
+    unparsed_certs = 0
+    seen_unparsed: set[str] = set()
+
+    def note_cert(blob: bytes, source: str, primary: bool) -> str:
+        nonlocal debug, unparsed_certs
+        fingerprint = hashlib.sha256(blob).hexdigest()
+        if primary:
+            signers.setdefault(source, set()).add(fingerprint)
+        if fingerprint in certificates:
+            sources = certificates[fingerprint]["sources"]
+            if source not in sources:
+                sources.append(source)
+            return fingerprint
+        parsed = parse_certificate(blob)
+        if parsed is None:
+            if fingerprint not in seen_unparsed:
+                seen_unparsed.add(fingerprint)
+                unparsed_certs += 1
+            # Shallow fallback only: a cert we can't parse that
+            # still carries the debug name in plain bytes is the
+            # old AH060 signal. Parsed certs are judged on their
+            # subject CN, so "Android Debug" in some extension of
+            # a real release cert doesn't trip it.
+            if b"Android Debug" in blob:
+                debug = True
+            return fingerprint
+        parsed.pop("_issuer_raw", None)
+        parsed.pop("_serial_int", None)
+        parsed["sources"] = [source]
+        certificates[fingerprint] = parsed
+        if parsed["debug"]:
+            debug = True
+        return fingerprint
+
     for info in v1_infos:   # every copy, dupes included
         name = _safe_name(info.filename)
         if spent + info.file_size > 16 * 1024 * 1024:
@@ -2406,15 +2469,41 @@ def _signing_info(path: Path, infos: list[zipfile.ZipInfo],
         if not blob:
             continue   # empty: reported via empty_v1
         stem = info.filename.rsplit(".", 1)[0].upper()
-        if _looks_like_pkcs7(blob) and has_manifest_mf \
-                and f"{stem}.SF" in entry_names:
-            v1.add(name)
+        if not (_looks_like_pkcs7(blob) and has_manifest_mf
+                and f"{stem}.SF" in entry_names):
+            malformed_v1.append(name)
+            continue
+        deep = parse_pkcs7(blob)
+        if deep is not None and not deep[0]:
+            # Structurally real PKCS#7, zero certificates in it:
+            # that signs nothing, whatever the filename says.
+            malformed_v1.append(name)
+            continue
+        v1.add(name)
+        if deep is None:
+            # PKCS#7-shaped but not readable deep (truncated, or a
+            # fixture). Counts as v1 like before, but the cert
+            # inside was not checked and AH080 says so.
+            unparsed_certs += 1
             if b"Android Debug" in blob:
                 debug = True
-        else:
-            malformed_v1.append(name)
+            continue
+        cert_blobs, signer_ids = deep
+        parsed_by_id = {}
+        for cert_blob in cert_blobs:
+            parsed = parse_certificate(cert_blob)
+            if parsed is not None:
+                parsed_by_id[(parsed["_issuer_raw"],
+                              parsed["_serial_int"])] = cert_blob
+        primary_blobs = {parsed_by_id[sid] for sid in signer_ids
+                         if sid in parsed_by_id}
+        if not primary_blobs and len(cert_blobs) == 1:
+            primary_blobs = {cert_blobs[0]}
+        for cert_blob in cert_blobs:
+            note_cert(cert_blob, "v1", cert_blob in primary_blobs)
     pairs, duplicate_ids = _signing_block_pairs(path)
     schemes, malformed = set(), set()
+    lineage = False
     for pair_id, value in pairs.items():
         scheme = _SIG_SCHEMES.get(pair_id)
         if scheme is None:
@@ -2430,12 +2519,27 @@ def _signing_info(path: Path, infos: list[zipfile.ZipInfo],
             # but it doesn't make v2_or_newer_block true.
             schemes.add(scheme)
             continue
-        valid, cert_debug = _signer_certs(value)
-        if valid:
+        found = _signer_certs(value)
+        if found["valid"]:
             schemes.add(scheme)
-            debug = debug or cert_debug
+            lineage = lineage or found["lineage"]
+            primaries = set(found["primaries"])
+            for cert_blob in found["certs"]:
+                note_cert(cert_blob, scheme, cert_blob in primaries)
         else:
             malformed.add(scheme)
+    cert_list = sorted(certificates.values(),
+                       key=lambda c: (c["subject"], c["sha256"]))
+    for cert in cert_list:
+        cert["sources"].sort()
+    # v1 and v2 must be the same signer(s) — apksigner signs both
+    # with one key. Different signer certs across the two means
+    # somebody spliced blocks together. v3 is exempt: key rotation
+    # legitimately puts a new key in v3 (lineage proves it), and
+    # the lineage check covers v1+v2+v3 rotation packages too.
+    signer_mismatch = bool(
+        signers.get("v1") and signers.get("v2")
+        and signers["v1"] != signers["v2"] and not lineage)
     return {
         "v2_or_newer_block": bool(schemes - {"v4"}),
         "schemes": sorted(schemes),
@@ -2446,6 +2550,12 @@ def _signing_info(path: Path, infos: list[zipfile.ZipInfo],
         "debug_certificate": debug,
         "oversized_signature_files": sorted(set(oversized)),
         "unreadable_signature_files": sorted(set(unreadable)),
+        "certificates": cert_list,
+        "signers": {scheme: sorted(fps)
+                    for scheme, fps in sorted(signers.items())},
+        "signer_mismatch": signer_mismatch,
+        "rotation_lineage": lineage,
+        "unparsed_certificates": unparsed_certs,
     }
 
 
@@ -2503,8 +2613,9 @@ def _signing_findings(signing: dict) -> list[Finding]:
         findings.append(Finding(
             "AH080", "info",
             "Scan incomplete: malformed v1 signature file",
-            "A v1 signature file is not a PKCS#7 blob, or its "
-            ".SF / MANIFEST.MF companions are missing, so it "
+            "A v1 signature file is not a PKCS#7 blob, carries no "
+            "certificate, or its .SF / MANIFEST.MF companions are "
+            "missing, so it "
             "doesn't count as v1 signing: "
             + ", ".join(signing["malformed_signature_files"]) + ".",
             ", ".join(signing["malformed_signature_files"]),
@@ -2517,6 +2628,113 @@ def _signing_findings(signing: dict) -> list[Finding]:
             + ", ".join(signing["empty_signature_files"]) + ".",
             ", ".join(signing["empty_signature_files"]),
             "Verify signing with apksigner; rebuild and re-sign."))
+    # ---- certificate deep read (AH063-AH066) --------------------------
+    # The cert itself, not just its presence. Android is lax about
+    # some of this at install time, which is exactly how an expired
+    # SHA-1 1024-bit key from 2013 keeps shipping unnoticed.
+    now = datetime.now(timezone.utc)
+    for cert in signing.get("certificates", []):
+        who = cert["subject"] or "(no subject)"
+        evidence = (f"{who} sha256:{cert['sha256'][:16]}... "
+                    f"via {'+'.join(cert['sources'])}")
+        not_before = datetime.strptime(
+            cert["not_before"], "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc)
+        not_after = datetime.strptime(
+            cert["not_after"], "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc)
+        if not_after < now:
+            findings.append(Finding(
+                "AH063", "medium", "Signing certificate expired",
+                f"The signing certificate ({who}) expired "
+                f"{cert['not_after'][:10]}. Install may still accept "
+                "it — Android is lax here — but stores can reject "
+                "it (Play wants validity well into the future) and "
+                "an expired identity fails any serious audit. "
+                "Re-signing with a fresh key breaks update identity, "
+                "so this needs a rotation plan, not a quick rebuild.",
+                evidence,
+                "Plan key rotation (v3 lineage / Play app signing); "
+                "don't just generate a new keystore."))
+        elif not_before > now:
+            findings.append(Finding(
+                "AH063", "medium",
+                "Signing certificate not yet valid",
+                f"The signing certificate ({who}) only becomes valid "
+                f"{cert['not_before'][:10]}. Verifiers that check "
+                "validity will reject it until then; usually a "
+                "keystore generated with a wrong clock or start date.",
+                evidence,
+                "Re-issue the certificate with a sane start date, "
+                "or check the signing machine's clock."))
+        elif (not_after - now).total_seconds() <= 90 * 86400:
+            findings.append(Finding(
+                "AH063", "low", "Signing certificate expires soon",
+                f"The signing certificate ({who}) expires "
+                f"{cert['not_after'][:10]}, inside 90 days. After "
+                "that it's AH063-medium territory and rotation gets "
+                "rushed instead of planned.",
+                evidence,
+                "Start the key-rotation plan now, while the old "
+                "key is still valid."))
+        digest = cert.get("signature_digest")
+        if digest in ("md2", "md4", "md5", "sha1"):
+            findings.append(Finding(
+                "AH064", "medium" if digest == "sha1" else "high",
+                f"Weak certificate signature digest: {digest.upper()}",
+                f"The certificate ({who}) is signed with "
+                f"{cert['signature_algorithm']}. {digest.upper()} "
+                "collision resistance is gone, and verifiers/store "
+                "tooling increasingly reject SHA-1-era signatures "
+                "outright. Modern keytool/apksigner defaults are "
+                "SHA-256+, so this keystore is old.",
+                evidence,
+                "Rotate to a SHA-256+ certificate (v3 lineage / "
+                "Play app signing)."))
+        key = cert.get("public_key") or {}
+        bits = key.get("bits")
+        if bits and ((key.get("algorithm") in ("RSA", "DSA")
+                      and bits < 2048)
+                     or (key.get("algorithm") == "EC" and bits < 224)):
+            findings.append(Finding(
+                "AH065", "high" if key.get("algorithm") in ("RSA", "DSA")
+                and bits <= 1024 else "medium",
+                f"Small signing key: {key['algorithm']} {bits}-bit",
+                f"The signing key ({who}) is {bits}-bit "
+                f"{key['algorithm']}"
+                + (f" ({key['curve']})" if key.get("curve") else "")
+                + ". Whoever factors it can sign updates as you; "
+                "1024-bit RSA is within reach of a motivated "
+                "attacker and 2048 is the floor everywhere else.",
+                evidence,
+                "Rotate to RSA 2048+ or EC P-256+ (v3 lineage / "
+                "Play app signing)."))
+    if signing.get("signer_mismatch"):
+        signers = signing.get("signers", {})
+        findings.append(Finding(
+            "AH066", "high",
+            "v1 and v2 signer certificates differ",
+            "The v1 (JAR) signer certificate is not the v2 signer "
+            "certificate. apksigner signs both schemes with the same "
+            "key, so different signers mean blocks from different "
+            "builds were spliced together, or the APK was re-signed "
+            "by someone else partway. Android rejects this "
+            "combination on install.",
+            "v1 sha256:" + ",".join(f[:16] for f in signers.get("v1", []))
+            + " v2 sha256:" + ",".join(f[:16]
+                                       for f in signers.get("v2", [])),
+            "Rebuild and sign once with apksigner; investigate "
+            "where the spliced block came from."))
+    if signing.get("unparsed_certificates"):
+        findings.append(Finding(
+            "AH080", "info",
+            "Scan incomplete: signing certificate not parsed",
+            f"{signing['unparsed_certificates']} certificate-shaped "
+            "blob(s) in the signing material would not parse as "
+            "X.509, so expiry/digest/key checks (AH063-AH065) did "
+            "not cover them. Not-checked is not the same as fine.",
+            "signing certificate",
+            "Verify the signing certificate with apksigner."))
     if not signing["v1_signature_files"] and not signing["v2_or_newer_block"]:
         findings.append(Finding(
             "AH062", "info", "No signing material found",
