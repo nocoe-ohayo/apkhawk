@@ -632,6 +632,41 @@ in report redacted, token/password/bearer/jwt shape stripped.
 capture with binary junk in it still parse, bad byte don't
 kill whole report.
 
+try the whole loop on the demo app. real output, just ran it:
+
+```
+$ python3 examples/make_dynamic_apk.py
+wrote dynamic.apk
+$ apkhawk frida dynamic.apk -o hooks.js
+apkhawk: 10 hooks; no hook for AH001, AH004, AH020, ...
+$ apkhawk logcat dynamic.apk examples/sample-logcat.txt
+APKHawk logcat: dynamic.apk
+  package : com.example.quicktorch
+  lines   : 9 (8 parsed as logcat)
+
+observed (5) — static finding + runtime signal in this capture
+  AH004  x1  cleartext blocked by platform
+  AH090  x1  command execution
+  AH093  x1  frida hook fired
+  AH133  x1  sensitive provider uri
+      L6 W/QuickTorch: query content://sms/inbox token=<redacted>
+  AH192  x1  su execution
+
+runtime-only (1) — ...
+  AH154  x1  package enumeration
+
+static-only (4) — ...
+  AH001
+  AH091
+  AH092
+  AH099
+```
+
+sample-logcat.txt is hand-written synthetic, not a device
+capture. it show the parser shape, nothing more. demo apk
+same deal, dex id tables only, android won't run it. real
+app + your device is where frida part earn its keep.
+
 ## what it don't do
 
 - dex check is reference level. it know dex refers to Runtime.exec.
@@ -688,7 +723,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-804 tests. they build own binary AXML (nsc/backup/fileprovider config
+811 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), resources.arsc table, real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

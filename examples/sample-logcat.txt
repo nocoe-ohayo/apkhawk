@@ -1,0 +1,9 @@
+--------- beginning of main
+12-23 04:00:00.101  4242  4242 I QuickTorch: starting, torch ready
+12-23 04:00:00.240  4242  4250 D QuickTorch: executing startup tasks, result ok
+12-23 04:00:01.012  4242  4250 D QuickTorch: java.lang.Runtime.exec /system/bin/su -c id
+12-23 04:00:01.300  4242  4242 I frida: [apkhawk] AH093 javax.crypto.Cipher.getInstance(string(len=19, head="DES/"))
+12-23 04:00:02.005  4242  4261 W QuickTorch: query content://sms/inbox token=demo-secret-value-123
+12-23 04:00:02.410  4242  4261 E NetworkSecurityConfig: Cleartext HTTP traffic to ads.example.com not permitted
+12-23 04:00:03.000  4242  4270 D AdSdk: getInstalledPackages called for attribution
+12-23 04:00:03.500  4242  4242 I QuickTorch: idle, waiting for tap

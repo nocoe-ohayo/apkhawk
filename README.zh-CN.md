@@ -582,6 +582,41 @@ static-only。
 都剥掉。抓包里混了二进制垃圾也能解析，一个坏字节不
 杀整份报告。
 
+拿演示 app 跑完整圈。真输出，刚跑的：
+
+```
+$ python3 examples/make_dynamic_apk.py
+wrote dynamic.apk
+$ apkhawk frida dynamic.apk -o hooks.js
+apkhawk: 10 hooks; no hook for AH001, AH004, AH020, ...
+$ apkhawk logcat dynamic.apk examples/sample-logcat.txt
+APKHawk logcat: dynamic.apk
+  package : com.example.quicktorch
+  lines   : 9 (8 parsed as logcat)
+
+observed (5) — static finding + runtime signal in this capture
+  AH004  x1  cleartext blocked by platform
+  AH090  x1  command execution
+  AH093  x1  frida hook fired
+  AH133  x1  sensitive provider uri
+      L6 W/QuickTorch: query content://sms/inbox token=<redacted>
+  AH192  x1  su execution
+
+runtime-only (1) — ...
+  AH154  x1  package enumeration
+
+static-only (4) — ...
+  AH001
+  AH091
+  AH092
+  AH099
+```
+
+sample-logcat.txt 是手写的合成样本，不是真机抓包。
+它只展示解析器长什么样，仅此而已。演示 apk 同理，
+只有 dex id 表，android 跑不了它。真 app + 你自己的
+设备，才是 frida 那部分干活的地方。
+
 ## 它不做什么
 
 - dex 检查是引用级别。它知道 dex 引用了 Runtime.exec。
@@ -634,7 +669,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-804 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+811 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 resources.arsc 表、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
