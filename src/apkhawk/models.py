@@ -101,6 +101,11 @@ class Manifest:
     # <application> copies; the merged application dict can only
     # hold one, and the second copy's config is still a config.
     network_security_configs: list[str] = field(default_factory=list)
+    # (kind, reference) for fullBackupContent / dataExtractionRules
+    # across <application> copies, same reason as above: the merged
+    # dict holds one value, the other copy's rules file still exists
+    # and still gets parsed by the scanner (AH076/AH079).
+    backup_rule_refs: list[tuple[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {

@@ -31,7 +31,8 @@ def _string_pool(strings: list[str]) -> bytes:
 
 
 def build_axml(tree: tuple) -> bytes:
-    """tree = (name, {attr: value}, [children...]); values str/int/bool."""
+    """tree = (name, {attr: value}, [children...]); values str/int/bool.
+    A 4th tuple item is element text (CDATA), for <domain>/<pin>."""
     strings: list[str] = []
 
     def intern(s: str) -> int:
@@ -40,19 +41,21 @@ def build_axml(tree: tuple) -> bytes:
         return strings.index(s)
 
     def collect(node):
-        name, attrs, children = node
+        name, attrs, children = node[:3]
         intern(name)
         for key, value in attrs.items():
             intern(key)
             if isinstance(value, str):
                 intern(value)
+        if len(node) > 3 and node[3]:
+            intern(node[3])
         for child in children:
             collect(child)
 
     collect(tree)
 
     def encode(node) -> bytes:
-        name, attrs, children = node
+        name, attrs, children = node[:3]
         attr_blob = b""
         for key, value in attrs.items():
             if isinstance(value, bool):
@@ -75,7 +78,13 @@ def build_axml(tree: tuple) -> bytes:
             )
             + attr_blob,
         )
-        body = b"".join(encode(c) for c in children)
+        body = b""
+        if len(node) > 3 and node[3]:
+            # CDATA chunk: line, comment, string index, typed value
+            body += _chunk(0x0104, 16, struct.pack(
+                "<IIIBBH", 0, 0xFFFFFFFF, intern(node[3]), 8, 0, 0)
+                + struct.pack("<I", intern(node[3])))
+        body += b"".join(encode(c) for c in children)
         end = _chunk(
             0x0103, 16,
             struct.pack("<IIII", 0, 0xFFFFFFFF, 0xFFFFFFFF, intern(name)),

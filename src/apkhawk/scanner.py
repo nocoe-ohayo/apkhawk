@@ -858,6 +858,8 @@ def _extra_manifest_findings(archive, infos, primary, scan_secrets):
               if i.filename == "AndroidManifest.xml" and i is not primary]
     findings, spent = [], 0
     nsc_reference = None
+    backup_refs = []
+    backup_active = False
     for n, info in enumerate(copies):
         if n >= 32 or spent + info.file_size > 32 * 1024 * 1024:
             findings.append(Finding(
@@ -887,7 +889,12 @@ def _extra_manifest_findings(archive, infos, primary, scan_secrets):
         if nsc_reference is None:
             nsc_reference = other.application.get(
                 "networkSecurityConfig")
-    return findings, nsc_reference
+        for pair in other.backup_rule_refs:
+            if pair not in backup_refs:
+                backup_refs.append(pair)
+        if as_bool(other.application.get("allowBackup")) is not False:
+            backup_active = True
+    return findings, nsc_reference, backup_refs, backup_active
 
 
 def _scan_apk(path: Path, *, scan_secrets: bool,
@@ -935,6 +942,7 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
             # values are checked here, from the parsed manifest.
             result.findings.extend(_manifest_secret_findings(manifest))
         extra_nsc = None
+        extra_backup_refs, extra_backup_active = [], False
         if dup_names:
             sample = ", ".join(_safe_name(n) for n in dup_names[:5])
             result.findings.append(Finding(
@@ -945,7 +953,8 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
                 "scanned and the worst result kept.",
                 sample,
                 "Rebuild the APK without duplicate entries."))
-            extra_findings, extra_nsc = _extra_manifest_findings(
+            (extra_findings, extra_nsc, extra_backup_refs,
+             extra_backup_active) = _extra_manifest_findings(
                 archive, infos, manifest_info, scan_secrets)
             result.findings.extend(extra_findings)
             result.findings = _dedupe_findings(result.findings)
@@ -980,9 +989,17 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
         nsc_reference = manifest.network_security_configs \
             or manifest.application.get("networkSecurityConfig") \
             or extra_nsc
-        result.findings.extend(_network_config_findings(
+        nsc_findings, nsc_meta = _network_config_findings(
             archive, infos, endpoints=collector,
-            reference=nsc_reference))
+            reference=nsc_reference)
+        result.findings.extend(nsc_findings)
+        result.metadata["network_security"] = nsc_meta
+        backup_findings, backup_meta = _backup_rule_findings(
+            archive, infos, manifest,
+            extra_refs=extra_backup_refs,
+            extra_active=extra_backup_active)
+        result.findings.extend(backup_findings)
+        result.metadata["backup_rules"] = backup_meta
         result.findings.extend(_signing_findings(result.metadata["signing"]))
         native_findings, native_meta, hardening_meta = \
             _native_findings(path, archive, infos, manifest)
@@ -2509,33 +2526,34 @@ def _signing_findings(signing: dict) -> list[Finding]:
     return findings
 
 
-def _network_config_findings(archive: zipfile.ZipFile,
-                             infos: list[zipfile.ZipInfo],
-                             endpoints: _EndpointCollector | None = None,
-                             reference=None
-                             ) -> list[Finding]:
-    """Scan the network security config the manifest actually uses.
+# ---- referenced res/xml configs: NSC (AH070-AH075) + backup (AH076-AH079)
+# Both android:networkSecurityConfig and the backup-rule attributes
+# point at a res/xml file, and both used to get a shallow read: NSC
+# cleartext/user-CA only, backup rules not opened at all (AH003 just
+# noted a file was declared). The deep read is below. Only the config
+# the manifest actually references counts — an unused sample file in
+# res/xml is inactive, flagging it was a high-severity false positive
+# before. A plain @xml/name reference names the one file; a binary
+# resource id (@7f0d0001) can't be resolved without resources.arsc,
+# so then every res/xml candidate with the right root element is
+# scanned. @android:xml/... is a platform config, not a file here.
 
-    No android:networkSecurityConfig attribute means the platform
-    default applies and any res/xml file lying around is inactive;
-    flagging it was a high-severity false positive on apps carrying
-    an unused sample config. A plain @xml/name reference (apktool
-    manifest) names the one file. A binary resource id (@7f0d0001)
-    can't be resolved without resources.arsc, so then every res/xml
-    candidate is scanned, as before."""
-    references = reference if isinstance(reference, list) \
-        else [reference]
-    references = [r for r in references if r]
+
+def _referenced_xml(archive, infos, references, root_names, *,
+                    label, likely_words):
+    """Load referenced res/xml documents. Returns (roots, findings,
+    meta) where roots is [(entry_name, ElementNode)] for every copy
+    that parses to one of root_names. Missing/unreadable/skipped is
+    AH080, never silence: a referenced config nobody checked must
+    not look like a safe one."""
+    references = [str(r) for r in references if r]
+    meta = {"referenced": bool(references), "files": [],
+            "checked": False}
     if not references:
-        return []
-    # Named references restrict to those files; any unresolvable
-    # (binary resource id) reference means scan every candidate.
-    # @android:xml/... is a platform config, not a file in this
-    # APK — scanning a same-named res/xml file for it (or calling
-    # it missing) is wrong either way.
+        return [], [], meta
     ref_names = set()
     for ref in references:
-        text = str(ref).strip()
+        text = ref.strip()
         if text.startswith("@android:"):
             continue
         match = re.fullmatch(r"@xml/([A-Za-z0-9_.-]+)", text)
@@ -2544,17 +2562,12 @@ def _network_config_findings(archive: zipfile.ZipFile,
             break
         ref_names.add(match.group(1) + ".xml")
     if ref_names is not None and not ref_names:
-        return []   # only platform references
-    findings: list[Finding] = []
-    scanned = spent = 0
-    found_nsc = False
-    skipped_candidate = ""
-    unreadable: list[str] = []
-    reported: set[tuple] = set()  # (rule, name[, severity]), dup copies
+        meta["platform_reference_only"] = True
+        return [], [], meta
 
     def likely(info) -> bool:
         base = info.filename.rsplit("/", 1)[-1].lower()
-        return any(w in base for w in ("network", "security", "nsc"))
+        return any(w in base for w in likely_words)
 
     # res/xml* first, likely names before that, small files early —
     # padding with a pile of dummy xml shouldn't starve the real one
@@ -2566,6 +2579,10 @@ def _network_config_findings(archive: zipfile.ZipFile,
               or i.filename.rsplit("/", 1)[-1] in ref_names)),
         key=lambda i: (not re.match(r"res/xml[^/]*/", i.filename),
                        not likely(i), i.file_size, i.filename))
+    roots, findings = [], []
+    scanned = spent = 0
+    skipped_candidate = ""
+    unreadable: list[str] = []
     for info in ordered:
         name = info.filename
         shown = _safe_name(name)
@@ -2586,8 +2603,9 @@ def _network_config_findings(archive: zipfile.ZipFile,
             continue
         # cheap prefilter: no root tag string, no parse. (utf16 pools
         # store it with NULs between chars)
-        if b"network-security-config" not in blob and \
-                "network-security-config".encode("utf-16-le") not in blob:
+        if not any(r.encode() in blob
+                   or r.encode("utf-16-le") in blob
+                   for r in root_names):
             continue
         try:
             root = parse_xml_bytes(blob)
@@ -2595,116 +2613,661 @@ def _network_config_findings(archive: zipfile.ZipFile,
             if in_xml:
                 unreadable.append(shown)
             continue
-        if root.name != "network-security-config":
+        if root.name not in root_names:
             continue
-        found_nsc = True
-        # Walk with ancestry: anything under <debug-overrides> only
-        # applies to debuggable builds, so trusting user CAs there is
-        # normal dev setup, not a release finding. Dedupe per rule per
-        # file — five domain-configs with cleartext is one finding.
-
-        # Iterative walk (depth cap is 512; recursion spent a frame
-        # per level). Ancestry matters: debug-overrides only applies
-        # to debuggable builds.
-        stack = [(root, False)]
-        while stack:
-            node, in_debug = stack.pop()
-            in_debug = in_debug or node.name == "debug-overrides"
-            if endpoints is not None and node.name == "domain" and node.text:
-                endpoints.add(
-                    _normalize_bare(node.text.strip(), None, None, "host"),
-                    f"{shown} (network-security-config)")
-            if not in_debug:
-                if as_bool(node.attrs.get("cleartextTrafficPermitted")):
-                    # Cleartext only to loopback / the emulator
-                    # host is normal dev setup, not a high. But a
-                    # loopback exception in the same file must not
-                    # mask a real-domain one, so dedupe is
-                    # severity-aware: low first, high still fires.
-                    domains = [d.text.strip().lower()
-                               for d in node.walk()
-                               if d.name == "domain" and d.text]
-                    loopback_only = (
-                        node.name == "domain-config" and domains
-                        and all(d in ("localhost", "127.0.0.1", "::1",
-                                      "10.0.2.2", "10.0.3.2")
-                                for d in domains))
-                    severity = "low" if loopback_only else "high"
-                    key = ("AH070", name, severity)
-                    if key not in reported and not (
-                            severity == "low"
-                            and ("AH070", name, "high") in reported):
-                        reported.add(key)
-                        findings.append(Finding(
-                            "AH070", severity,
-                            "Network config permits cleartext"
-                            + (" to loopback only" if loopback_only
-                               else ""),
-                            f"{shown} sets cleartextTrafficPermitted=true"
-                            + (f" for {', '.join(domains)} only."
-                               if loopback_only else
-                               " for specific domains."
-                               if node.name == "domain-config"
-                               else " app-wide."),
-                            shown,
-                            "Remove the cleartext exception or scope "
-                            "it tightly.",
-                        ))
-                if (node.name == "certificates"
-                        and str(node.attrs.get("src")) == "user"
-                        and ("AH071", name) not in reported):
-                    reported.add(("AH071", name))
-                    findings.append(Finding(
-                        "AH071", "medium", "Network config trusts user CAs",
-                        f"{shown} trusts user-installed certificates outside "
-                        "<debug-overrides>, which makes TLS interception "
-                        "trivial on a test device — and possible for "
-                        "malware with CA install access.",
-                        shown,
-                        "Trust system CAs only in release builds; keep user "
-                        "CAs inside <debug-overrides>.",
-                    ))
-            stack.extend((child, in_debug)
-                         for child in reversed(node.children))
-    if not found_nsc and not unreadable and not skipped_candidate:
-        # The manifest references an NSC but no res/xml file in
-        # the APK is one. Silence here meant a referenced config
-        # that went completely unchecked looked like a safe one.
+        roots.append((name, root))
+        if shown not in meta["files"]:
+            meta["files"].append(shown)
+    meta["checked"] = bool(roots)
+    if not roots and not unreadable and not skipped_candidate:
         findings.append(Finding(
             "AH080", "info",
-            "Scan incomplete: referenced network config not found",
-            "The manifest declares a networkSecurityConfig, but "
-            "no res/xml entry in this APK parses as a "
-            "network-security-config, so its cleartext/trust "
-            "settings went unchecked.",
-            ", ".join(_safe_name(str(r)) for r in references[:3]),
-            "Check the network security config manually; a real "
-            "build should ship it under res/xml/."))
+            f"Scan incomplete: referenced {label} not found",
+            f"The manifest references a {label}, but no res/xml "
+            f"entry in this APK parses as one "
+            f"({'/'.join(root_names)}), so it went unchecked.",
+            ", ".join(_safe_name(r) for r in references[:3]),
+            f"Check the {label} manually; a real build should "
+            "ship it under res/xml/."))
     if unreadable:
         names = sorted(set(unreadable))
         findings.append(Finding(
             "AH080", "info",
-            "Scan incomplete: network config candidate unreadable",
+            f"Scan incomplete: {label} candidate unreadable",
             "Some res/xml entries could not be read/parsed, so a "
-            "network security config hiding in one of them went "
-            f"unchecked: {', '.join(names[:5])}.",
+            f"{label} hiding in one of them went unchecked: "
+            f"{', '.join(names[:5])}.",
             ", ".join(names[:5]),
-            "Check res/xml network security configs manually."))
+            f"Check res/xml {label} files manually."))
     if skipped_candidate:
         # medium, not info: an info here meant padding the APK until
         # the cap tripped still passed --fail-on medium cleanly
         findings.append(Finding(
             "AH080", "medium",
-            "Scan incomplete: network config candidates skipped",
-            f"The network-security-config scan hit its budget "
+            f"Scan incomplete: {label} candidates skipped",
+            f"The {label} scan hit its budget "
             f"({_MAX_NSC_TOTAL_BYTES // (1024 * 1024)} MiB total / "
             f"{_MAX_NSC_BYTES // 1024} KiB each) before covering "
             f"every res/xml candidate (first skipped: "
             f"{skipped_candidate}), so a config may have been missed.",
             skipped_candidate,
-            "Check res/xml network security configs manually.",
-        ))
+            f"Check res/xml {label} files manually."))
+    return roots, findings, meta
+
+
+_LOOPBACK_DOMAINS = {"localhost", "127.0.0.1", "::1",
+                     "10.0.2.2", "10.0.3.2"}
+
+
+def _nsc_scope(node) -> tuple[str, list[str]]:
+    """(label, domains) for a base/domain-config node. Direct
+    <domain> children only — a nested domain-config's domains are
+    its own scope, not the parent's."""
+    if node.name == "base-config":
+        return "base-config (app-wide)", []
+    domains = []
+    for child in node.children:
+        if child.name == "domain" and child.text:
+            text = child.text.strip().lower()
+            if as_bool(child.attrs.get("includeSubdomains")):
+                text += " (+subdomains)"
+            domains.append(text)
+    label = "domain-config " + (", ".join(domains) if domains
+                                else "(no domain)")
+    return label, domains
+
+
+def _pin_set_findings(shown, scope, pin_set, reported, meta, today):
+    """AH072/AH073 for one <pin-set>. Expiry is the sneaky one: an
+    expired pin-set doesn't break the app, pinning just silently
+    stops, so nobody notices the protection left."""
+    findings = []
+    raw_expiry = pin_set.attrs.get("expiration")
+    expiry = None
+    if raw_expiry:
+        text = str(raw_expiry).strip()
+        match = re.match(r"(\d{4})-(\d{2})-(\d{2})", text)
+        if match:
+            try:
+                expiry = datetime(int(match.group(1)),
+                                  int(match.group(2)),
+                                  int(match.group(3)),
+                                  tzinfo=timezone.utc).date()
+            except ValueError:
+                expiry = None
+        if expiry is None:
+            key = ("AH072", shown, scope, "unreadable")
+            if key not in reported:
+                reported.add(key)
+                findings.append(Finding(
+                    "AH072", "low",
+                    "Pin-set expiration is unreadable",
+                    f"{shown} ({scope}) has pin-set expiration="
+                    f"{_safe_name(text)}, which is not a YYYY-MM-DD "
+                    "date. Pin expiry nobody can read is pin expiry "
+                    "nobody is tracking.",
+                    f"{shown} {scope} expiration={_safe_name(text)}",
+                    "Use expiration=\"YYYY-MM-DD\" and put a "
+                    "calendar reminder before it."))
+    if expiry is not None:
+        days = (expiry - today).days
+        if days < 0:
+            key = ("AH072", shown, scope, "expired")
+            if key not in reported:
+                reported.add(key)
+                findings.append(Finding(
+                    "AH072", "medium", "Certificate pin-set expired",
+                    f"{shown} ({scope}) pin-set expired {expiry} "
+                    f"({-days} days ago). Android ignores an expired "
+                    "pin-set, so pinning is off and the app still "
+                    "works — the protection left quietly.",
+                    f"{shown} {scope} expiration={expiry}",
+                    "Ship fresh pins (current + backup) with a new "
+                    "expiration, or drop the pin-set on purpose."))
+        elif days <= 30:
+            key = ("AH072", shown, scope, "expiring")
+            if key not in reported:
+                reported.add(key)
+                findings.append(Finding(
+                    "AH072", "low",
+                    "Certificate pin-set expires soon",
+                    f"{shown} ({scope}) pin-set expires {expiry} "
+                    f"({days} days). After that Android ignores it "
+                    "and pinning silently stops.",
+                    f"{shown} {scope} expiration={expiry}",
+                    "Rotate pins now, while the old set still "
+                    "verifies the new one."))
+    pins, broken = [], []
+    for pin in pin_set.children:
+        if pin.name != "pin":
+            continue
+        digest = str(pin.attrs.get("digest") or "").strip()
+        text = (pin.text or "").strip()
+        if digest.upper() != "SHA-256":
+            broken.append(f"digest={digest or '(missing)'}")
+            continue
+        try:
+            decoded = base64.b64decode(
+                text + "=" * (-len(text) % 4), validate=True)
+        except (binascii.Error, ValueError):
+            decoded = b""
+        if len(decoded) != 32:
+            broken.append("pin is not base64 SHA-256 (32 bytes)")
+        elif text not in pins:
+            pins.append(text)
+    meta["pin_sets"].append({
+        "file": shown, "scope": scope,
+        "expiration": str(expiry) if expiry else None,
+        "pins": len(pins),
+        "expired": bool(expiry and expiry < today)})
+    if broken or not pins:
+        key = ("AH073", shown, scope, "broken")
+        if key not in reported:
+            reported.add(key)
+            why = "; ".join(sorted(set(broken))) or "no <pin> at all"
+            findings.append(Finding(
+                "AH073", "medium", "Pin-set is broken or empty",
+                f"{shown} ({scope}) declares a pin-set that can't "
+                f"pin anything: {why}. It reads like pinning in "
+                "review and does nothing (or fails closed) at "
+                "runtime.",
+                f"{shown} {scope} pin-set: {why}",
+                "Use <pin digest=\"SHA-256\">base64 SPKI hash</pin> "
+                "for the current key and a backup key."))
+    elif len(pins) == 1:
+        key = ("AH073", shown, scope, "single")
+        if key not in reported:
+            reported.add(key)
+            findings.append(Finding(
+                "AH073", "low", "Pin-set has no backup pin",
+                f"{shown} ({scope}) pins exactly one key. When "
+                "that key rotates or is compromised, every "
+                "installed copy is locked out until an update "
+                "lands — pinning's classic self-own.",
+                f"{shown} {scope} pin-set pins=1",
+                "Add a backup pin for a key you control but "
+                "don't deploy yet."))
     return findings
+
+
+def _network_config_findings(archive, infos, endpoints=None,
+                             reference=None, today=None):
+    """AH070-AH075 over the referenced network security config.
+    Returns (findings, metadata). Anything under <debug-overrides>
+    only applies to debuggable builds, so trusting user CAs there
+    is normal dev setup, not a release finding."""
+    references = reference if isinstance(reference, list) \
+        else [reference]
+    roots, findings, meta = _referenced_xml(
+        archive, infos, references, ("network-security-config",),
+        label="network config",
+        likely_words=("network", "security", "nsc"))
+    meta.update({"cleartext_scopes": [], "user_ca": False,
+                 "custom_ca": [], "override_pins": False,
+                 "pin_sets": [], "debug_overrides": False})
+    if today is None:
+        today = datetime.now(timezone.utc).date()
+    reported: set[tuple] = set()
+
+    for name, root in roots:
+        shown = _safe_name(name)
+        # AH070/AH071 aggregate per file (five cleartext domains is
+        # one bad config, not five score hits) but list every scope
+        cleartext_hits: dict[str, list[str]] = {}
+        user_ca_scopes: list[str] = []
+        # iterative walk (depth cap is 512): node, in_debug, parent
+        stack = [(root, False, "")]
+        while stack:
+            node, in_debug, parent = stack.pop()
+            in_debug = in_debug or node.name == "debug-overrides"
+            if node.name == "debug-overrides":
+                meta["debug_overrides"] = True
+            if endpoints is not None and node.name == "domain" \
+                    and node.text:
+                endpoints.add(
+                    _normalize_bare(node.text.strip(), None, None,
+                                    "host"),
+                    f"{shown} (network-security-config)")
+            if not in_debug and node.name in ("base-config",
+                                              "domain-config"):
+                scope, domains = _nsc_scope(node)
+                plain_domains = [d.split(" ")[0] for d in domains]
+                cleartext = as_bool(
+                    node.attrs.get("cleartextTrafficPermitted"))
+                anchors = [c for c in node.children
+                           if c.name == "trust-anchors"]
+                certs = [c for a in anchors for c in a.children
+                         if c.name == "certificates"]
+                relaxes = bool(cleartext) or any(
+                    str(c.attrs.get("src") or "") != "system"
+                    for c in certs)
+                if cleartext:
+                    # loopback-only cleartext is dev setup, low.
+                    # severity-aware dedupe: a loopback exception
+                    # must not mask a real-domain one in same file.
+                    loopback_only = (
+                        node.name == "domain-config" and plain_domains
+                        and all(d in _LOOPBACK_DOMAINS
+                                for d in plain_domains))
+                    severity = "low" if loopback_only else "high"
+                    if scope not in meta["cleartext_scopes"]:
+                        meta["cleartext_scopes"].append(scope)
+                    hits = cleartext_hits.setdefault(severity, [])
+                    if scope not in hits:
+                        hits.append(scope)
+                for cert in certs:
+                    src = str(cert.attrs.get("src") or "").strip()
+                    override = as_bool(
+                        cert.attrs.get("overridePins")) is True
+                    if override:
+                        meta["override_pins"] = True
+                    if src == "user":
+                        meta["user_ca"] = True
+                        if scope not in user_ca_scopes:
+                            user_ca_scopes.append(scope)
+                    if override:
+                        key = ("AH074", name, scope, src)
+                        if key not in reported:
+                            reported.add(key)
+                            findings.append(Finding(
+                                "AH074",
+                                "high" if src == "user"
+                                else "medium",
+                                "Trust anchor bypasses pinning",
+                                f"{shown} ({scope}) sets "
+                                f"overridePins=true for src="
+                                f"{_safe_name(src) or '(missing)'}: "
+                                "certificates chaining to that "
+                                "anchor skip the pin-set entirely, "
+                                "so the pins next to it are "
+                                "decoration for anyone holding "
+                                "such a cert.",
+                                f"{shown} {scope} certificates "
+                                f"src={_safe_name(src)} "
+                                "overridePins=true",
+                                "Drop overridePins in release "
+                                "configs; keep it in "
+                                "<debug-overrides> if you need it."))
+                    elif src.startswith("@"):
+                        # bundled/private CA. sometimes legit
+                        # (enterprise), always worth naming: whoever
+                        # holds that CA key can MITM this app.
+                        if src not in meta["custom_ca"]:
+                            meta["custom_ca"].append(_safe_name(src))
+                        key = ("AH074", name, scope, src)
+                        if key not in reported:
+                            reported.add(key)
+                            findings.append(Finding(
+                                "AH074", "low",
+                                "Network config trusts a bundled CA",
+                                f"{shown} ({scope}) trusts "
+                                f"certificates src={_safe_name(src)} "
+                                "on top of (or instead of) the "
+                                "system store. Fine for a private "
+                                "PKI, but that CA's key is now a "
+                                "master key for this app's TLS.",
+                                f"{shown} {scope} certificates "
+                                f"src={_safe_name(src)}",
+                                "Confirm the CA is yours, its key "
+                                "is offline/HSM-held, and scope it "
+                                "to the domains that need it."))
+                    elif src not in ("system", "user"):
+                        key = ("AH075", name, scope, src)
+                        if key not in reported:
+                            reported.add(key)
+                            findings.append(Finding(
+                                "AH075", "low",
+                                "Trust anchor with unknown src",
+                                f"{shown} ({scope}) has "
+                                f"<certificates src="
+                                f"{_safe_name(src) or '(missing)'}>, "
+                                "which is not system/user/@raw. "
+                                "That anchor trusts nothing the "
+                                "author probably meant.",
+                                f"{shown} {scope} certificates "
+                                f"src={_safe_name(src)}",
+                                "Use src=\"system\", or a bundled "
+                                "CA under res/raw."))
+                # AH075: config that looks scoped but isn't / can't be
+                if node.name == "domain-config":
+                    subtree_domains = [d for d in node.walk()
+                                       if d.name == "domain"
+                                       and (d.text or "").strip()]
+                    if not subtree_domains:
+                        key = ("AH075", name, scope, "no-domain")
+                        if key not in reported:
+                            reported.add(key)
+                            findings.append(Finding(
+                                "AH075", "low",
+                                "domain-config with no domain",
+                                f"{shown} has a <domain-config> "
+                                "with no <domain> under it, so its "
+                                "cleartext/trust/pin settings apply "
+                                "to nothing. Whatever it was meant "
+                                "to scope is on base-config rules.",
+                                f"{shown} domain-config (no domain)",
+                                "Add the <domain> it was for, or "
+                                "delete the dead config."))
+                    for domain in plain_domains:
+                        bad = ("*" in domain or "://" in domain
+                               or "/" in domain or ":" in domain)
+                        if not bad:
+                            continue
+                        key = ("AH075", name, domain)
+                        if key in reported:
+                            continue
+                        reported.add(key)
+                        findings.append(Finding(
+                            "AH075",
+                            "medium" if relaxes else "low",
+                            "Domain entry that can't match as "
+                            "written",
+                            f"{shown} lists <domain>"
+                            f"{_safe_name(domain)}</domain>. NSC "
+                            "domains are bare hostnames — wildcards "
+                            "come from includeSubdomains, schemes/"
+                            "ports/paths never match — so this "
+                            "scope is broader or deader than it "
+                            "reads.",
+                            f"{shown} domain={_safe_name(domain)}",
+                            "Write the bare hostname and use "
+                            "includeSubdomains=\"true\" if "
+                            "subdomains are meant."))
+                for child in node.children:
+                    if child.name == "pin-set":
+                        if node.name != "domain-config":
+                            key = ("AH075", name, scope, "pin-place")
+                            if key not in reported:
+                                reported.add(key)
+                                findings.append(Finding(
+                                    "AH075", "medium",
+                                    "Pin-set where Android ignores it",
+                                    f"{shown} puts <pin-set> in "
+                                    f"{scope}. Pin-sets only live "
+                                    "in <domain-config>; in "
+                                    "base-config the pins are "
+                                    "ignored and nothing is pinned, "
+                                    "however good it looks in "
+                                    "review.",
+                                    f"{shown} {scope} pin-set",
+                                    "Move the pin-set into a "
+                                    "<domain-config> for the "
+                                    "pinned host."))
+                        findings.extend(_pin_set_findings(
+                            shown, scope, child, reported, meta,
+                            today))
+            elif not in_debug and node.name in ("pin-set",
+                                                "trust-anchors") \
+                    and parent not in ("base-config",
+                                       "domain-config",
+                                       "debug-overrides"):
+                # stray placement directly under the root etc.
+                key = ("AH075", name, node.name, parent)
+                if key not in reported:
+                    reported.add(key)
+                    findings.append(Finding(
+                        "AH075", "medium",
+                        f"<{node.name}> where Android ignores it",
+                        f"{shown} puts <{node.name}> under "
+                        f"<{parent or 'network-security-config'}>, "
+                        "outside any base/domain-config. It applies "
+                        "to nothing.",
+                        f"{shown} {parent}/{node.name}",
+                        "Move it inside the base-config or "
+                        "domain-config it was meant for."))
+                if node.name == "pin-set":
+                    findings.extend(_pin_set_findings(
+                        shown, f"{parent}/pin-set", node, reported,
+                        meta, today))
+            stack.extend((child, in_debug, node.name)
+                         for child in reversed(node.children))
+        for severity, scopes in cleartext_hits.items():
+            key = ("AH070", name, severity)
+            if key in reported:
+                continue
+            reported.add(key)
+            shown_scopes = "; ".join(scopes[:10])
+            findings.append(Finding(
+                "AH070", severity,
+                "Network config permits cleartext"
+                + (" to loopback only" if severity == "low"
+                   and "high" not in cleartext_hits else ""),
+                f"{shown} sets cleartextTrafficPermitted=true "
+                f"({shown_scopes}).",
+                f"{shown} {shown_scopes}",
+                "Remove the cleartext exception or scope it "
+                "tightly."))
+        if user_ca_scopes and ("AH071", name) not in reported:
+            reported.add(("AH071", name))
+            shown_scopes = "; ".join(user_ca_scopes[:10])
+            findings.append(Finding(
+                "AH071", "medium",
+                "Network config trusts user CAs",
+                f"{shown} trusts user-installed certificates "
+                f"outside <debug-overrides> ({shown_scopes}), "
+                "which makes TLS interception trivial on a test "
+                "device — and possible for malware with CA "
+                "install access.",
+                f"{shown} {shown_scopes} certificates src=user",
+                "Trust system CAs only in release builds; keep "
+                "user CAs inside <debug-overrides>."))
+    meta["pin_sets"] = meta["pin_sets"][:50]
+    meta["cleartext_scopes"] = meta["cleartext_scopes"][:20]
+    return findings, meta
+
+
+# ---- backup / data-extraction rules (AH076-AH079) --------------------
+# include/exclude domains Android defines. device_* are the
+# device-protected-storage twins that show up in extraction rules.
+_BACKUP_DOMAINS = {
+    "root", "file", "database", "sharedpref", "external",
+    "device_root", "device_file", "device_database",
+    "device_sharedpref",
+}
+_BACKUP_SENSITIVE_WORDS = {
+    "token", "auth", "credential", "credentials", "password",
+    "passwd", "secret", "secrets", "session", "cookie", "cookies",
+    "keystore", "account", "accounts", "wallet", "otp", "login",
+    "refresh", "private", "key", "keys",
+}
+
+
+def _backup_include_risk(domain: str, path: str) -> str | None:
+    """'sensitive' (named credential-ish thing), 'broad' (whole
+    domain), or None. A notes.txt include is the feature working;
+    database/. and sharedpref/auth.xml are the finding."""
+    norm = path.strip().lower().lstrip("./")
+    if domain not in _BACKUP_DOMAINS:
+        return None
+    if norm in ("", ".", "/"):
+        return "broad"
+    segments = [s for s in re.split(r"[^a-z0-9]+", norm) if s]
+    if (any(s in _BACKUP_SENSITIVE_WORDS for s in segments)
+            or "shared_prefs" in norm
+            or norm.endswith((".db", ".sqlite", ".sqlite3", ".key",
+                              ".p12", ".pfx", ".keystore"))):
+        return "sensitive"
+    return None
+
+
+def _backup_rule_findings(archive, infos, manifest,
+                          extra_refs=(), extra_active=False):
+    """AH076/AH078/AH079 over the referenced backup-rule files.
+    AH077 (era coverage) and the manifest-attribute half of AH078
+    live in checks.py so bare manifests get them too. Returns
+    (findings, metadata)."""
+    refs = list(manifest.backup_rule_refs)
+    for pair in extra_refs:
+        if pair not in refs:
+            refs.append(pair)
+    # allowBackup=false everywhere: rules are inert, don't grade
+    # a file that can't run (and don't AH080 a missing one either)
+    active = as_bool(manifest.application.get("allowBackup")) \
+        is not False or extra_active
+    meta = {"referenced": bool(refs), "active": active,
+            "files": [], "checked": False, "sections": {},
+            "sensitive_includes": []}
+    if not refs or not active:
+        return [], meta
+    roots, findings, load_meta = _referenced_xml(
+        archive, infos, [ref for _kind, ref in refs],
+        ("full-backup-content", "data-extraction-rules"),
+        label="backup rules",
+        likely_words=("backup", "extraction", "data"))
+    meta["files"] = load_meta["files"]
+    meta["checked"] = load_meta["checked"]
+    reported: set[tuple] = set()
+    # cloud leaves the device for Google's servers, device-transfer
+    # goes phone-to-phone, legacy is the pre-12 mix of both
+    severity = {("cloud-backup", "sensitive"): "high",
+                ("cloud-backup", "broad"): "medium",
+                ("device-transfer", "sensitive"): "medium",
+                ("device-transfer", "broad"): "low",
+                ("full-backup-content", "sensitive"): "medium",
+                ("full-backup-content", "broad"): "low"}
+
+    for name, root in roots:
+        shown = _safe_name(name)
+        if root.name == "data-extraction-rules":
+            sections = [c for c in root.children
+                        if c.name in ("cloud-backup",
+                                      "device-transfer",
+                                      "full-backup-content")]
+            present = {c.name for c in sections}
+            missing = [s for s in ("cloud-backup", "device-transfer")
+                       if s not in present]
+            if missing:
+                key = ("AH079", name, tuple(missing))
+                if key not in reported:
+                    reported.add(key)
+                    findings.append(Finding(
+                        "AH079", "medium",
+                        "Data-extraction rules leave a channel on "
+                        "defaults",
+                        f"{shown} declares "
+                        f"{', '.join(sorted(present)) or 'no sections'}"
+                        f" but no <{'>, <'.join(missing)}>. The "
+                        "exclusions written for one channel don't "
+                        "carry to the other; the missing channel "
+                        "follows platform defaults, which back up "
+                        "most app data.",
+                        f"{shown} missing "
+                        + ", ".join(missing),
+                        "Write both <cloud-backup> and "
+                        "<device-transfer> sections explicitly, "
+                        "even if one just excludes everything."))
+        else:
+            sections = [root]
+        for section in sections:
+            label = section.name
+            includes = [c for c in section.children
+                        if c.name == "include"]
+            excludes = [c for c in section.children
+                        if c.name == "exclude"]
+            counts = meta["sections"].setdefault(
+                label, {"includes": 0, "excludes": 0})
+            counts["includes"] += len(includes)
+            counts["excludes"] += len(excludes)
+            if label == "cloud-backup" and as_bool(section.attrs.get(
+                    "disableIfNoEncryptionCapabilities")) is False:
+                key = ("AH078", name, "encryption")
+                if key not in reported:
+                    reported.add(key)
+                    findings.append(Finding(
+                        "AH078", "low",
+                        "Cloud backup without encryption capability "
+                        "check",
+                        f"{shown} sets "
+                        "disableIfNoEncryptionCapabilities=false on "
+                        "<cloud-backup>, so cloud backup proceeds "
+                        "even when the device can't do end-to-end "
+                        "encrypted backup.",
+                        f"{shown} cloud-backup "
+                        "disableIfNoEncryptionCapabilities=false",
+                        "Set it true if anything sensitive is in "
+                        "the backup set."))
+            for entry in includes + excludes:
+                domain = str(entry.attrs.get("domain") or "").strip()
+                if domain and domain not in _BACKUP_DOMAINS:
+                    key = ("AH079", name, label, domain)
+                    if key not in reported:
+                        reported.add(key)
+                        findings.append(Finding(
+                            "AH079", "low",
+                            "Backup rule with unknown domain",
+                            f"{shown} ({label}) has "
+                            f"<{entry.name} domain="
+                            f"{_safe_name(domain)}>, which is not "
+                            "a domain Android knows (root/file/"
+                            "database/sharedpref/external + "
+                            "device_* twins). That line does "
+                            "nothing — an exclude written this "
+                            "way excludes nothing.",
+                            f"{shown} {label} {entry.name} "
+                            f"domain={_safe_name(domain)}",
+                            "Fix the domain name; check the "
+                            "exclude actually covers the data."))
+            for entry in includes:
+                domain = str(entry.attrs.get("domain") or "").strip()
+                path = str(entry.attrs.get("path") or "")
+                risk = _backup_include_risk(domain, path)
+                if risk is None:
+                    continue
+                # an exclude that covers this include (same domain,
+                # same-or-parent path; root/. covers the lot) means
+                # the author already handled it
+                norm = path.strip().lower().lstrip("./")
+                covered = False
+                for exc in excludes:
+                    exc_domain = str(
+                        exc.attrs.get("domain") or "").strip()
+                    exc_path = str(exc.attrs.get("path") or "") \
+                        .strip().lower().lstrip("./")
+                    if exc_domain == "root" and exc_path in ("", "."):
+                        covered = True
+                    elif exc_domain == domain and (
+                            exc_path in ("", ".")
+                            or norm == exc_path
+                            or norm.startswith(
+                                exc_path.rstrip("/") + "/")):
+                        covered = True
+                if covered:
+                    continue
+                entry_label = (f"{label} include domain={domain} "
+                               f"path={path or '.'}")
+                if entry_label not in meta["sensitive_includes"]:
+                    meta["sensitive_includes"].append(
+                        _safe_name(entry_label))
+                key = ("AH076", name, label, domain, norm)
+                if key in reported:
+                    continue
+                reported.add(key)
+                findings.append(Finding(
+                    "AH076", severity[(label, risk)],
+                    "Backup rules include "
+                    + ("sensitive data" if risk == "sensitive"
+                       else f"the whole {domain} domain")
+                    + f" ({label})",
+                    f"{shown} {entry_label}: "
+                    + ("that path names credential/session-shaped "
+                       "data, and " if risk == "sensitive" else
+                       "everything in that domain goes, "
+                       "credential stores included, and ")
+                    + ("cloud backup copies it off-device."
+                       if label == "cloud-backup" else
+                       "device transfer copies it to the next "
+                       "phone." if label == "device-transfer" else
+                       "backup copies it off the app sandbox.")
+                    + (f" {len(excludes)} exclude(s) in the "
+                       "section don't cover it."
+                       if excludes else
+                       " The section has no excludes at all."),
+                    f"{shown} {entry_label}",
+                    "Exclude token/credential stores (or keep "
+                    "them in noBackupFilesDir / encrypted "
+                    "storage) and re-check both channels."))
+    meta["sensitive_includes"] = meta["sensitive_includes"][:20]
+    return findings, meta
 
 
 # ---- secrets / cleartext hosts -------------------------------------------

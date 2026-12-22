@@ -300,6 +300,69 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
                 f"application/@allowBackup={app.get('allowBackup', '(unset)')}",
                 "Set android:allowBackup=false, or define strict backup rules.",
             ))
+    # ---- backup rule coverage (AH077/AH078) ----------------------------
+    # fullBackupContent is the pre-Android-12 language,
+    # dataExtractionRules the 12+ one (cloud-backup + device-transfer
+    # sections). Declaring only one leaves the other era on platform
+    # defaults, which is exactly how an exclusion someone wrote for
+    # cloud backup quietly doesn't apply on the devices they tested.
+    if as_bool(app.get("allowBackup")) is not False:
+        fbc = app.get("fullBackupContent")
+        der = app.get("dataExtractionRules")
+        fbc_declared = fbc is not None and as_bool(fbc) is not False
+        der_declared = der is not None and as_bool(der) is not False
+        if fbc_declared and not der_declared \
+                and (m.target_sdk or 0) >= 31:
+            findings.append(_f(
+                "AH077", "medium",
+                "Backup rules don't cover Android 12+ extraction",
+                "fullBackupContent is declared but dataExtractionRules "
+                "is not, and targetSdk >= 31: cloud backup and device "
+                "transfer on Android 12+ follow data-extraction rules, "
+                "so the exclusions in the old file don't describe what "
+                "actually leaves the device there.",
+                f"application/@fullBackupContent={fbc}, "
+                "no @dataExtractionRules",
+                "Add android:dataExtractionRules with explicit "
+                "<cloud-backup> and <device-transfer> sections.",
+            ))
+        oldest = m.min_sdk if m.min_sdk is not None else m.target_sdk
+        if der_declared and not fbc_declared \
+                and oldest is not None and oldest < 31:
+            findings.append(_f(
+                "AH077", "low",
+                "Backup rules don't cover pre-Android-12 devices",
+                "dataExtractionRules is declared but fullBackupContent "
+                "is not, and the app still installs below API 31: "
+                "those devices ignore data-extraction rules and fall "
+                "back to allowBackup defaults / fullBackupContent.",
+                f"application/@dataExtractionRules={der}, "
+                f"minSdk={oldest}, no @fullBackupContent",
+                "Add android:fullBackupContent mirroring the "
+                "exclusions, or raise minSdk to 31.",
+            ))
+        if as_bool(fbc) is True:
+            findings.append(_f(
+                "AH078", "medium",
+                "fullBackupContent=true backs up everything",
+                "android:fullBackupContent=true is not a rules file, "
+                "it is the explicit 'back up all of it' switch: "
+                "databases, shared prefs, files, the lot.",
+                "application/@fullBackupContent=true",
+                "Point fullBackupContent at a rules file that "
+                "excludes credential stores, or set it false.",
+            ))
+        if as_bool(app.get("restoreAnyVersion")):
+            findings.append(_f(
+                "AH078", "low", "restoreAnyVersion is on",
+                "android:restoreAnyVersion=true lets a backup made by "
+                "a newer app version restore into an older one, so "
+                "downgrading doesn't shake off planted/restored state "
+                "the old version never wrote.",
+                "application/@restoreAnyVersion=true",
+                "Drop restoreAnyVersion unless downgrade-restore is "
+                "a real supported path.",
+            ))
     cleartext = as_bool(app.get("usesCleartextTraffic"))
     if cleartext and app.get("networkSecurityConfig"):
         # With an NSC present the NSC wins over this attribute

@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-61 条规则。id 从 AH001 到 AH118。每条 finding 有严重程度、
+69 条规则。id 从 AH001 到 AH118。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -103,8 +103,32 @@ pip install .
 - 权限：装包、悬浮窗、无障碍/设备管理员/通知监听服务、
   危险权限堆积、READ_SMS + INTERNET 这种组合
 - protectionLevel=normal 的自定义权限在守你的东西
-- 网络配置：允许明文、信任用户 CA。只看 manifest 真引用
-  的那个配置，res/xml 里没用的示例文件不算生效，不报
+- 网络配置 AH070-AH075，现在深查：按 scope 报明文（证据里写
+  域名，只放 loopback 是 low）、信任用户 CA、pin-set 过期 /
+  30 天内到期 / expiration 读不懂（pin 过期 app 不会坏，
+  pinning 静默停掉，这个坑最阴）、pin-set 坏了或空的、只有一个
+  pin 没备份、overridePins=true 的 trust anchor 绕过 pinning
+  （user CA 那种是 high）、打包的 @raw CA 报 low 点名、pin-set
+  放 base-config 或 trust-anchors 放 config 外面 android 根本
+  不看、domain-config 没 domain、通配符/带 scheme 的 domain
+  条目按写法匹配不上。debug-overrides 不报，那是开发配置。
+  只看 manifest 真引用的那个，res/xml 里没用的示例不生效
+  不报。json 元数据 network_security 列 scope、pin-set、过期
+- backup 规则 AH076-AH079，现在真打开文件了（以前只有 AH003
+  说声明了个文件）：解析 fullBackupContent +
+  dataExtractionRules，cloud-backup / device-transfer / 旧版
+  分开评级（cloud 包含敏感数据是 high，auth.db、token.xml、
+  整个 sharedpref 域这种），能覆盖的 exclude 会压掉，只
+  exclude 一个文件盖不住整个域，notes.txt 这种无聊 include
+  不报。DER 缺 cloud 或 device-transfer section 是 AH079，
+  缺的那个渠道走平台默认。include/exclude 写了不存在的
+  domain 是 AH079 low，那行啥也不干。AH077 时代缺口：只有
+  fullBackupContent + targetSdk 31+（12+ 的 extraction 不看
+  旧文件），或只有 dataExtractionRules + minSdk 低于 31。
+  AH078 fullBackupContent=true 全备份、restoreAnyVersion、
+  cloud backup 关掉加密能力检查。allowBackup=false 时规则
+  不生效，不评。引用的规则文件找不到是 AH080，不沉默。
+  json 元数据 backup_rules 列 section + 敏感 include
 - 签名：debug 证书、只有 v1、没有签名材料
 - dex/assets/manifest meta-data 里的密钥：AWS、Google/Firebase、
   Slack、GitHub（包括 fine-grained PAT）、私钥块、Stripe
@@ -273,6 +297,10 @@ for finding in result.findings:
 - 深链：autoVerify 按声明算。离线工具没法去抓
   assetlinks.json 验它是不是真验得过。声明已验证和
   真验证了是两回事
+- nsc/backup：pin 只查形状 + 过期，不知道跟服务器真 key
+  对不对得上（离线，没网络）。backup 敏感路径是按名字猜，
+  叫 cache.db 的数据库照样报，叫 data.bin 的凭据文件会漏。
+  写在代码里的规则（BackupAgent）不读
 - ipa：主 app + .appex + Watch app 的 plist 都查。
   framework 在 json 元数据里列了但不逐个扫（它的
   Info.plist 里 ATS 也不生效，主 app 的规则说了算）。
@@ -294,8 +322,8 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-312 个测试。它们自己搭二进制 AXML、真 dex fixture、假
-ipa（plist + mach-o 头，.appex 也算）和合成 ELF .so
+339 个测试。它们自己搭二进制 AXML（nsc/backup 配置也算）、
+真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
 不需要样本二进制。
 

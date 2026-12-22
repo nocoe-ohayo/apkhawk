@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-61 rules. ids AH001 to AH118. every finding got severity, evidence,
+69 rules. ids AH001 to AH118. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -124,9 +124,36 @@ inside) also sniffed.
   admin/notification listener services, dangerous permission
   pile-up, combos like READ_SMS + INTERNET
 - custom permission with protectionLevel=normal guarding your stuff
-- network config: cleartext permitted, trusting user CA. only the
-  config manifest actually reference, unused sample file in res/xml
-  is not active, not flagged
+- network config AH070-AH075, deep now: cleartext per scope (domains
+  named in evidence, loopback-only is low), trusting user CA,
+  pin-set expired / expiring in 30 days / unreadable expiration
+  (expired pins don't break app, pinning just silently stop, that
+  the trap), broken or empty pin-set, single pin no backup,
+  overridePins=true trust anchor bypass pinning (user CA one is
+  high), bundled @raw CA named low, pin-set in base-config or
+  trust-anchors outside any config where android ignore it,
+  domain-config with no domain, wildcard/scheme domain entry that
+  can't match as written. debug-overrides not flagged, that dev
+  setup. only config manifest actually reference, unused sample
+  file in res/xml is not active, not flagged. json metadata
+  network_security list scopes, pin-sets, expiry
+- backup rules AH076-AH079, file actually opened now (before only
+  AH003 note a file declared): fullBackupContent +
+  dataExtractionRules parse, cloud-backup vs device-transfer vs
+  legacy section graded separate (cloud sensitive include high,
+  auth.db / token.xml / whole sharedpref domain that kind),
+  covering exclude suppress, exclude of one file don't cover whole
+  domain, boring include like notes.txt not flagged. DER missing
+  cloud or device-transfer section is AH079, missing channel stay
+  on platform defaults. unknown include/exclude domain AH079 low,
+  that line do nothing. AH077 era gap: fullBackupContent only +
+  targetSdk 31+ (12+ extraction ignore old file), or
+  dataExtractionRules only + minSdk under 31. AH078
+  fullBackupContent=true back up everything, restoreAnyVersion,
+  cloud backup with encryption-capability check off.
+  allowBackup=false make rules inert, not graded. referenced
+  rules file missing is AH080, not silence. json metadata
+  backup_rules list sections + sensitive includes
 - signing: debug cert, v1-only, no signing material
 - secrets in dex/assets/manifest meta-data: AWS, Google/Firebase,
   Slack, GitHub incl fine-grained PAT, private key block, Stripe
@@ -298,6 +325,10 @@ for finding in result.findings:
 - deep link: autoVerify taken at face value. offline tool can't
   fetch assetlinks.json and check it actually verify. declared
   verified and really verified are different things
+- nsc/backup: pin check is shape + expiry, don't know pin match
+  real server key (offline, no network). backup sensitive path is
+  name heuristic, database called cache.db still flag, credential
+  file called data.bin slip. rules in code (BackupAgent) not read
 - ipa: main app + .appex + Watch app plists checked. frameworks
   listed in json metadata but not scanned one by one (their
   Info.plist ATS don't even apply, host app rules win).
@@ -320,8 +351,8 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-312 tests. they build own binary AXML, real dex fixture, fake
-ipa (plist + mach-o header, .appex included) and synthetic ELF
+339 tests. they build own binary AXML (nsc/backup config
+included), real dex fixture, fake ipa (plist + mach-o header, .appex included) and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.
 

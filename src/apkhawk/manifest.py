@@ -78,6 +78,14 @@ def manifest_from_tree(root: ElementNode) -> Manifest:
         nsc = app.attrs.get("networkSecurityConfig")
         if nsc and str(nsc) not in m.network_security_configs:
             m.network_security_configs.append(str(nsc))
+        for kind in ("fullBackupContent", "dataExtractionRules"):
+            ref = app.attrs.get(kind)
+            # true/false are not files; the scanner only chases
+            # @xml/... and binary resource ids.
+            if ref is not None and as_bool(ref) is None:
+                pair = (kind, str(ref))
+                if pair not in m.backup_rule_refs:
+                    m.backup_rule_refs.append(pair)
         for key, value in app.attrs.items():
             if key not in m.application:
                 m.application[key] = value
@@ -88,6 +96,12 @@ def manifest_from_tree(root: ElementNode) -> Manifest:
                 m.application[key] = True
             elif key == "networkSecurityConfig" \
                     and not m.application.get(key):
+                m.application[key] = value
+            elif key in ("fullBackupContent", "dataExtractionRules") \
+                    and as_bool(m.application.get(key)) is False \
+                    and as_bool(value) is not False:
+                # one copy says back up nothing, another ships rules:
+                # the permissive copy is the one that matters
                 m.application[key] = value
             elif key == "permission" and not str(value):
                 # Weakest guard wins across copies.
