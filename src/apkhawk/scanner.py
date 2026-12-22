@@ -2046,6 +2046,136 @@ def _plist_findings(plist: dict, where: str) -> list[Finding]:
                 f"{shown} ({len(schemes)} total)",
                 "Query only schemes of apps you actually "
                 "integrate with."))
+
+    # AH196: claiming a system URL scheme. AH106 grades custom
+    # schemes low (anyone can claim them); claiming http/https/
+    # tel/sms/mailto & friends is the inverse -- this app wants
+    # to intercept links the system apps own. iOS mostly won't
+    # hand those over, but the declaration is intent, and on
+    # jailbroken/sideloaded setups it can win.
+    _SYSTEM_SCHEMES = {"http", "https", "tel", "telprompt",
+                       "sms", "mailto", "facetime",
+                       "facetime-audio", "maps", "itms-apps",
+                       "app-settings"}
+    claimed = sorted({x.lower() for x in schemes}
+                     & _SYSTEM_SCHEMES)
+    if claimed:
+        shown = ", ".join(f"{c}://" for c in claimed[:6])
+        findings.append(Finding(
+            "AH196", "medium",
+            f"Claims system URL scheme(s): {shown}",
+            "CFBundleURLTypes claims " + shown + ": scheme(s) "
+            "the system apps own. A custom scheme (AH106) is "
+            "yours to lose; claiming tel/https/mailto is "
+            "asking to intercept other apps' links and calls.",
+            f"{where} CFBundleURLTypes: {shown}",
+            "Drop system schemes; claim only your own custom "
+            "scheme, or use universal links."))
+    # AH197: Bonjour LAN discovery breadth. Declaring your own
+    # service type is the normal iOS 14 shape and stays quiet.
+    # Browsing generic infrastructure types (http/ssh/smb/
+    # airplay/printer...) or a long list is local-network
+    # enumeration: mapping what's on the user's Wi-Fi.
+    bonjour = plist.get("NSBonjourServices")
+    if isinstance(bonjour, list):
+        services = [str(x).strip().lower() for x in bonjour
+                    if isinstance(x, str) and x.strip()]
+        _INFRA = {"_http._tcp", "_https._tcp", "_ssh._tcp",
+                  "_smb._tcp", "_afpovertcp._tcp",
+                  "_airplay._tcp", "_raop._tcp",
+                  "_printer._tcp", "_ipp._tcp",
+                  "_ftp._tcp", "_telnet._tcp",
+                  "_workstation._tcp", "_device-info._tcp"}
+        infra = sorted(set(services) & _INFRA)
+        if infra or len(services) >= 8:
+            shown = ", ".join(
+                _safe_name(x) for x in (infra or services[:8]))
+            findings.append(Finding(
+                "AH197", "low",
+                "Broad Bonjour local-network discovery: "
+                + shown,
+                f"NSBonjourServices declares {len(services)} "
+                "service type(s)"
+                + (f", including generic infrastructure "
+                   f"types ({shown})" if infra else "")
+                + ". Browsing those enumerates devices and "
+                "services on the user's local network. Your "
+                "own service type is integration; mapping the "
+                "LAN belongs in the privacy label.",
+                f"{where} NSBonjourServices={shown} "
+                f"({len(services)} total)",
+                "Declare only the service types of devices "
+                "you actually integrate with."))
+    # AH198: simulator build metadata in the bundle. AH181
+    # grades the Mach-O platform; DTPlatformName/DTSDKName/
+    # CFBundleSupportedPlatforms are the plist half of the
+    # same story -- a simulator build that escaped into an
+    # .ipa. iphoneos/macosx (Catalyst) stay quiet.
+    sim_bits = []
+    for key in ("DTPlatformName", "DTSDKName"):
+        value = plist.get(key)
+        if isinstance(value, str) and \
+                "iphonesimulator" in value.strip().lower():
+            sim_bits.append(f"{key}={_safe_name(value.strip())}")
+    supported = plist.get("CFBundleSupportedPlatforms")
+    if isinstance(supported, list) and any(
+            isinstance(x, str)
+            and x.strip().lower() == "iphonesimulator"
+            for x in supported):
+        sim_bits.append(
+            "CFBundleSupportedPlatforms contains "
+            "iPhoneSimulator")
+    if sim_bits:
+        findings.append(Finding(
+            "AH198", "medium",
+            "Simulator build metadata in bundle",
+            "Info.plist says this was built for the simulator ("
+            + "; ".join(sim_bits)
+            + "). Simulator slices don't run on devices and "
+            "usually mean a dev build escaped; whatever else "
+            "is in this bundle wasn't built for distribution.",
+            f"{where} " + "; ".join(sim_bits),
+            "Ship a device (iphoneos) build; keep simulator "
+            "products out of release bundles."))
+    # AH199: network-extension provider declared in the
+    # extension plist. AH162/AH183 grade the entitlement when
+    # a profile/embedded copy is readable; the extension
+    # point identifier is in every build, App Store included.
+    # packet-tunnel/app-proxy/dns-proxy/filter see or reroute
+    # traffic. Share/widget/today points stay quiet.
+    extension = plist.get("NSExtension")
+    if isinstance(extension, dict):
+        point = extension.get("NSExtensionPointIdentifier")
+        _NET_POINTS = {
+            "com.apple.networkextension.packet-tunnel":
+                "packet tunnel (VPN: all IP traffic)",
+            "com.apple.networkextension.app-proxy":
+                "app proxy (TCP/UDP flows)",
+            "com.apple.networkextension.dns-proxy":
+                "DNS proxy (every lookup)",
+            "com.apple.networkextension.filter-data":
+                "content filter (allow/deny other apps' "
+                "connections)",
+            "com.apple.networkextension.filter-control":
+                "content filter control",
+        }
+        if isinstance(point, str) and point.strip() in _NET_POINTS:
+            label = _NET_POINTS[point.strip()]
+            findings.append(Finding(
+                "AH199", "medium",
+                f"Network extension provider: {label}",
+                f"NSExtensionPointIdentifier={point.strip()} "
+                f"is a {label} provider. That is traffic-"
+                "interception capability shipping in the "
+                "bundle, entitlement or no entitlement "
+                "visible. VPN/filter apps do this on purpose; "
+                "anything else needs a story.",
+                f"{where} NSExtensionPointIdentifier="
+                f"{point.strip()}",
+                "Keep network extensions only for a VPN/"
+                "filter feature the user turned on, and say "
+                "where traffic goes."))
+
     minimum = plist.get("MinimumOSVersion")
     if isinstance(minimum, str):
         match = re.match(r"(\d+)", minimum.strip())

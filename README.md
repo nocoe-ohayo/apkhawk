@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-157 rules. ids AH001 to AH195. every finding got severity, evidence,
+161 rules. ids AH001 to AH199. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -473,6 +473,17 @@ which extension. broken extension plist is AH080, not dead scan:
   get-task-allow high, powerful entitlement / aps development
   medium, clean quiet. profile copy stop double-count when
   embedded one read. DER entitlements slot recorded not parsed
+- scheme / lan / simulator / tunnel AH196-AH199: claiming
+  system scheme https/tel/mailto AH196 medium, custom scheme
+  is AH106, this one intercept other app link. broad
+  Bonjour AH197 low, browse _ssh/_smb/_http infra type or
+  8+ service, map user wifi. own service type quiet.
+  simulator metadata AH198 medium DTPlatformName /
+  supported platforms say iphonesimulator, dev build escape,
+  iphoneos/macosx quiet. network extension point AH199
+  medium packet-tunnel/app-proxy/dns-proxy/filter in appex
+  plist, traffic interception capability, entitlement
+  visible or not. share extension quiet
 - plus same secret grep + http endpoint + --endpoints pass over
   every bundle file. GoogleService-Info.plist key downgraded low,
   same as google-services.json, it ship by design

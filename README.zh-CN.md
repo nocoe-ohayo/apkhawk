@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-157 条规则。id 从 AH001 到 AH195。每条 finding 有严重程度、
+161 条规则。id 从 AH001 到 AH199。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -426,6 +426,17 @@ finding 标题会写是哪个 extension。extension 的 plist
   entitlement / aps development medium，干净没事。读到
   内嵌版后 profile 那份不再重复计数。DER entitlements
   slot 只记录不解析
+- scheme / 局域网 / 模拟器 / 隧道 AH196-AH199：claim 系统
+  scheme https/tel/mailto AH196 medium，自定义 scheme 是
+  AH106，这个是想截别人链接。宽 Bonjour AH197 low，浏览
+  _ssh/_smb/_http 这种基础设施类型或 8+ 个 service，
+  摸用户 wifi 里有啥。自己 service 类型没事。模拟器
+  元数据 AH198 medium，DTPlatformName / supported
+  platforms 写 iphonesimulator，dev 包跑出来了，
+  iphoneos/macosx 没事。network extension point AH199
+  medium，appex plist 里 packet-tunnel/app-proxy/
+  dns-proxy/filter，流量拦截能力，entitlement 看不看得
+  见都算。share extension 没事
 - 外加对每个 bundle 文件同样的密钥 grep + http endpoint +
   --endpoints。GoogleService-Info.plist 的 key 降到 low，
   跟 google-services.json 一样，它本来就该发
