@@ -139,6 +139,10 @@ def build_frida_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-severity", type=str.lower,
                         choices=SEVERITIES, default="info",
                         help="ignore findings below this severity")
+    parser.add_argument("--stack", action="store_true",
+                        help="log a Java call stack on every hook "
+                             "hit (noisy, but says which call "
+                             "site it was)")
     parser.add_argument("--full-args", action="store_true",
                         help="log full argument/return strings instead "
                              "of length+head summaries (your own app, "
@@ -161,6 +165,10 @@ def build_logcat_parser() -> argparse.ArgumentParser:
     parser.add_argument("-f", "--format", type=str.lower,
                         choices=("text", "json"), default="text",
                         help="report format (default: text)")
+    parser.add_argument("--pid", metavar="PID",
+                        help="only count capture lines from this "
+                             "pid (lines with no pid are filtered "
+                             "out too, and counted as such)")
     parser.add_argument("-o", "--output",
                         help="write the report to this file instead of stdout")
     return parser
@@ -317,7 +325,8 @@ def _frida_main(argv: list[str]) -> int:
         min_severity=args.min_severity)
     script = frida_script(result, include_all=args.all, rules=rules,
                           min_severity=args.min_severity,
-                          full_args=args.full_args)
+                          full_args=args.full_args,
+                          show_stack=args.stack)
     failure = _emit(script, args.output)
     if failure is not None:
         return failure
@@ -337,6 +346,10 @@ def _logcat_main(argv: list[str]) -> int:
                               else [args.capture])
     if _refuse_overwrite(args.output, inputs):
         return 2
+    if args.pid is not None and not args.pid.isdigit():
+        print(f"apkhawk: --pid wants a numeric pid, got "
+              f"{args.pid!r}", file=sys.stderr)
+        return 2
     try:
         result = scan_path(args.target)
         if result.metadata.get("kind") == "ipa":
@@ -344,13 +357,14 @@ def _logcat_main(argv: list[str]) -> int:
                   "that target is an ipa", file=sys.stderr)
             return 2
         if args.capture == "-":
-            report = correlate_logcat(result, sys.stdin)
+            report = correlate_logcat(result, sys.stdin,
+                                      pid=args.pid)
         else:
             # errors="replace": a capture with binary junk in it
             # is still a capture, don't die on one bad byte.
             with open(args.capture, encoding="utf-8",
                       errors="replace") as fh:
-                report = correlate_logcat(result, fh)
+                report = correlate_logcat(result, fh, pid=args.pid)
     except _SCAN_ERRORS as exc:
         print(f"apkhawk: {exc}", file=sys.stderr)
         return 2

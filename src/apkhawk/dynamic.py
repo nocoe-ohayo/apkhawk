@@ -215,6 +215,31 @@ _cat("AH195",
      "android.content.Context.grantUriPermission",
      "android.content.ContextWrapper.grantUriPermission",
      "android.app.Activity.grantUriPermission")
+_cat("AH200", "java.security.SecureRandom.setSeed")
+_cat("AH201",
+     "java.util.zip.ZipInputStream.getNextEntry",
+     "java.util.jar.JarInputStream.getNextEntry",
+     "java.util.jar.JarInputStream.getNextJarEntry",
+     "java.util.zip.ZipFile.getInputStream",
+     "java.io.FileOutputStream.<init>",
+     "java.nio.file.Files.copy",
+     "java.nio.file.Files.write",
+     "java.nio.file.Files.newOutputStream")
+_cat("AH202",
+     "android.webkit.WebView.loadUrl",
+     "android.webkit.WebView.loadDataWithBaseURL",
+     "android.content.Intent.getStringExtra",
+     "android.content.Intent.getData",
+     "android.content.Intent.getDataString",
+     "android.app.Activity.getIntent",
+     "androidx.appcompat.app.AppCompatActivity.getIntent",
+     "androidx.activity.ComponentActivity.getIntent")
+_cat("AH203",
+     "android.telephony.TelephonyManager.listen",
+     "android.telephony.TelephonyManager.registerTelephonyCallback",
+     "android.telephony.PhoneStateListener.onCallStateChanged",
+     "android.media.MediaRecorder.start",
+     "android.media.AudioRecord.startRecording")
 
 # AH146 evidence names the WindowManager.addView ref and/or the
 # overlay LayoutParams type constant. Only addView is hookable;
@@ -304,7 +329,18 @@ def select_hooks(result: ScanResult, *, include_all: bool = False,
             if rules and rule not in rules:
                 continue
             add(HookTarget(rule, cls, method))
-        return sorted(targets.values(),
+        merged_all: dict[tuple, HookTarget] = {}
+        for target in targets.values():
+            key = (target.cls, target.method,
+                   target.filter_kind, target.filter_value)
+            existing = merged_all.get(key)
+            if existing is None:
+                merged_all[key] = target
+            elif target.rule_id not in existing.rule_id.split("+"):
+                existing.rule_id = "+".join(sorted(
+                    existing.rule_id.split("+")
+                    + [target.rule_id]))
+        return sorted(merged_all.values(),
                       key=lambda t: (t.rule_id, t.cls, t.method)), []
 
     by_rule_api = {(rule, api): (cls, method)
@@ -326,6 +362,15 @@ def select_hooks(result: ScanResult, *, include_all: bool = False,
                 if _ALGO_OK.match(algo):
                     add(HookTarget("AH093", _CRYPTO_LABELS[label],
                                    "getInstance", "contains-ci", algo))
+        elif finding.rule_id == "AH200":
+            # Same shaped-string evidence as AH093, SecureRandom
+            # flavour: hook getInstance, log only SHA1PRNG asks.
+            if 'SecureRandom.getInstance("SHA1PRNG")' in \
+                    finding.evidence:
+                add(HookTarget("AH200",
+                               "java.security.SecureRandom",
+                               "getInstance", "contains-ci",
+                               "SHA1PRNG"))
         elif finding.rule_id == "AH133":
             for uri in _CONTENT_EVIDENCE.findall(finding.evidence):
                 for verb in _RESOLVER_VERBS:
@@ -350,8 +395,19 @@ def select_hooks(result: ScanResult, *, include_all: bool = False,
                   if not t.filter_kind}
     kept = [t for t in targets.values()
             if not t.filter_kind or (t.cls, t.method) not in unfiltered]
-    kept.sort(key=lambda t: (t.rule_id, t.cls, t.method,
-                             t.filter_kind, t.filter_value))
+    merged: dict[tuple, HookTarget] = {}
+    for target in kept:
+        key = (target.cls, target.method,
+               target.filter_kind, target.filter_value)
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = target
+        elif target.rule_id not in existing.rule_id.split("+"):
+            existing.rule_id = "+".join(sorted(
+                existing.rule_id.split("+") + [target.rule_id]))
+    kept = sorted(merged.values(),
+                  key=lambda t: (t.rule_id, t.cls, t.method,
+                                 t.filter_kind, t.filter_value))
     unhooked = [r for r in fired_rules if r not in hooked_rules]
     return kept, unhooked
 
@@ -379,7 +435,7 @@ _JS_BODY = r"""
 // result; nothing here blocks, patches return values, or hides
 // anything. If a hook throws while logging, the call still runs.
 var FULL_ARGS = __FULL_ARGS__;
-var SHOW_STACK = false;  // flip to true if you want call stacks
+var SHOW_STACK = __SHOW_STACK__;
 var TARGETS = __TARGETS__;
 
 function summarize(value) {
@@ -534,7 +590,8 @@ if (typeof Java === 'undefined' || !Java.available) {
 def frida_script(result: ScanResult, *, include_all: bool = False,
                  rules: set[str] | None = None,
                  min_severity: str = "info",
-                 full_args: bool = False) -> str:
+                 full_args: bool = False,
+                 show_stack: bool = False) -> str:
     """Build the Frida JS for one scan result.
 
     Targets come from finding evidence only (see select_hooks).
@@ -581,6 +638,8 @@ def frida_script(result: ScanResult, *, include_all: bool = False,
                   .replace("\u2029", "\\u2029"))
     body = (_JS_BODY
             .replace("__FULL_ARGS__", "true" if full_args else "false")
+            .replace("__SHOW_STACK__",
+                     "true" if show_stack else "false")
             .replace("__TARGETS__", targets_js))
     return "\n".join(lines) + body.lstrip("\n")
 
@@ -719,6 +778,18 @@ _sig("AH194", r"setComponentEnabledSetting|"
               r"setApplicationEnabledSetting|deletePackage",
      "package hide/disable")
 _sig("AH195", r"grantUriPermission", "uri permission grant")
+_sig("AH200", r"SecureRandom.*setSeed|\bsetSeed\b.*[Ss]ecure|"
+              r"SHA1PRNG",
+     "seeded secure random")
+_sig("AH201", r"ZipInputStream|getNextEntry|getNextJarEntry|"
+              r"ZipFile.*getInputStream|zip slip|ZipException",
+     "zip extraction")
+_sig("AH202", r"WebView.*loadUrl|\bloadUrl\b|"
+              r"loadDataWithBaseURL|getStringExtra",
+     "webview load / intent extra")
+_sig("AH203", r"onCallStateChanged|registerTelephonyCallback|"
+              r"TelephonyManager.*\blisten\b|VOICE_CALL",
+     "call-state watching")
 
 # Rules a logcat capture can plausibly confirm or leave
 # unobserved. Everything else (manifest flags, signing, native
@@ -726,7 +797,8 @@ _sig("AH195", r"grantUriPermission", "uri permission grant")
 # a different statement from "static-only".
 LOGCAT_RULES = {rule for rule, _pat, _label in _LOGCAT_SIGNALS}
 
-_FRIDA_LINE = re.compile(r"\[apkhawk\]\s+(AH\d{3})\b")
+_FRIDA_LINE = re.compile(
+    r"\[apkhawk\]\s+((?:AH\d{3})(?:\+AH\d{3})*)\b")
 
 # threadtime: 12-23 04:00:00.123  1234  5678 D Tag: message
 # (year-prefixed variant too: 2026-12-23 04:00:00.123 ...)
@@ -796,14 +868,24 @@ def parse_logcat_line(number: int, raw: str) -> LogLine:
     return LogLine(number, message=line)
 
 
-def correlate_logcat(result: ScanResult, lines) -> dict:
+def correlate_logcat(result: ScanResult, lines,
+                     pid: str | int | None = None) -> dict:
     """Map a logcat capture back to this scan's findings.
 
     ``lines`` is any iterable of strings (file object works).
     Returns a plain dict, json-ready. Counts every matching line,
-    keeps a few redacted examples per rule."""
+    keeps a few redacted examples per rule, plus first/last line
+    and the pids a signal was seen from.
+
+    ``pid`` filters to one process: lines from other pids, and
+    lines with no pid at all (print format, pasted frida output),
+    are counted as filtered out instead of silently joining the
+    evidence. That's the difference between "this app did it"
+    and "somebody on this phone did it" for a mixed capture."""
     signals: dict[str, dict] = {}
-    total = parsed = 0
+    signal_pids: dict[str, set[str]] = {}
+    pid_filter = str(pid) if pid not in (None, "") else None
+    total = parsed = pid_matched = filtered_out = 0
     truncated = False
     for raw in lines:
         total += 1
@@ -813,20 +895,32 @@ def correlate_logcat(result: ScanResult, lines) -> dict:
         entry = parse_logcat_line(total, raw)
         if entry.parsed:
             parsed += 1
+        if pid_filter is not None:
+            if entry.pid == pid_filter:
+                pid_matched += 1
+            else:
+                filtered_out += 1
+                continue
         text = entry.message
         if not text.strip():
             continue
         matched: dict[str, str] = {}
         frida = _FRIDA_LINE.search(text)
         if frida:
-            matched[frida.group(1)] = "frida hook fired"
+            for rule in frida.group(1).split("+"):
+                matched[rule] = "frida hook fired"
         for rule, pattern, label in _LOGCAT_SIGNALS:
             if rule not in matched and pattern.search(text):
                 matched[rule] = label
         for rule, label in matched.items():
             bucket = signals.setdefault(
-                rule, {"count": 0, "labels": [], "examples": []})
+                rule, {"count": 0, "labels": [], "examples": [],
+                       "first_line": entry.number,
+                       "last_line": entry.number, "pids": []})
             bucket["count"] += 1
+            bucket["last_line"] = entry.number
+            if entry.pid:
+                signal_pids.setdefault(rule, set()).add(entry.pid)
             if label not in bucket["labels"]:
                 bucket["labels"].append(label)
             if len(bucket["examples"]) < _MAX_EXAMPLES:
@@ -850,11 +944,17 @@ def correlate_logcat(result: ScanResult, lines) -> dict:
     not_checkable = [r for r in fired
                      if r not in signals and r not in LOGCAT_RULES]
     runtime_only = sorted(r for r in signals if r not in fired)
+    for rule, bucket in signals.items():
+        bucket["pids"] = sorted(signal_pids.get(rule, ()),
+                                key=lambda v: (len(v), v))[:8]
     return {
         "target": result.target,
         "package": result.manifest.package,
         "lines_total": total if not truncated else _MAX_LOGCAT_LINES,
         "lines_parsed": parsed,
+        "pid_filter": pid_filter,
+        "lines_pid_matched": pid_matched if pid_filter else None,
+        "lines_filtered_out": filtered_out if pid_filter else 0,
         "truncated": truncated,
         "observed": observed,
         "static_only": static_only,
@@ -872,17 +972,33 @@ def logcat_to_text(report: dict) -> str:
         f"({report['lines_parsed']} parsed as logcat"
         + (", truncated at cap" if report["truncated"] else "")
         + ")",
-        "",
     ]
+    if report.get("pid_filter"):
+        lines.append(
+            f"  pid     : {report['pid_filter']} only "
+            f"({report['lines_pid_matched']} lines kept, "
+            f"{report['lines_filtered_out']} filtered out, "
+            "pid-less lines included in filtered)")
+    lines.append("")
 
     def section(title: str, rules: list[str], note: str) -> None:
         lines.append(f"{title} ({len(rules)}) — {note}")
         for rule in rules:
             bucket = report["signals"].get(rule)
             if bucket:
+                span = ""
+                if bucket.get("first_line"):
+                    span = (f"  L{bucket['first_line']}"
+                            if bucket["first_line"]
+                            == bucket.get("last_line") else
+                            f"  L{bucket['first_line']}"
+                            f"-L{bucket['last_line']}")
+                    if bucket.get("pids"):
+                        span += ("  pid "
+                                 + ",".join(bucket["pids"]))
                 lines.append(
                     f"  {rule}  x{bucket['count']}  "
-                    + ", ".join(bucket["labels"]))
+                    + ", ".join(bucket["labels"]) + span)
                 for ex in bucket["examples"]:
                     where = f"L{ex['line']}"
                     if ex["level"]:

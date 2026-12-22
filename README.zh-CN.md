@@ -562,7 +562,11 @@ authority。su 字符串 hook exec 的门，只记 su 形状的
 只记摘要，字符串记长度 + 前 4 个字符，byte[] 只记长度。
 命令和 token 不该进共享日志。自己的 app、真需要整串，
 `--full-args`。`--all` hook 整个目录，吵，你自己选。
-`--rule AH090` 缩小范围。
+`--rule AH090` 缩小范围。`--stack` 每次命中打 java 调用
+栈，吵，但能看出是哪个调用点。AH200-AH203 也进目录了，
+SHA1PRNG 的 hook 跟弱加密一样带过滤。同一个方法被两条
+规则点名（MediaRecorder.start 是 AH153+AH203）只 hook
+一次，标签合并，logcat 能对回两条。不重复打日志。
 
 老实说：脚本是离线生成的，测试里查了语法，没在真机上
 验过。ci 里没手机 lol。hook 没触发证明不了什么，调用
@@ -591,7 +595,9 @@ static-only。
 上面 frida hook 打的行算数最硬，直接对回它的规则。
 报告里的示例行会脱敏，token/password/bearer/jwt 形状
 都剥掉。抓包里混了二进制垃圾也能解析，一个坏字节不
-杀整份报告。
+杀整份报告。抓包混了别的进程、runtime-only 被污染？
+`--pid 4242` 只留那个进程，没 pid 的行也过滤掉并计数，
+不悄悄留下。信号行会写首末行号 + 从哪个 pid 看到的。
 
 拿演示 app 跑完整圈。真输出，刚跑的：
 
@@ -609,7 +615,7 @@ observed (5) — static finding + runtime signal in this capture
   AH004  x1  cleartext blocked by platform
   AH090  x1  command execution
   AH093  x1  frida hook fired
-  AH133  x1  sensitive provider uri
+  AH133  x1  sensitive provider uri  L6  pid 4242
       L6 W/QuickTorch: query content://sms/inbox token=<redacted>
   AH192  x1  su execution
 
@@ -680,7 +686,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-833 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+845 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 resources.arsc 表、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，

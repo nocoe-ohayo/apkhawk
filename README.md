@@ -612,7 +612,12 @@ through, exception rethrow. args summarized by default,
 string length + first 4 chars, byte[] length only. command
 and token don't belong in shared log. your own app and you
 need whole string, `--full-args`. `--all` hook whole catalog,
-noisy, your call. `--rule AH090` narrow it.
+noisy, your call. `--rule AH090` narrow it. `--stack` log
+java call stack per hit, noisy but say which call site.
+AH200-AH203 in catalog too, SHA1PRNG hook filtered like
+weak crypto. same method named by two rules (MediaRecorder
+.start is AH153+AH203) hook once, label merged, logcat map
+it back to both. no double log.
 
 honest bit: script generated offline, syntax checked in tests,
 not verified on real device. no phone in ci lol. hook never
@@ -642,7 +647,10 @@ cleartext-blocked platform message, that kind. line saying
 count double, it map straight back to its rule. example line
 in report redacted, token/password/bearer/jwt shape stripped.
 capture with binary junk in it still parse, bad byte don't
-kill whole report.
+kill whole report. mixed capture, other app lines pollute
+runtime-only? `--pid 4242` keep only that process, pid-less
+lines filtered too and counted, not silently kept. signal
+line say first-last line + pid it seen from.
 
 try the whole loop on the demo app. real output, just ran it:
 
@@ -660,7 +668,7 @@ observed (5) — static finding + runtime signal in this capture
   AH004  x1  cleartext blocked by platform
   AH090  x1  command execution
   AH093  x1  frida hook fired
-  AH133  x1  sensitive provider uri
+  AH133  x1  sensitive provider uri  L6  pid 4242
       L6 W/QuickTorch: query content://sms/inbox token=<redacted>
   AH192  x1  su execution
 
@@ -735,7 +743,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-833 tests. they build own binary AXML (nsc/backup/fileprovider config
+845 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), resources.arsc table, real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.
