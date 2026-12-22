@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-96 条规则。id 从 AH001 到 AH134。每条 finding 有严重程度、
+101 条规则。id 从 AH001 到 AH139。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -241,9 +241,16 @@ pip install .
   （可执行栈不看位数）：PT_GNU_STACK 可执行或者干脆没有
   GNU_STACK、W+X 的 PT_LOAD（这个是 high）、没有
   PT_GNU_RELRO 所以 GOT 一直可写、e_type 不是 ET_DYN 所以
-  这个库没 ASLR。json 元数据 native_hardening 列哪个库
-  触发了什么。canary/FORTIFY/完整还是部分 RELRO 要看
-  动态符号，不装作查了
+  这个库没 ASLR。dynamic section 现在真读了 AH135-AH137：
+  DT_TEXTREL 文本重定位 medium，有 RELRO 段但没 DT_BIND_NOW
+  是 partial RELRO low AH136，.dynsym 完整读完且没导入
+  __stack_chk_fail 是没 canary low AH137。表在 8 MiB 读取
+  前缀之外就是没查到，不下否定结论。json 元数据
+  native_hardening 列哪个库触发了什么
+- 内嵌载荷 AH139：嵌套 .apk / 非 classes 的 .dex / assets
+  里的 jar 是 medium，lib/<abi>/ 外面的 .so 是 low。manifest
+  没声明的代码，dropper/插件形状。正常 classes.dex + lib
+  布局没事。json 元数据 embedded_payloads
 - 旧 minSdk/targetSdk 和它们留着的旧行为
 - 扫描撞到解压预算，那就是 AH080 finding。
   部分扫描永远不装干净
@@ -272,6 +279,9 @@ finding 标题会写是哪个 extension。extension 的 plist
   （精确位置、健康、支付……）linked 或 tracked 是 low。
   没有隐私清单不报，只有部分 app/sdk 必须带，离线判断不了。
   坏了是 AH080。json 元数据 privacy_manifests
+- 后台模式 AH138：UIBackgroundModes location/audio 是
+  medium，voip/bluetooth/processing 是 low，fetch + remote-
+  notification 没事。息屏还在感知，隐私标签里解释清楚
 - 外加对每个 bundle 文件同样的密钥 grep + http endpoint +
   --endpoints。GoogleService-Info.plist 的 key 降到 low，
   跟 google-services.json 一样，它本来就该发
@@ -377,11 +387,12 @@ for finding in result.findings:
 - 签名检查读证书，不验签名。过期证书在 android 上照样能装，
   所以是 medium 不是 critical。真验证用
   `apksigner verify` / `codesign --verify`
-- native 检查只有头。p_align + zip 偏移 + phdr 标志，
-  就这些。不加载 .so，看不见运行时假设 4 KB 页的代码
-  （mmap 长度、mprotect……），canary/FORTIFY/完整还是
-  部分 RELRO 也不查（要动态符号，没读）。嵌套 zip/jar
-  里的 .so 不查。ready=true 是头对齐了，不保证 app
+- native 检查只有头和表。p_align + zip 偏移 + phdr 标志 +
+  PT_DYNAMIC/.dynsym 名字，就这些。不加载 .so，看不见
+  运行时假设 4 KB 页的代码（mmap 长度、mprotect……），
+  FORTIFY 只在元数据计数不打分，小库没 canary 可能正常，
+  finding 里会写。嵌套 zip/jar 里的 .so 不查。ready=true
+  是头对齐了，不保证 app
   真能在 16 KB 设备上跑
 - 深链：autoVerify 按声明算。离线工具没法去抓
   assetlinks.json 验它是不是真验得过。声明已验证和

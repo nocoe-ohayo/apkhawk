@@ -1,8 +1,11 @@
 """ELF header + program header parsing, just enough to answer two
 questions: is this .so aligned for 16 KB pages, and was it linked
 with the basic hardening flags (NX stack, RELRO, position
-independent)? All of that lives in the program headers, so the
-.so body still never gets decompressed for these checks.
+independent)? That lives in the program headers. The dynamic
+section + dynamic symbol table get read too now (AH135-AH137:
+text relocations, full vs partial RELRO, stack canary) — still
+headers/tables only, never code, and only from a bounded prefix
+of the file the scanner streams.
 
 Android 15+ devices can run 16 KB page size, and Play wants apps
 targeting API 35+ to support it. For a 64-bit .so that means every
@@ -24,6 +27,7 @@ from dataclasses import dataclass, field
 
 PAGE_16K = 16384
 PT_LOAD = 1
+PT_DYNAMIC = 2
 PT_GNU_RELRO = 0x6474E552
 PT_GNU_STACK = 0x6474E551
 PF_X, PF_W, PF_R = 1, 2, 4
@@ -68,6 +72,25 @@ class Segment:
     offset: int
     vaddr: int
     align: int
+    filesz: int = 0
+
+
+@dataclass
+class DynamicInfo:
+    """What PT_DYNAMIC + .dynsym said, when they could be read.
+
+    parsed=False means the dynamic segment wasn't in the bytes
+    we were given (truncated prefix, no PT_DYNAMIC, malformed):
+    callers must not claim "no BIND_NOW / no canary" from that.
+    canary=None is the same honesty for the symbol table alone:
+    dynamic tags parsed fine but .dynsym/.dynstr weren't
+    reachable, so absence of __stack_chk_fail proves nothing.
+    """
+    parsed: bool = False
+    bind_now: bool = False
+    textrel: bool = False
+    canary: bool | None = None
+    fortify_imports: int | None = None
 
 
 @dataclass
@@ -78,6 +101,7 @@ class ElfInfo:
     loads: list[LoadSegment] = field(default_factory=list)
     elf_type: int = ET_DYN    # e_type: DYN = shared lib / PIE
     segments: list[Segment] = field(default_factory=list)
+    dynamic: DynamicInfo = field(default_factory=DynamicInfo)
 
     @property
     def gnu_stack_flags(self) -> int | None:
@@ -179,24 +203,171 @@ def read_segments(head: bytes, ehdr: _Ehdr) -> list[Segment]:
         if ehdr.bits == 64:
             p_flags = struct.unpack_from(pre + "I", head, off + 4)[0]
             p_offset, p_vaddr = struct.unpack_from(pre + "QQ", head, off + 8)
+            p_filesz = struct.unpack_from(pre + "Q", head, off + 32)[0]
             p_align = struct.unpack_from(pre + "Q", head, off + 48)[0]
         else:
             p_offset, p_vaddr = struct.unpack_from(pre + "II", head, off + 4)
+            p_filesz = struct.unpack_from(pre + "I", head, off + 16)[0]
             p_flags = struct.unpack_from(pre + "I", head, off + 24)[0]
             p_align = struct.unpack_from(pre + "I", head, off + 28)[0]
         segments.append(Segment(p_type, p_flags, p_offset,
-                                p_vaddr, p_align))
+                                p_vaddr, p_align, p_filesz))
     return segments
 
 
-def elf_info(ehdr: _Ehdr, segments: list[Segment]) -> ElfInfo:
+def elf_info(ehdr: _Ehdr, segments: list[Segment],
+             blob: bytes = b"") -> ElfInfo:
     loads = [LoadSegment(s.offset, s.vaddr, s.align)
              for s in segments if s.type == PT_LOAD]
     return ElfInfo(ehdr.bits, ehdr.endian, ehdr.machine, loads,
-                   elf_type=ehdr.elf_type, segments=segments)
+                   elf_type=ehdr.elf_type, segments=segments,
+                   dynamic=parse_dynamic(blob, ehdr, segments)
+                   if blob else DynamicInfo())
 
 
 def parse_elf(blob: bytes) -> ElfInfo:
     """Whole-file convenience wrapper (tests, small files)."""
     ehdr = read_ehdr(blob, len(blob))
-    return elf_info(ehdr, read_segments(blob, ehdr))
+    return elf_info(ehdr, read_segments(blob, ehdr), blob)
+
+
+# ---- dynamic section + dynsym (AH135-AH137) -------------------------------
+# DT_BIND_NOW / DF_BIND_NOW / DF_1_NOW is the difference between
+# full RELRO (GOT read-only after relocation) and partial (the
+# .got.plt stays writable for lazy binding). DT_TEXTREL means the
+# loader has to patch text pages writable at load time. And
+# __stack_chk_fail in .dynsym is the stack canary's import — its
+# absence in a fully-read symbol table means no canary (or no
+# function the compiler thought needed one; the finding says so).
+_DT_NULL, _DT_HASH, _DT_STRTAB, _DT_SYMTAB = 0, 4, 5, 6
+_DT_STRSZ, _DT_SYMENT, _DT_TEXTREL = 10, 11, 22
+_DT_BIND_NOW, _DT_FLAGS = 24, 30
+_DT_GNU_HASH = 0x6FFFFEF5
+_DT_FLAGS_1 = 0x6FFFFFFB
+_DF_TEXTREL, _DF_BIND_NOW = 0x4, 0x8
+_DF_1_NOW = 0x1
+_MAX_DYNAMIC_ENTRIES = 4096
+_MAX_DYNSYMS = 200_000
+
+
+def _vaddr_to_offset(segments: list[Segment], vaddr: int) -> int | None:
+    for seg in segments:
+        if seg.type == PT_LOAD and seg.filesz \
+                and seg.vaddr <= vaddr < seg.vaddr + seg.filesz:
+            return seg.offset + (vaddr - seg.vaddr)
+    return None
+
+
+def _dynsym_count(blob: bytes, pre: str, bits: int,
+                  tags: dict[int, int],
+                  segments: list[Segment]) -> int | None:
+    """Symbol count from DT_HASH nchain, or by walking DT_GNU_HASH
+    buckets/chains. None when neither is readable — guessing a
+    count from strtab distance is how parsers read past tables."""
+    if _DT_HASH in tags:
+        off = _vaddr_to_offset(segments, tags[_DT_HASH])
+        if off is not None and off + 8 <= len(blob):
+            nchain = struct.unpack_from(pre + "I", blob, off + 4)[0]
+            return nchain if nchain <= _MAX_DYNSYMS else None
+    if _DT_GNU_HASH in tags:
+        off = _vaddr_to_offset(segments, tags[_DT_GNU_HASH])
+        if off is None or off + 16 > len(blob):
+            return None
+        nbuckets, symoffset, bloom_size, _shift = struct.unpack_from(
+            pre + "IIII", blob, off)
+        word = 8 if bits == 64 else 4
+        buckets_off = off + 16 + bloom_size * word
+        chain_off = buckets_off + nbuckets * 4
+        if nbuckets > _MAX_DYNSYMS or chain_off > len(blob):
+            return None
+        highest = 0
+        for i in range(nbuckets):
+            if buckets_off + 4 * i + 4 > len(blob):
+                return None
+            bucket = struct.unpack_from(
+                pre + "I", blob, buckets_off + 4 * i)[0]
+            if bucket < symoffset:
+                continue
+            idx = bucket
+            while True:
+                pos = chain_off + (idx - symoffset) * 4
+                if pos + 4 > len(blob) or idx > _MAX_DYNSYMS:
+                    return None
+                value = struct.unpack_from(pre + "I", blob, pos)[0]
+                idx += 1
+                if value & 1:
+                    break
+            highest = max(highest, idx)
+        return highest or None
+    return None
+
+
+def parse_dynamic(blob: bytes, ehdr: _Ehdr,
+                  segments: list[Segment]) -> DynamicInfo:
+    """Read PT_DYNAMIC (+ .dynsym names) from a file prefix.
+
+    Never raises: anything malformed or past the end of the
+    prefix comes back parsed=False / canary=None, because "could
+    not check" must not read as "not hardened" (same rule as
+    AH115)."""
+    info = DynamicInfo()
+    dynamic = next((s for s in segments if s.type == PT_DYNAMIC),
+                   None)
+    if dynamic is None or not dynamic.filesz:
+        return info
+    pre = "<" if ehdr.endian == "little" else ">"
+    entry = 16 if ehdr.bits == 64 else 8
+    count = dynamic.filesz // entry
+    if count == 0 or count > _MAX_DYNAMIC_ENTRIES:
+        return info
+    if dynamic.offset + count * entry > len(blob):
+        return info  # prefix didn't reach the whole segment
+    tags: dict[int, int] = {}
+    for i in range(count):
+        off = dynamic.offset + i * entry
+        if ehdr.bits == 64:
+            tag, value = struct.unpack_from(pre + "qQ", blob, off)
+        else:
+            tag, value = struct.unpack_from(pre + "iI", blob, off)
+        if tag == _DT_NULL:
+            break
+        tags.setdefault(tag, value)
+    info.parsed = True
+    info.bind_now = (_DT_BIND_NOW in tags
+                     or bool(tags.get(_DT_FLAGS, 0) & _DF_BIND_NOW)
+                     or bool(tags.get(_DT_FLAGS_1, 0) & _DF_1_NOW))
+    info.textrel = (_DT_TEXTREL in tags
+                    or bool(tags.get(_DT_FLAGS, 0) & _DF_TEXTREL))
+
+    # Symbol names, for the canary + FORTIFY imports.
+    if _DT_SYMTAB not in tags or _DT_STRTAB not in tags:
+        return info
+    symtab = _vaddr_to_offset(segments, tags[_DT_SYMTAB])
+    strtab = _vaddr_to_offset(segments, tags[_DT_STRTAB])
+    if symtab is None or strtab is None:
+        return info
+    strsz = tags.get(_DT_STRSZ, 0)
+    syment = tags.get(_DT_SYMENT, 24 if ehdr.bits == 64 else 16)
+    if not strsz or strtab + strsz > len(blob) \
+            or syment < (24 if ehdr.bits == 64 else 16) \
+            or syment > 256:
+        return info
+    total = _dynsym_count(blob, pre, ehdr.bits, tags, segments)
+    if total is None or symtab + total * syment > len(blob):
+        return info
+    names = set()
+    for i in range(total):
+        name_off = struct.unpack_from(
+            pre + "I", blob, symtab + i * syment)[0]
+        if name_off == 0 or name_off >= strsz:
+            continue
+        start = strtab + name_off
+        end = blob.find(b"\x00", start, strtab + strsz)
+        if end == -1 or end - start > 256:
+            continue
+        names.add(blob[start:end].decode("ascii", errors="replace"))
+    info.canary = "__stack_chk_fail" in names
+    info.fortify_imports = sum(
+        1 for n in names if n.startswith("__") and n.endswith("_chk")
+        and n != "__stack_chk_fail")
+    return info

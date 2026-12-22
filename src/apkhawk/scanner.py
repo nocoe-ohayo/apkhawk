@@ -1021,6 +1021,52 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
             dex_api_findings, dex_meta = _dex_api_findings(archive, infos)
             result.findings.extend(dex_api_findings)
             result.metadata["dex_api"] = dex_meta
+        # AH139 embedded payload archives. A second APK/dex/jar
+        # riding in assets (or a .so outside lib/<abi>/) is code
+        # the manifest never declared: droppers extract and load
+        # it after install, plugin frameworks too. Root
+        # classes*.dex and lib/<abi>/*.so are the normal layout
+        # and stay quiet. Presence only — the dex API scan
+        # already reads payload dex files it can parse.
+        payloads: list[str] = []
+        payload_severity = "low"
+        for name in sorted(set(names)):
+            lower = name.lower()
+            base_name = lower.rsplit("/", 1)[-1]
+            kind = None
+            if lower.endswith(".apk"):
+                kind = "apk"
+            elif lower.endswith(".dex") and not re.fullmatch(
+                    r"classes\d*\.dex", base_name):
+                kind = "dex"
+            elif lower.endswith(".jar") and lower.startswith(
+                    ("assets/", "res/raw/")):
+                kind = "jar"
+            elif lower.endswith(".so") and not re.fullmatch(
+                    r"lib/[^/]+/[^/]+\.so", lower):
+                kind = "so"
+            if kind:
+                payloads.append(_safe_name(name))
+                if kind in ("apk", "dex", "jar"):
+                    payload_severity = "medium"
+        result.metadata["embedded_payloads"] = payloads[:50]
+        if payloads:
+            shown = ", ".join(payloads[:10]) + (
+                f" (+{len(payloads) - 10} more)"
+                if len(payloads) > 10 else "")
+            result.findings.append(Finding(
+                "AH139", payload_severity,
+                "Embedded payload archive(s) in APK",
+                f"The APK carries code outside the declared "
+                f"layout: {shown}. A nested APK/dex/jar (or a "
+                ".so outside lib/<abi>/) is extracted and loaded "
+                "at runtime by droppers and plugin frameworks "
+                "alike; store review and signature checks on "
+                "the outer APK say nothing about the inner code.",
+                shown,
+                "Ship code in classes*.dex / lib/<abi>/ where "
+                "it can be reviewed, or verify the payload's "
+                "signature before loading it."))
         # AH056 (http endpoints) runs even with --no-secrets; that flag
         # is about credential-shaped strings, not cleartext hosts.
         # --endpoints shares this same streaming pass (and its
@@ -1073,17 +1119,27 @@ def _read_upto(fh, count: int) -> bytes:
     return bytes(out)
 
 
+# Prefix cap for one .so: phdrs are in the first kilobyte, but
+# PT_DYNAMIC/.dynsym/.dynstr (AH135-AH137) can sit deeper. 8 MiB
+# covers the tables of real-world libs; a lib whose tables live
+# past that comes back dynamic.parsed=False and the negative
+# claims (partial RELRO, no canary) are simply not made.
+_MAX_ELF_PREFIX = 8 * 1024 * 1024
+
+
 def _entry_elf(archive: zipfile.ZipFile,
                info: zipfile.ZipInfo) -> ElfInfo:
-    """ELF header + PT_LOADs for one zip entry, streaming only the
-    header and phdr table (a .so can be 100 MB; its phdrs are in
-    the first kilobyte)."""
+    """ELF header + phdrs + dynamic tables for one zip entry,
+    streaming a bounded prefix (a .so can be 100 MB; its tables
+    are up front or they don't get claimed about)."""
     with archive.open(info) as fh:
         head = _read_upto(fh, 64)
         ehdr = read_ehdr(head, info.file_size)
-        if ehdr.table_end > len(head):
-            head += _read_upto(fh, ehdr.table_end - len(head))
-    return elf_info(ehdr, read_segments(head, ehdr))
+        want = min(info.file_size,
+                   max(ehdr.table_end, _MAX_ELF_PREFIX))
+        if want > len(head):
+            head += _read_upto(fh, want - len(head))
+    return elf_info(ehdr, read_segments(head, ehdr), head)
 
 
 def _zip_data_offset(fh, info: zipfile.ZipInfo) -> int | None:
@@ -1101,13 +1157,15 @@ def _zip_data_offset(fh, info: zipfile.ZipInfo) -> int | None:
 
 def _hardening_findings(elf: ElfInfo, name: str,
                         base: str) -> tuple[list[Finding], list[str]]:
-    """AH116-AH118: the checksec basics, from the same phdrs.
+    """AH116-AH118 + AH135-AH137: the checksec basics.
 
     Unlike 16 KB alignment this applies to 32-bit libs too — an
-    executable stack is an executable stack at any bitness. What
-    headers can't tell us (stack canary, FORTIFY, full vs partial
-    RELRO — those need the dynamic symbol table / DT_BIND_NOW)
-    is not claimed here.
+    executable stack is an executable stack at any bitness.
+    AH135-AH137 read PT_DYNAMIC/.dynsym (text relocations, full
+    vs partial RELRO, stack canary) and only fire when those
+    tables were actually parsed: dynamic.parsed=False means the
+    prefix didn't reach them, and silence there is "not
+    checked", never "not hardened".
     """
     findings: list[Finding] = []
     tags: list[str] = []
@@ -1142,10 +1200,8 @@ def _hardening_findings(elf: ElfInfo, name: str,
             f"Native library without RELRO: {base}",
             f"{name} has no PT_GNU_RELRO segment, so its GOT stays "
             "writable after relocation — one stray write primitive "
-            "away from hijacking a function pointer. (Whether a "
-            "RELRO lib is full or partial needs DT_BIND_NOW from "
-            "the dynamic section; apkhawk only claims the "
-            "segment's absence.)",
+            "away from hijacking a function pointer. (RELRO "
+            "present but partial is AH136.)",
             f"{name} PT_GNU_RELRO absent",
             "Link with -Wl,-z,relro,-z,now (current NDK default) "
             "or update the SDK shipping this .so."))
@@ -1165,6 +1221,46 @@ def _hardening_findings(elf: ElfInfo, name: str,
             f"{name} e_type={elf.elf_type}",
             "Build it as a proper shared library (-shared -fPIC) "
             "with a current NDK."))
+    dyn = elf.dynamic
+    if dyn.parsed and dyn.textrel:
+        tags.append("textrel")
+        findings.append(Finding(
+            "AH135", "medium",
+            f"Native library with text relocations: {base}",
+            f"{name} has DT_TEXTREL: the loader must patch its "
+            "text pages writable at load time to apply "
+            "relocations, so code pages don't stay read-only. "
+            "Usually non-PIC objects linked into the .so, or a "
+            "very old toolchain.",
+            f"{name} DT_TEXTREL present",
+            "Rebuild all objects with -fPIC and link "
+            "-Wl,-z,text so this fails at build time instead."))
+    if dyn.parsed and elf.has_relro and not dyn.bind_now:
+        tags.append("partial_relro")
+        findings.append(Finding(
+            "AH136", "low",
+            f"Native library with partial RELRO: {base}",
+            f"{name} has PT_GNU_RELRO but no DT_BIND_NOW, so "
+            "only part of the GOT goes read-only; .got.plt stays "
+            "writable for lazy binding and a write primitive can "
+            "still hijack a PLT entry. Full RELRO is one linker "
+            "flag and the current NDK default.",
+            f"{name} PT_GNU_RELRO present, DT_BIND_NOW absent",
+            "Link with -Wl,-z,relro,-z,now (or update the SDK "
+            "shipping this .so)."))
+    if dyn.parsed and dyn.canary is False:
+        tags.append("no_canary")
+        findings.append(Finding(
+            "AH137", "low",
+            f"Native library without stack canary: {base}",
+            f"{name} .dynsym was fully read and "
+            "__stack_chk_fail isn't imported, so no stack "
+            "canary protects its functions. Small libs with no "
+            "stack arrays legitimately look like this; anything "
+            "parsing untrusted input in C/C++ shouldn't.",
+            f"{name} __stack_chk_fail not in .dynsym",
+            "Build with -fstack-protector-strong (current NDK "
+            "default) or update the SDK shipping this .so."))
     return findings, tags
 
 
@@ -1173,7 +1269,8 @@ def _native_findings(path: Path, archive: zipfile.ZipFile,
                      manifest) -> tuple[list[Finding], dict, dict]:
     findings: list[Finding] = []
     hardening: dict[str, list[str]] = {
-        "exec_stack_or_wx": [], "no_relro": [], "not_dyn": []}
+        "exec_stack_or_wx": [], "no_relro": [], "not_dyn": [],
+        "textrel": [], "partial_relro": [], "no_canary": []}
     hardening_checked = 0
     checked = skipped_32 = unreadable = stored_checked = 0
     stored_skipped_extract = 0
@@ -1213,8 +1310,8 @@ def _native_findings(path: Path, archive: zipfile.ZipFile,
                     "AH115", "info",
                     f"Native library not checked for 16 KB alignment: {base}",
                     f"{name} could not be header-checked ({exc}), "
-                    "so AH113-AH118 say nothing about it. Not checked "
-                    "is not the same as ready.",
+                    "so AH113-AH118/AH135-AH137 say nothing about "
+                    "it. Not checked is not the same as ready.",
                     name,
                     "Make sure it's a real ELF shared library, then rescan."))
                 continue
@@ -1535,6 +1632,39 @@ def _plist_findings(plist: dict, where: str) -> list[Finding]:
             "needs each one.",
             f"{where} " + ", ".join(privacy[:5]),
             "Drop keys for permissions the app no longer uses."))
+    # AH138 background modes. location/audio keep the app
+    # running (and sensing) with the screen off — the two modes
+    # spyware and over-eager analytics both want. voip/bluetooth/
+    # processing are persistence with narrower excuses. fetch and
+    # remote-notification are ordinary and stay quiet.
+    modes = plist.get("UIBackgroundModes")
+    if isinstance(modes, list):
+        _BG = {"location": "medium", "audio": "medium",
+               "voip": "low", "bluetooth-central": "low",
+               "bluetooth-peripheral": "low",
+               "external-accessory": "low", "processing": "low"}
+        hits = [str(m) for m in modes
+                if isinstance(m, str) and m in _BG]
+        if hits:
+            severity = "medium" if any(
+                _BG[h] == "medium" for h in hits) else "low"
+            findings.append(Finding(
+                "AH138", severity,
+                f"Sensitive background mode(s): {', '.join(hits)}",
+                "UIBackgroundModes declares "
+                + ", ".join(hits)
+                + ": this app keeps running in the background "
+                + ("with location/microphone access. "
+                   if severity == "medium" else
+                   "beyond the usual fetch/push wakeups. ")
+                + "Navigation, calls and music have a reason; "
+                "an app that also tracks in the background "
+                "should be able to explain itself in the "
+                "privacy label.",
+                f"{where} UIBackgroundModes={hits}",
+                "Drop modes the feature doesn't need; location/"
+                "audio in the background deserve a user-facing "
+                "switch and an honest privacy label."))
     minimum = plist.get("MinimumOSVersion")
     if isinstance(minimum, str):
         match = re.match(r"(\d+)", minimum.strip())

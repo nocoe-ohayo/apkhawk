@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-96 rules. ids AH001 to AH134. every finding got severity, evidence,
+101 rules. ids AH001 to AH139. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -271,9 +271,17 @@ inside) also sniffed.
   (exec stack don't care about bitness): executable PT_GNU_STACK
   or no GNU_STACK at all, W+X PT_LOAD (that one high), no
   PT_GNU_RELRO so GOT stay writable, e_type not ET_DYN so no
-  ASLR for that lib. json metadata native_hardening list which
-  lib tripped what. canary/FORTIFY/full-vs-partial RELRO need
-  dynamic symbols, not claimed
+  ASLR for that lib. dynamic section actually read now
+  AH135-AH137: DT_TEXTREL text relocation medium, RELRO segment
+  but no DT_BIND_NOW is partial RELRO low AH136, .dynsym fully
+  read and no __stack_chk_fail import is no canary low AH137.
+  tables past the 8 MiB read prefix mean not checked, negative
+  claim not made. json metadata native_hardening list which
+  lib tripped what
+- embedded payload AH139: nested .apk / non-classes .dex /
+  assets jar medium, .so outside lib/<abi>/ low. code manifest
+  never declare, dropper/plugin shape. normal classes.dex +
+  lib layout quiet. json metadata embedded_payloads
 - old minSdk/targetSdk and legacy behavior they keep alive
 - if scan hit decompression budget, that's AH080 finding. partial
   scan never pretend it's clean
@@ -303,6 +311,10 @@ which extension. broken extension plist is AH080, not dead scan:
   or tracked low. no privacy manifest not flagged, only some
   apps/sdk required ship one, offline can't know. broken one
   AH080. json metadata privacy_manifests
+- background modes AH138: UIBackgroundModes location/audio
+  medium, voip/bluetooth/processing low, fetch + remote-
+  notification quiet. app keep sensing with screen off, explain
+  it in privacy label
 - plus same secret grep + http endpoint + --endpoints pass over
   every bundle file. GoogleService-Info.plist key downgraded low,
   same as google-services.json, it ship by design
@@ -411,11 +423,12 @@ for finding in result.findings:
   expired cert still install on android, that's why it's medium
   not critical. use `apksigner verify` / `codesign --verify` for
   actual verification
-- native check is headers only. p_align + zip offset + phdr
-  flags, that's it. don't load the .so, don't see code that
-  assume 4 KB page at runtime (mmap length, mprotect...), no
-  canary/FORTIFY/full-vs-partial RELRO (dynamic symbols, not
-  read). .so inside nested zip/jar not checked. ready=true mean
+- native check is headers/tables only. p_align + zip offset +
+  phdr flags + PT_DYNAMIC/.dynsym names, that's it. don't load
+  the .so, don't see code that assume 4 KB page at runtime
+  (mmap length, mprotect...), FORTIFY counted in metadata only
+  not graded, canary absence on tiny lib can be legit, finding
+  say so. .so inside nested zip/jar not checked. ready=true mean
   headers line up, not guarantee app actually run on 16 KB device
 - deep link: autoVerify taken at face value. offline tool can't
   fetch assetlinks.json and check it actually verify. declared
