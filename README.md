@@ -577,6 +577,37 @@ for finding in result.findings:
     print(finding.severity, finding.rule_id, finding.title)
 ```
 
+## dynamic, sort of
+
+static say dex reference Runtime.exec. don't say it ever run.
+so generate frida hooks from the findings:
+
+```bash
+apkhawk frida app.apk -o hooks.js
+frida -U -f com.example.app -l hooks.js
+```
+
+only hook api the evidence actually named. AH090 named
+Runtime.exec, hook that, not whole catalog. weak crypto hook
+getInstance but only log when DES/ECB whatever the finding
+named show up. sensitive content:// uri hook resolver verbs,
+only log that authority. su string hook exec doors, only log
+su-shaped command. manifest finding like debuggable got no
+hook, script header say so, no invented target.
+
+observe only. original call always run, return value pass
+through, exception rethrow. args summarized by default,
+string length + first 4 chars, byte[] length only. command
+and token don't belong in shared log. your own app and you
+need whole string, `--full-args`. `--all` hook whole catalog,
+noisy, your call. `--rule AH090` narrow it.
+
+honest bit: script generated offline, syntax checked in tests,
+not verified on real device. no phone in ci lol. hook never
+fire prove nothing, call may be dead code or behind
+reflection/native. your device, your frida-server, apkhawk
+never talk to device. android only, ipa get refused.
+
 ## what it don't do
 
 - dex check is reference level. it know dex refers to Runtime.exec.
@@ -633,7 +664,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-721 tests. they build own binary AXML (nsc/backup/fileprovider config
+785 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), resources.arsc table, real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

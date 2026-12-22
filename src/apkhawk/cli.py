@@ -11,6 +11,7 @@ from .axml import AxmlError
 from .diff import (apply_baseline, baseline_document, diff_results,
                    diff_to_json, diff_to_markdown, diff_to_text,
                    load_baseline_doc)
+from .dynamic import frida_script, select_hooks
 from .models import SEVERITIES, SEVERITY_RANK
 from .report import to_html, to_json, to_markdown, to_sarif, to_text
 from .scanner import scan_path
@@ -42,7 +43,9 @@ def build_parser() -> argparse.ArgumentParser:
                     "and manifests. No decompiler, no Java, no network — "
                     "just the manifest/Info.plist, the signing bits, and "
                     "a suspicious eye. "
-                    "Subcommands: `apkhawk diff OLD NEW` compares two builds.",
+                    "Subcommands: `apkhawk diff OLD NEW` compares two builds, "
+                    "`apkhawk frida APP.apk` writes a Frida hook script for "
+                    "the dangerous APIs the scan found.",
     )
     parser.add_argument("target", help="path to an .apk / .ipa (or a plain/binary AndroidManifest.xml)")
     # type=str.lower everywhere a choice is taken: `--format SARIF`
@@ -109,6 +112,34 @@ def build_diff_parser() -> argparse.ArgumentParser:
                              "(AH090-AH096, Android only)")
     parser.add_argument("--no-sdks", action="store_true",
                         help="skip Chinese SDK fingerprinting (on by default for diff)")
+    return parser
+
+
+def build_frida_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="apkhawk frida",
+        description="Write a Frida hook script for the dangerous APIs "
+                    "the static scan actually found in this APK. "
+                    "Observe-only hooks, argument summaries redacted "
+                    "by default. You run it on your own device; "
+                    "apkhawk never talks to one. Android only.",
+    )
+    parser.add_argument("target", help="path to an .apk (or manifest)")
+    parser.add_argument("-o", "--output",
+                        help="write the script to this file instead of stdout")
+    parser.add_argument("--all", action="store_true",
+                        help="hook the whole catalog, not just APIs "
+                             "named in findings (noisy, your call)")
+    parser.add_argument("--rule", action="append", default=[],
+                        metavar="AH090",
+                        help="only hooks for this rule id (repeatable)")
+    parser.add_argument("--min-severity", type=str.lower,
+                        choices=SEVERITIES, default="info",
+                        help="ignore findings below this severity")
+    parser.add_argument("--full-args", action="store_true",
+                        help="log full argument/return strings instead "
+                             "of length+head summaries (your own app, "
+                             "your own log)")
     return parser
 
 
@@ -244,10 +275,45 @@ def _diff_main(argv: list[str]) -> int:
     return 0
 
 
+def _frida_main(argv: list[str]) -> int:
+    args = build_frida_parser().parse_args(argv)
+    if _refuse_overwrite(args.output, [args.target], what="script"):
+        return 2
+    rules = {r.strip().upper() for r in args.rule if r.strip()} or None
+    try:
+        result = scan_path(args.target)
+    except _SCAN_ERRORS as exc:
+        print(f"apkhawk: {exc}", file=sys.stderr)
+        return 2
+    if result.metadata.get("kind") == "ipa":
+        print("apkhawk: frida hooks here are Android/Java only; "
+              "that target is an ipa", file=sys.stderr)
+        return 2
+    targets, unhooked = select_hooks(
+        result, include_all=args.all, rules=rules,
+        min_severity=args.min_severity)
+    script = frida_script(result, include_all=args.all, rules=rules,
+                          min_severity=args.min_severity,
+                          full_args=args.full_args)
+    failure = _emit(script, args.output)
+    if failure is not None:
+        return failure
+    if not targets:
+        print("apkhawk: no hookable API named in findings; script "
+              "watches nothing (try --all for the whole catalog)",
+              file=sys.stderr)
+    elif unhooked:
+        print(f"apkhawk: {len(targets)} hooks; no hook for "
+              + ", ".join(unhooked), file=sys.stderr)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "diff":
         return _diff_main(argv[1:])
+    if argv and argv[0] == "frida":
+        return _frida_main(argv[1:])
     if argv and argv[0] == "scan":
         argv = argv[1:]
     return _scan_main(argv)

@@ -529,6 +529,36 @@ for finding in result.findings:
     print(finding.severity, finding.rule_id, finding.title)
 ```
 
+## 动态，算是吧
+
+静态说 dex 引用了 Runtime.exec。没说它真跑过。
+所以按 findings 生成 frida hook：
+
+```bash
+apkhawk frida app.apk -o hooks.js
+frida -U -f com.example.app -l hooks.js
+```
+
+只 hook evidence 真点名的 api。AH090 点了 Runtime.exec，
+就 hook 那个，不 hook 整个目录。弱加密 hook getInstance，
+但只在 finding 点名的 DES/ECB 之类出现时才记。敏感
+content:// uri hook resolver 的几个动词，只记那个
+authority。su 字符串 hook exec 的门，只记 su 形状的
+命令。debuggable 这种 manifest finding 没 hook，脚本头
+会写明，不编目标。
+
+只观察。原调用照跑，返回值透传，异常照抛。参数默认
+只记摘要，字符串记长度 + 前 4 个字符，byte[] 只记长度。
+命令和 token 不该进共享日志。自己的 app、真需要整串，
+`--full-args`。`--all` hook 整个目录，吵，你自己选。
+`--rule AH090` 缩小范围。
+
+老实说：脚本是离线生成的，测试里查了语法，没在真机上
+验过。ci 里没手机 lol。hook 没触发证明不了什么，调用
+可能是死代码，也可能藏在反射/native 后面。你的设备、
+你的 frida-server，apkhawk 从不碰设备。只有 android，
+ipa 会被拒。
+
 ## 它不做什么
 
 - dex 检查是引用级别。它知道 dex 引用了 Runtime.exec。
@@ -581,7 +611,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-721 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+785 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 resources.arsc 表、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
