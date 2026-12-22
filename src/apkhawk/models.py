@@ -66,6 +66,9 @@ class Component:
     # actually shared one <intent-filter> (and whether THAT filter
     # had autoVerify), not just that each appeared somewhere.
     intent_filters: list[dict[str, Any]] = field(default_factory=list)
+    # android:name of every <property> child (e.g. the specialUse
+    # foreground-service subtype declaration AH035 looks for).
+    properties: list[str] = field(default_factory=list)
 
     @property
     def exported_attr(self) -> bool | None:
@@ -81,6 +84,10 @@ class Manifest:
     package: str = ""
     version_code: str = ""
     version_name: str = ""
+    # <manifest android:sharedUserId> + its phase-out cap (AH008).
+    # Root attrs, not application attrs, so they need their own home.
+    shared_user_id: str = ""
+    shared_user_max_sdk: int | None = None
     min_sdk: int | None = None
     target_sdk: int | None = None
     max_sdk: int | None = None

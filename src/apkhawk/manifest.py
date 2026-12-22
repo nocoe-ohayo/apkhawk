@@ -21,6 +21,9 @@ def manifest_from_tree(root: ElementNode) -> Manifest:
         package=str(root.attrs.get("package") or ""),
         version_code=str(root.attrs.get("versionCode") or ""),
         version_name=str(root.attrs.get("versionName") or ""),
+        shared_user_id=str(root.attrs.get("sharedUserId") or ""),
+        shared_user_max_sdk=as_int(
+            root.attrs.get("sharedUserMaxSdkVersion")),
     )
 
     # Repeated <uses-sdk>: take the oldest reading of each level.
@@ -146,6 +149,9 @@ def _component(el: ElementNode) -> Component:
         name=str(el.attrs.get("name") or el.attrs.get("targetActivity") or "(unnamed)"),
         attrs=dict(el.attrs),
     )
+    for prop in el.find_all("property"):
+        if prop.attrs.get("name"):
+            comp.properties.append(str(prop.attrs["name"]))
     for filt in el.find_all("intent-filter"):
         comp.has_intent_filter = True
         entry: dict = {"actions": [], "categories": [],

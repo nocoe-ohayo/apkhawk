@@ -1,4 +1,4 @@
-"""DEX API-reference scanning (AH090-AH096).
+"""DEX API-reference scanning (AH090-AH099, AH119).
 
 This parses the dex id tables — string_ids, type_ids, field_ids,
 method_ids, plus class_defs for implemented interfaces — and matches
@@ -72,8 +72,21 @@ _RELEVANT_METHOD_NAMES = {
     "getMacAddress", "getAddress", "readObject",
     "load", "setAllowFileAccess",
     "getIccId", "getVoiceMailNumber",
+    # AH097 WebView deep / AH098 storage / AH099 SMS / AH119 PI
+    "setWebContentsDebuggingEnabled", "setSavePassword",
+    "setSaveFormData", "setMixedContentMode",
+    "setAcceptThirdPartyCookies",
+    "getExternalStorageDirectory", "getExternalStoragePublicDirectory",
+    "sendTextMessage", "sendMultipartTextMessage", "sendDataMessage",
+    "getActivity", "getActivities", "getService", "getBroadcast",
+    "getForegroundService",
 }
-_RELEVANT_FIELD_NAMES = {"ALLOW_ALL_HOSTNAME_VERIFIER"}
+_RELEVANT_FIELD_NAMES = {
+    "ALLOW_ALL_HOSTNAME_VERIFIER",
+    "MIXED_CONTENT_ALWAYS_ALLOW",
+    "MODE_WORLD_READABLE", "MODE_WORLD_WRITEABLE",
+    "FLAG_MUTABLE",
+}
 
 
 class DexError(ValueError):
@@ -451,6 +464,24 @@ _DEVICE_ID_APIS = {
 _DESERIALIZE_APIS = {
     ("Ljava/io/ObjectInputStream;", "readObject"): "medium",
     ("Ljava/beans/XMLDecoder;", "readObject"): "medium",
+}
+_SMS_APIS = {
+    ("Landroid/telephony/SmsManager;", "sendTextMessage"): "medium",
+    ("Landroid/telephony/SmsManager;", "sendMultipartTextMessage"): "medium",
+    ("Landroid/telephony/SmsManager;", "sendDataMessage"): "medium",
+    # pre-Android-4.4 spelling, still resolves on old devices
+    ("Landroid/telephony/gsm/SmsManager;", "sendTextMessage"): "medium",
+    ("Landroid/telephony/gsm/SmsManager;",
+     "sendMultipartTextMessage"): "medium",
+    ("Landroid/telephony/gsm/SmsManager;", "sendDataMessage"): "medium",
+}
+# Public shared storage: anything written there is readable by
+# every app with storage access (and survives uninstall). The
+# app-specific getExternalFilesDir is the safe one and stays out.
+_PUBLIC_STORAGE_APIS = {
+    ("Landroid/os/Environment;", "getExternalStorageDirectory"): "low",
+    ("Landroid/os/Environment;",
+     "getExternalStoragePublicDirectory"): "low",
 }
 
 # Library implementations of the TLS interfaces that are the
@@ -836,5 +867,176 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
         _DESERIALIZE_APIS, per_file, hierarchy)
     if finding:
         findings.append(finding)
+
+    # AH097 WebView, deeper than the AH092 bridge. The boolean
+    # argument isn't visible at reference level — setSavePassword
+    # (false) is hardening, setWebContentsDebuggingEnabled(
+    # BuildConfig.DEBUG) is normal dev wiring — so those are low
+    # with the caveat spelled out. Mixed content is different:
+    # the MIXED_CONTENT_ALWAYS_ALLOW constant only gets referenced
+    # to be passed in, so method + constant in one dex is medium.
+    # Either half alone says nothing (the setter with
+    # NEVER_ALLOW is the safe call) and doesn't fire.
+    wv_hits, wv_severities, wv_notes = _Hits(), [], []
+    _WV_METHODS = {
+        ("Landroid/webkit/WebView;", "setWebContentsDebuggingEnabled"): (
+            "low", "setWebContentsDebuggingEnabled is referenced; if "
+                   "it ever runs with true in a release build, "
+                   "anyone with USB/adb can inspect and script "
+                   "every WebView (the boolean isn't visible here)"),
+        ("Landroid/webkit/WebSettings;", "setSavePassword"): (
+            "low", "setSavePassword is referenced; with true the "
+                   "WebView stores passwords in plaintext (deprecated "
+                   "since API 18), with false it's the hardening call "
+                   "— check the argument"),
+        ("Landroid/webkit/WebSettings;", "setSaveFormData"): (
+            "low", "setSaveFormData is referenced; form data saved "
+                   "by the WebView is readable by other pages in "
+                   "the same WebView"),
+        ("Landroid/webkit/CookieManager;",
+         "setAcceptThirdPartyCookies"): (
+            "low", "setAcceptThirdPartyCookies is referenced; "
+                   "third-party cookies in the WebView are a "
+                   "tracking surface (argument not visible)"),
+    }
+    for where, refs in per_file.items():
+        for owner, name in refs.methods:
+            resolved = hierarchy.resolve(owner, name, _WV_METHODS)
+            if resolved is not None:
+                severity, note = _WV_METHODS[(resolved, name)]
+                wv_hits.add(_evidence_api(owner, name, resolved), where)
+                wv_severities.append(severity)
+                wv_notes.append(note)
+        mixed_method = hierarchy.has_method(
+            refs, "Landroid/webkit/WebSettings;", "setMixedContentMode")
+        mixed_const = any(
+            name == "MIXED_CONTENT_ALWAYS_ALLOW" and
+            "Landroid/webkit/WebSettings;" in hierarchy.chain(owner)
+            for owner, name in refs.fields)
+        if mixed_method and mixed_const:
+            wv_hits.add(
+                "android.webkit.WebSettings.setMixedContentMode("
+                "MIXED_CONTENT_ALWAYS_ALLOW)-shaped refs", where)
+            wv_severities.append("medium")
+            wv_notes.append(
+                "setMixedContentMode and MIXED_CONTENT_ALWAYS_ALLOW "
+                "sit in the same dex: https pages may load http "
+                "subresources, so a network attacker can inject "
+                "script into a page the user thinks is secure")
+    if wv_hits:
+        findings.append(Finding(
+            "AH097", _max_severity(wv_severities),
+            "WebView debugging / storage / mixed-content APIs in dex",
+            "Deeper WebView surface: "
+            + "; ".join(dict.fromkeys(wv_notes)) + ".",
+            wv_hits.evidence(),
+            "Keep WebView debugging off in release, don't save "
+            "passwords/form data, and leave mixed content blocked."))
+
+    # AH098 world-accessible storage. MODE_WORLD_* throws on
+    # targetSdk 24+ but the constant reference says the code tried
+    # (or still tries on old devices) to make private files
+    # readable/writable by every app. Public external storage is
+    # the softer version of the same idea.
+    storage_hits, storage_severities, storage_notes = _Hits(), [], []
+    for where, refs in per_file.items():
+        for owner, name in refs.fields:
+            if name not in ("MODE_WORLD_READABLE", "MODE_WORLD_WRITEABLE"):
+                continue
+            resolved = next(
+                (c for c in hierarchy.chain(owner) if c in (
+                    "Landroid/content/Context;",
+                    "Landroid/content/ContextWrapper;")), None)
+            if resolved:
+                storage_hits.add(
+                    _evidence_api(owner, name, resolved), where)
+                storage_severities.append("medium")
+                storage_notes.append(
+                    f"{name} makes app-private files accessible to "
+                    "every other app (and throws SecurityException "
+                    "on targetSdk 24+, so this path is either dead "
+                    "or a crash)")
+        for owner, name in refs.methods:
+            resolved = hierarchy.resolve(
+                owner, name, _PUBLIC_STORAGE_APIS)
+            if resolved is not None:
+                storage_hits.add(
+                    _evidence_api(owner, name, resolved), where)
+                storage_severities.append(
+                    _PUBLIC_STORAGE_APIS[(resolved, name)])
+                storage_notes.append(
+                    "public external storage is readable by other "
+                    "apps and survives uninstall; don't put tokens "
+                    "or user data there")
+    if storage_hits:
+        findings.append(Finding(
+            "AH098", _max_severity(storage_severities),
+            "World-accessible / public storage APIs in dex",
+            "Storage other apps can reach: "
+            + "; ".join(dict.fromkeys(storage_notes)) + ".",
+            storage_hits.evidence(),
+            "Use MODE_PRIVATE internal storage or app-specific "
+            "external dirs; share through a FileProvider."))
+
+    finding = _method_rule(
+        "AH099", "SMS sending APIs referenced in dex",
+        "The dex references SmsManager send APIs — the app can send "
+        "SMS as the user, premium-rate included, without opening a "
+        "messaging UI. The SEND_SMS permission alone (AH021/AH024) "
+        "says it may; this says the code path exists. Default-SMS "
+        "and OTP-relay apps have a reason; most apps don't.",
+        "Send through an intent to the user's messaging app, or "
+        "justify SEND_SMS in the Play declaration.",
+        _SMS_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    # AH119 mutable PendingIntent. FLAG_IMMUTABLE is the safe
+    # default since Android 12; FLAG_MUTABLE lets whoever holds
+    # the PendingIntent fill in / alter the underlying intent,
+    # which is an intent-hijack primitive when it leaves the app
+    # (notifications, widgets, alarms). Inline-reply and bubbles
+    # genuinely need mutable, so medium with the reason named,
+    # not high. Constant + a PendingIntent factory in one dex is
+    # the strong shape; the constant alone is low.
+    pi_hits, pi_severities, pi_notes = _Hits(), [], []
+    _PI_FACTORIES = {"getActivity", "getActivities", "getService",
+                     "getBroadcast", "getForegroundService"}
+    for where, refs in per_file.items():
+        mutable = any(
+            name == "FLAG_MUTABLE" and
+            "Landroid/app/PendingIntent;" in hierarchy.chain(owner)
+            for owner, name in refs.fields)
+        if not mutable:
+            continue
+        factories = sorted({
+            name for owner, name in refs.methods
+            if name in _PI_FACTORIES and hierarchy.resolve(
+                owner, name,
+                {("Landroid/app/PendingIntent;", name): None})})
+        pi_hits.add("android.app.PendingIntent.FLAG_MUTABLE", where)
+        if factories:
+            pi_severities.append("medium")
+            pi_notes.append(
+                "FLAG_MUTABLE sits in the same dex as PendingIntent."
+                + "/".join(factories)
+                + ": a mutable PendingIntent handed to another app "
+                "(notification action, widget, alarm) can have its "
+                "intent filled in by the holder")
+        else:
+            pi_severities.append("low")
+            pi_notes.append(
+                "FLAG_MUTABLE is referenced; mutable PendingIntents "
+                "can be altered by whoever holds them")
+    if pi_hits:
+        findings.append(Finding(
+            "AH119", _max_severity(pi_severities),
+            "Mutable PendingIntent referenced in dex",
+            "PendingIntent mutability: "
+            + "; ".join(dict.fromkeys(pi_notes))
+            + ". Inline reply / bubbles are the usual legit reason.",
+            pi_hits.evidence(),
+            "Use FLAG_IMMUTABLE unless the holder must fill in the "
+            "intent, and scope mutable ones to explicit components."))
 
     return findings

@@ -232,6 +232,69 @@ _PROTECTED_BROADCASTS = {
 }
 
 
+# foregroundServiceType as compiled by aapt is a bitmask, not the
+# "camera|microphone" string from the source manifest. Bit -> (type
+# name, the FOREGROUND_SERVICE_* permission Android 14 wants next to
+# it). systemExempted/shortService have no type permission of their
+# own. Unknown bits are future types, ignored rather than guessed.
+_FGS_TYPES = {
+    1 << 0: ("dataSync", "android.permission.FOREGROUND_SERVICE_DATA_SYNC"),
+    1 << 1: ("mediaPlayback",
+             "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"),
+    1 << 2: ("phoneCall", "android.permission.FOREGROUND_SERVICE_PHONE_CALL"),
+    1 << 3: ("location", "android.permission.FOREGROUND_SERVICE_LOCATION"),
+    1 << 4: ("connectedDevice",
+             "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"),
+    1 << 5: ("mediaProjection",
+             "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"),
+    1 << 6: ("camera", "android.permission.FOREGROUND_SERVICE_CAMERA"),
+    1 << 7: ("microphone",
+             "android.permission.FOREGROUND_SERVICE_MICROPHONE"),
+    1 << 8: ("health", "android.permission.FOREGROUND_SERVICE_HEALTH"),
+    1 << 9: ("remoteMessaging",
+             "android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING"),
+    1 << 10: ("specialUse",
+              "android.permission.FOREGROUND_SERVICE_SPECIAL_USE"),
+    1 << 11: ("systemExempted", None),
+    1 << 12: ("shortService", None),
+    1 << 13: ("mediaProcessing",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING"),
+}
+_FGS_TYPE_BY_NAME = {name.lower(): (name, perm)
+                     for name, perm in _FGS_TYPES.values()}
+
+
+def _fgs_types(value) -> list[tuple[str, str | None]]:
+    """Declared foregroundServiceTypes from a bitmask int (AXML) or a
+    "camera|microphone" string (plain XML)."""
+    if value is None or isinstance(value, bool):
+        return []
+    if isinstance(value, (int, float)) or str(value).strip().lstrip("-").isdigit():
+        bits = int(value)
+        return [_FGS_TYPES[bit] for bit in sorted(_FGS_TYPES) if bits & bit]
+    out = []
+    for part in str(value).replace(",", "|").split("|"):
+        hit = _FGS_TYPE_BY_NAME.get(part.strip().lower())
+        if hit and hit not in out:
+            out.append(hit)
+    return out
+
+
+# launchMode compiled values; singleTask and friends are the ones
+# that let another app's task swallow this activity (AH034).
+_LAUNCH_MODES = {0: "standard", 1: "singleTop", 2: "singleTask",
+                 3: "singleInstance", 4: "singleInstancePerTask"}
+
+
+def _launch_mode(value) -> str:
+    if value is None or isinstance(value, bool):
+        return "standard"
+    if isinstance(value, (int, float)) or str(value).strip().lstrip("-").isdigit():
+        return _LAUNCH_MODES.get(int(value), "standard")
+    text = str(value).strip()
+    return text if text in _LAUNCH_MODES.values() else "standard"
+
+
 def _f(rule, severity, title, detail, evidence="", remediation=""):
     return Finding(rule, severity, title, detail, evidence, remediation)
 
@@ -430,6 +493,38 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
             "time; fine, but worth knowing for tamper checks.",
             "application/@extractNativeLibs=true",
         ))
+    # ---- shared identity (AH008) --------------------------------------
+    # sharedUserId is deprecated since API 29 and basically a trap:
+    # same-signature apps sharing it run in one process with each
+    # other's data, and you can never take it back out without
+    # breaking updates. sharedUserMaxSdkVersion is the phase-out
+    # hatch; once the cap is below minSdk it never applies at all.
+    if m.shared_user_id:
+        cap = m.shared_user_max_sdk
+        if cap is None or m.min_sdk is None or cap >= m.min_sdk:
+            findings.append(_f(
+                "AH008", "low" if cap is not None else "medium",
+                f"sharedUserId declared: {m.shared_user_id}",
+                "Apps with the same signature and sharedUserId share a "
+                "process and each other's private data. Deprecated, "
+                "and removing it later breaks updates for installed "
+                "users."
+                + (f" sharedUserMaxSdkVersion={cap} phases it out "
+                   "above that API level." if cap is not None else ""),
+                f"manifest/@sharedUserId={m.shared_user_id}",
+                "Drop sharedUserId; use a signature-guarded provider "
+                "or IPC for the data you actually share.",
+            ))
+    if as_bool(app.get("persistent")):
+        findings.append(_f(
+            "AH008", "low", "App asks to be persistent",
+            "android:persistent=true is only honoured for system "
+            "apps, where it keeps the process resident and hard to "
+            "kill. In a third-party build it's inert; either way it "
+            "says this build expects system-app treatment.",
+            "application/@persistent=true",
+            "Remove persistent unless this really is a system app.",
+        ))
 
     # ---- SDK levels ---------------------------------------------------------
     if m.min_sdk is not None and m.min_sdk < 23:
@@ -483,6 +578,75 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
                     "Make sure collection is consented, minimal, and sent "
                     "over pinned HTTPS.",
                 ))
+
+    # ---- capability combos (AH024) -------------------------------------
+    # Each piece already earns its own AH020/AH022. The combo is the
+    # story: overlay + accessibility/notification-listener is the
+    # banking-trojan shape (draw a fake login over the real app,
+    # read the screen, eat the OTP), enumerate-all + install is a
+    # dropper that can see what to replace, read+receive+send SMS
+    # is full control of the SMS channel. A bind permission without
+    # its intent action is not a real accessibility service (same
+    # rule as AH020), and a disabled one can't be switched on by
+    # the user, so neither counts here.
+    _app_on = as_bool(app.get("enabled")) is not False
+    _bind_kinds = set()
+    if _app_on:
+        for comp in m.components:
+            if as_bool(comp.attrs.get("enabled")) is False:
+                continue
+            for perm, action in _BIND_REQUIRED_ACTIONS.items():
+                if comp.permission == perm and action in comp.actions:
+                    _bind_kinds.add(perm)
+    _overlay = "android.permission.SYSTEM_ALERT_WINDOW" in perms
+    _screen_readers = _bind_kinds & {
+        "android.permission.BIND_ACCESSIBILITY_SERVICE",
+        "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"}
+    if _overlay and _screen_readers:
+        _names = sorted(p.rsplit(".", 1)[-1] for p in _screen_readers)
+        findings.append(_f(
+            "AH024", "high",
+            "Overlay + screen-reading service (trojan shape)",
+            "SYSTEM_ALERT_WINDOW plus "
+            + " + ".join(_names)
+            + ": this app can draw over other apps and read what's "
+            "on screen / in notifications. That pairing is how "
+            "banking trojans fake a login screen and intercept the "
+            "OTP. Legit uses exist (password managers, automation), "
+            "but they should be able to explain themselves.",
+            "android.permission.SYSTEM_ALERT_WINDOW + "
+            + ", ".join(sorted(_screen_readers)),
+            "Drop whichever half the feature doesn't need; expect "
+            "hard questions in Play review.",
+        ))
+    if {"android.permission.QUERY_ALL_PACKAGES",
+            "android.permission.REQUEST_INSTALL_PACKAGES"} <= perms:
+        findings.append(_f(
+            "AH024", "medium",
+            "Can enumerate all packages and install APKs",
+            "QUERY_ALL_PACKAGES + REQUEST_INSTALL_PACKAGES: the app "
+            "can see everything installed and ask to install more. "
+            "App stores and device managers do this on purpose; "
+            "droppers do it too.",
+            "android.permission.QUERY_ALL_PACKAGES + "
+            "android.permission.REQUEST_INSTALL_PACKAGES",
+            "Scope package visibility with <queries> and drop the "
+            "install permission unless you are an installer.",
+        ))
+    if {"android.permission.READ_SMS", "android.permission.RECEIVE_SMS",
+            "android.permission.SEND_SMS"} <= perms:
+        findings.append(_f(
+            "AH024", "medium",
+            "Full SMS control (read + receive + send)",
+            "READ_SMS + RECEIVE_SMS + SEND_SMS is the whole SMS "
+            "channel: read history, intercept incoming OTPs, send "
+            "messages (premium-rate included) as the user. Default-"
+            "SMS-app territory; anything else needs a story.",
+            "android.permission.READ_SMS + "
+            "android.permission.RECEIVE_SMS + "
+            "android.permission.SEND_SMS",
+            "Keep only the direction the feature uses.",
+        ))
 
     defined_levels = {}
     _level_rank = {"normal": 0, "dangerous": 1, "signature": 2,
@@ -759,6 +923,100 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
                                 "Prefer verified https App Links "
                                 "for anything sensitive; treat "
                                 "scheme input as untrusted."))
+
+        # ---- task hijacking surface (AH034) -------------------------
+        # StrandHogg shape: an exported activity other apps can
+        # launch into a task they control. singleTask/singleInstance
+        # alone is normal (half the launchers out there); it turns
+        # into a hijack surface when taskAffinity is empty or points
+        # at another package, or allowTaskReparenting lets the
+        # activity be pulled into a foreign task. A signature guard
+        # means other apps can't launch it at all, so that exempts.
+        if comp.kind in ("activity", "activity-alias") \
+                and (exported or implicit) \
+                and not guard_protects(effective_permission):
+            mode = _launch_mode(comp.attrs.get("launchMode"))
+            affinity = comp.attrs.get("taskAffinity")
+            foreign_affinity = affinity is not None and (
+                str(affinity) == ""
+                or (m.package and str(affinity) != m.package))
+            reparent = as_bool(
+                comp.attrs.get("allowTaskReparenting")) is True
+            if reparent or (mode in ("singleTask", "singleInstance",
+                                     "singleInstancePerTask")
+                            and foreign_affinity):
+                why = []
+                if reparent:
+                    why.append("allowTaskReparenting=true lets it be "
+                               "moved into another app's task")
+                if mode in ("singleTask", "singleInstance",
+                            "singleInstancePerTask") \
+                        and foreign_affinity:
+                    why.append(
+                        f"launchMode={mode} with taskAffinity="
+                        f"{str(affinity)!r} (not this package) lets "
+                        "another app root a task with this activity")
+                findings.append(_f(
+                    "AH034", "medium",
+                    f"Task-hijacking surface: {comp.name}",
+                    f"{comp.name} is exported and "
+                    + "; ".join(why)
+                    + ". A malicious app can present this screen "
+                    "inside its own task (StrandHogg-style) so the "
+                    "user thinks they're still in the other app — "
+                    "login screens are the classic target.",
+                    f"activity {comp.name} launchMode={mode} "
+                    f"taskAffinity={affinity!r} "
+                    f"allowTaskReparenting={reparent}",
+                    "Keep taskAffinity unset (defaults to your "
+                    "package), drop allowTaskReparenting, or don't "
+                    "export the activity.",
+                ))
+
+        # ---- foreground service type vs permission (AH035) ----------
+        # Android 14: startForeground with a declared type needs the
+        # matching FOREGROUND_SERVICE_<TYPE> permission or it throws
+        # SecurityException at runtime — the manifest compiles fine,
+        # the crash waits for a user. specialUse also needs the
+        # subtype <property> declaration. Only graded at targetSdk
+        # 34+, where the type permissions became mandatory; below
+        # that the same manifest is legal.
+        if comp.kind == "service" and (m.target_sdk or 0) >= 34:
+            declared = _fgs_types(comp.attrs.get("foregroundServiceType"))
+            missing = [f"{name} needs {perm}" for name, perm in declared
+                       if perm and perm not in perms]
+            if declared and \
+                    "android.permission.FOREGROUND_SERVICE" not in perms:
+                missing.append(
+                    "any type needs android.permission.FOREGROUND_SERVICE")
+            subtype_missing = any(name == "specialUse"
+                                  for name, _perm in declared) and \
+                "android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" \
+                not in comp.properties
+            if missing or subtype_missing:
+                bits = list(missing)
+                if subtype_missing:
+                    bits.append(
+                        "specialUse without the "
+                        "android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE "
+                        "<property> declaration")
+                findings.append(_f(
+                    "AH035", "medium",
+                    f"Foreground service type without its permission: "
+                    f"{comp.name}",
+                    f"{comp.name} declares foregroundServiceType="
+                    + "|".join(name for name, _p in declared)
+                    + " at targetSdk "
+                    + str(m.target_sdk)
+                    + ", but " + "; ".join(bits)
+                    + ". If this service calls startForeground on "
+                    "Android 14+ it throws instead of starting.",
+                    f"service {comp.name} foregroundServiceType="
+                    f"{comp.attrs.get('foregroundServiceType')!r}",
+                    "Declare the matching FOREGROUND_SERVICE_* "
+                    "permission (and the specialUse subtype "
+                    "property), or drop the type.",
+                ))
 
     # ---- odds and ends -------------------------------------------------------
     if not m.package:

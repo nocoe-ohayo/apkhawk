@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-73 rules. ids AH001 to AH118. every finding got severity, evidence,
+81 rules. ids AH001 to AH119. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -124,6 +124,26 @@ inside) also sniffed.
   admin/notification listener services, dangerous permission
   pile-up, combos like READ_SMS + INTERNET
 - custom permission with protectionLevel=normal guarding your stuff
+- capability combos AH024: overlay + accessibility/notification
+  listener service is high, that the banking trojan shape (fake
+  login over real app, read screen, eat OTP). enumerate-all-packages
+  + install-packages is dropper shape. read+receive+send SMS is
+  whole SMS channel. one piece alone no combo, bind permission
+  without its intent action not count, disabled service not count
+- task hijack AH034: exported activity launchMode singleTask/
+  singleInstance with taskAffinity empty or other package, or
+  allowTaskReparenting=true. launcher singleTask with default
+  affinity is normal, not flagged. signature-guarded exempt
+- foreground service AH035: targetSdk 34+ service declare
+  foregroundServiceType but matching FOREGROUND_SERVICE_<type>
+  permission missing. manifest compile fine, startForeground
+  throw on android 14, that trap. bitmask from axml and
+  camera|microphone string both read. specialUse also need
+  subtype <property>. targetSdk 33 same manifest legal, not graded
+- sharedUserId AH008: deprecated, same-signature apps share process
+  and private data, can't remove later without breaking updates.
+  sharedUserMaxSdkVersion phase-out cap is low, cap below minSdk
+  never apply so not flagged. persistent=true low too
 - network config AH070-AH075, deep now: cleartext per scope (domains
   named in evidence, loopback-only is low), trusting user CA,
   pin-set expired / expiring in 30 days / unreadable expiration
@@ -171,11 +191,22 @@ inside) also sniffed.
   evidence redacted, first 4 chars only. Stripe `pk_` publishable
   not flagged, those ship by design. placeholder like YOUR_API_KEY
   don't hide a real key later in same file
-- dex api references AH090-AH096: Runtime.exec / ProcessBuilder,
-  DexClassLoader and friends, WebView addJavascriptInterface,
-  weak crypto DES/RC4/AES-ECB/MD5/SHA-1/HmacMD5/PBE, TLS shortcut like
-  SslErrorHandler.proceed and home-grown TrustManager, device id
-  api (IMEI, serial, MAC...), ObjectInputStream.readObject.
+- dex api references AH090-AH099 + AH119: Runtime.exec /
+  ProcessBuilder, DexClassLoader and friends, WebView
+  addJavascriptInterface, weak crypto DES/RC4/AES-ECB/MD5/SHA-1/
+  HmacMD5/PBE, TLS shortcut like SslErrorHandler.proceed and
+  home-grown TrustManager, device id api (IMEI, serial, MAC...),
+  ObjectInputStream.readObject. deeper webview AH097:
+  setWebContentsDebuggingEnabled / setSavePassword / setSaveFormData /
+  third-party cookies low (boolean argument not visible, false is
+  hardening, finding say so), setMixedContentMode +
+  MIXED_CONTENT_ALWAYS_ALLOW constant in same dex medium, either
+  half alone not flagged. world-readable storage AH098:
+  MODE_WORLD_READABLE/WRITEABLE medium, public external storage
+  dir low, app-specific external dir fine. sms sending AH099:
+  SmsManager sendTextMessage family medium, getDefault alone fine.
+  mutable PendingIntent AH119: FLAG_MUTABLE + PendingIntent factory
+  in same dex medium, flag alone low, FLAG_IMMUTABLE fine
   it parse string_ids/type_ids/field_ids/method_ids in every .dex,
   assets payload included. owner+name match, and subclass owner
   resolve through class hierarchy, so MyWebView bridge still count.
@@ -363,7 +394,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-360 tests. they build own binary AXML (nsc/backup config
+412 tests. they build own binary AXML (nsc/backup config
 included), real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

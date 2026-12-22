@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-73 条规则。id 从 AH001 到 AH118。每条 finding 有严重程度、
+81 条规则。id 从 AH001 到 AH119。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -103,6 +103,23 @@ pip install .
 - 权限：装包、悬浮窗、无障碍/设备管理员/通知监听服务、
   危险权限堆积、READ_SMS + INTERNET 这种组合
 - protectionLevel=normal 的自定义权限在守你的东西
+- 能力组合 AH024：悬浮窗 + 无障碍/通知监听服务是 high，银行木马
+  就长这样（在真 app 上面画假登录、读屏、吃 OTP）。枚举全部包 +
+  装包是 dropper 形状。读+收+发短信是整个短信通道。只有一件
+  不算组合，bind 权限没带对应 intent action 不算，禁用的服务不算
+- 任务劫持 AH034：导出的 activity，launchMode singleTask/
+  singleInstance 且 taskAffinity 为空或指向别的包，或者
+  allowTaskReparenting=true。launcher 的 singleTask 带默认
+  affinity 很正常，不报。签名权限守着的豁免
+- 前台服务 AH035：targetSdk 34+ 的 service 声明了
+  foregroundServiceType，但对应的 FOREGROUND_SERVICE_<type>
+  权限没给。manifest 编得过，android 14 上 startForeground
+  直接抛，这个坑最阴。axml 的 bitmask 和 camera|microphone
+  字符串都读。specialUse 还要 subtype 的 <property>。
+  targetSdk 33 同样写法合法，不评
+- sharedUserId AH008：早废弃了，同签名 app 共享进程和私有数据，
+  之后想删还会断更新。sharedUserMaxSdkVersion 退出上限是 low，
+  上限低于 minSdk 永远不生效就不报。persistent=true 也是 low
 - 网络配置 AH070-AH075，现在深查：按 scope 报明文（证据里写
   域名，只放 loopback 是 low）、信任用户 CA、pin-set 过期 /
   30 天内到期 / expiration 读不懂（pin 过期 app 不会坏，
@@ -145,11 +162,21 @@ pip install .
   证据打码，只留前 4 个字符。Stripe 的 `pk_` publishable
   不报，那个本来就该发。YOUR_API_KEY 这种占位符不会把
   同文件后面真 key 藏住
-- dex api 引用 AH090-AH096：Runtime.exec / ProcessBuilder、
+- dex api 引用 AH090-AH099 + AH119：Runtime.exec / ProcessBuilder、
   DexClassLoader 一家、WebView addJavascriptInterface、
   弱加密 DES/RC4/AES-ECB/MD5/SHA-1/HmacMD5/PBE、SslErrorHandler.proceed
   和自制 TrustManager 这种 TLS 捷径、设备 id api（IMEI、
-  序列号、MAC……）、ObjectInputStream.readObject。
+  序列号、MAC……）、ObjectInputStream.readObject。WebView 深查
+  AH097：setWebContentsDebuggingEnabled / setSavePassword /
+  setSaveFormData / 第三方 cookie 是 low（布尔参数看不见，
+  传 false 是加固，finding 里会写明），setMixedContentMode +
+  MIXED_CONTENT_ALWAYS_ALLOW 常量在同一个 dex 是 medium，
+  只有一半不报。世界可读存储 AH098：MODE_WORLD_READABLE/
+  WRITEABLE 是 medium，公共外部存储目录 low，app 专属外部
+  目录没事。发短信 AH099：SmsManager sendTextMessage 一家
+  medium，光 getDefault 没事。可变 PendingIntent AH119：
+  FLAG_MUTABLE + PendingIntent 工厂在同一个 dex 是 medium，
+  光 flag 是 low，FLAG_IMMUTABLE 没事
   它解析每个 .dex 的 string_ids/type_ids/field_ids/method_ids，
   assets 里的载荷也算。owner+name 匹配，子类 owner 通过
   类层次解析，所以 MyWebView 的 bridge 也算。
@@ -332,7 +359,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-360 个测试。它们自己搭二进制 AXML（nsc/backup 配置也算）、
+412 个测试。它们自己搭二进制 AXML（nsc/backup 配置也算）、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
 不需要样本二进制。
