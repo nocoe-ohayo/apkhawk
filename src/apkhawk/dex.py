@@ -116,6 +116,12 @@ _RELEVANT_METHOD_NAMES = {
     "queryIntentActivities", "queryIntentServices",
     "getScanResults", "getConnectionInfo", "getBSSID",
     "startScan", "startDiscovery",
+    # AH168-AH171 reflection access bypass / vpn establish /
+    # keyguard dismiss / key export. "prepare" and "getEncoded"
+    # are common names; owner decides, as usual.
+    "setAccessible", "getDeclaredField", "getDeclaredMethod",
+    "getDeclaredConstructor", "establish", "prepare",
+    "requestDismissKeyguard", "disableKeyguard", "getEncoded",
 }
 _RELEVANT_FIELD_NAMES = {
     "ALLOW_ALL_HOSTNAME_VERIFIER",
@@ -728,6 +734,55 @@ _SCAN_APIS = {
      "startScan"): "low",
     ("Landroid/bluetooth/BluetoothAdapter;",
      "startDiscovery"): "low",
+}
+
+# Reflection access bypass. setAccessible(true) turns private
+# fields/methods (own, library, or hidden platform API) into
+# callable surface. Alone it's low — Gson and friends do it to
+# their own models all day. Paired in one dex with
+# getDeclaredField/Method/Constructor (reaching for members
+# that weren't offered) it's the hidden-API / tamper shape,
+# medium. getDeclared* alone is quiet: looking isn't touching.
+_REFLECTION_ACCESS_APIS = {
+    ("Ljava/lang/reflect/AccessibleObject;", "setAccessible"): "low",
+    ("Ljava/lang/reflect/Field;", "setAccessible"): "low",
+    ("Ljava/lang/reflect/Method;", "setAccessible"): "low",
+    ("Ljava/lang/reflect/Constructor;", "setAccessible"): "low",
+}
+_DECLARED_MEMBER_APIS = {
+    ("Ljava/lang/Class;", "getDeclaredField"),
+    ("Ljava/lang/Class;", "getDeclaredMethod"),
+    ("Ljava/lang/Class;", "getDeclaredConstructor"),
+}
+# VPN establishment. Builder.establish() is the tunnel actually
+# coming up — all device traffic can route through this app.
+# VpnService.prepare() is just asking the user for consent, low.
+# AH020/AH162 grade declaring the service/entitlement; this is
+# the code doing it.
+_VPN_APIS = {
+    ("Landroid/net/VpnService$Builder;", "establish"): "medium",
+    ("Landroid/net/VpnService;", "prepare"): "low",
+}
+# Keyguard dismissal. requestDismissKeyguard asks the system
+# to drop the lock screen for this activity;
+# KeyguardLock.disableKeyguard is the deprecated brute-force
+# version. AH164 grades the manifest half (showWhenLocked);
+# this is code actively pushing past the lock. Re-enabling
+# (reenableKeyguard) is the polite half and stays out.
+_KEYGUARD_APIS = {
+    ("Landroid/app/KeyguardManager;",
+     "requestDismissKeyguard"): "medium",
+    ("Landroid/app/KeyguardManager$KeyguardLock;",
+     "disableKeyguard"): "medium",
+}
+# Key material export. PrivateKey/SecretKey.getEncoded() hands
+# back the raw key bytes — the thing AndroidKeyStore exists to
+# prevent. PublicKey.getEncoded() is how you share a public
+# key and stays quiet, and the Key interface owner is excluded
+# for the same reason (a ref through Key could be either).
+_KEY_EXPORT_APIS = {
+    ("Ljava/security/PrivateKey;", "getEncoded"): "medium",
+    ("Ljavax/crypto/SecretKey;", "getEncoded"): "medium",
 }
 
 # Public shared storage: anything written there is readable by
@@ -1604,6 +1659,101 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
         "Scan only for a feature the user turned on, and "
         "don't upload BSSIDs as a location substitute.",
         _SCAN_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    # AH168 reflection access bypass: setAccessible paired with
+    # getDeclared* in the same dex is medium, setAccessible
+    # alone low (see table comment). Pairing is per-dex, same
+    # discipline as AH146/AH133.
+    refl_hits, refl_severities, refl_notes = _Hits(), [], []
+    for where, refs in per_file.items():
+        access = []
+        for owner, name in refs.methods:
+            resolved = hierarchy.resolve(
+                owner, name, _REFLECTION_ACCESS_APIS)
+            if resolved is not None:
+                access.append(_evidence_api(owner, name, resolved))
+        declared = []
+        for owner, name in refs.methods:
+            if name in ("getDeclaredField", "getDeclaredMethod",
+                        "getDeclaredConstructor") \
+                    and hierarchy.resolve(
+                        owner, name,
+                        {("Ljava/lang/Class;", name): None}):
+                declared.append(f"java.lang.Class.{name}")
+        for api in access:
+            refl_hits.add(api, where)
+        if access and declared:
+            for api in sorted(set(declared)):
+                refl_hits.add(api, where)
+            refl_severities.append("medium")
+            refl_notes.append(
+                "setAccessible and getDeclared* sit in the same "
+                "dex: code reaching for private/hidden members "
+                "and switching access checks off")
+        elif access:
+            refl_severities.append("low")
+            refl_notes.append(
+                "setAccessible is referenced without getDeclared* "
+                "in the same dex (serializers do this to their "
+                "own models; the boolean argument isn't visible "
+                "here either)")
+    if refl_hits:
+        findings.append(Finding(
+            "AH168", _max_severity(refl_severities),
+            "Reflection access-bypass APIs in dex",
+            "Private-member access surface: "
+            + "; ".join(dict.fromkeys(refl_notes))
+            + ". Reference-level: it doesn't show whose members "
+            "or whether the target is a hidden platform API.",
+            refl_hits.evidence(),
+            "Use public APIs; if reflection is for your own "
+            "models, keep it scoped there and expect hidden-API "
+            "enforcement to break the rest."))
+
+    finding = _method_rule(
+        "AH169", "VPN tunnel APIs referenced in dex",
+        "The dex references VpnService APIs: Builder.establish() "
+        "brings a VPN tunnel up, after which device traffic can "
+        "route through this app; prepare() is the consent "
+        "request. VPN/filter apps do this on purpose; an SDK "
+        "quietly tunnelling traffic is the other story. "
+        "Reference-level: it doesn't show where traffic goes.",
+        "Tunnel only for a feature the user turned on, and say "
+        "plainly where traffic is routed.",
+        _VPN_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    finding = _method_rule(
+        "AH170", "Keyguard-dismiss APIs referenced in dex",
+        "The dex references lock-screen dismissal: "
+        "requestDismissKeyguard asks the system to drop the "
+        "keyguard for this app, disableKeyguard is the "
+        "deprecated force version. Alarm/call apps have a "
+        "reason; combined with an exported showWhenLocked "
+        "activity (AH164) it's a surface other apps can push "
+        "past the lock screen.",
+        "Dismiss the keyguard only for a user-initiated "
+        "alarm/call flow, never on a background trigger.",
+        _KEYGUARD_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    finding = _method_rule(
+        "AH171", "Private/secret key export APIs in dex",
+        "The dex references PrivateKey/SecretKey.getEncoded(), "
+        "which returns raw key bytes. Keys that can be read "
+        "out can be copied out — AndroidKeyStore keys are "
+        "non-exportable precisely so this returns null there, "
+        "so a working call means the key lives in app memory. "
+        "PublicKey.getEncoded() is normal sharing and isn't "
+        "graded.",
+        "Keep private/secret keys in AndroidKeyStore and use "
+        "them through Cipher/Signature instead of exporting "
+        "the bytes.",
+        _KEY_EXPORT_APIS, per_file, hierarchy)
     if finding:
         findings.append(finding)
 

@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-129 rules. ids AH001 to AH167. every finding got severity, evidence,
+133 rules. ids AH001 to AH171. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -308,6 +308,13 @@ inside) also sniffed.
   bluetooth scan AH155 getScanResults medium, BSSID around you
   is location with extra steps, connection info / startScan
   low. reference level only, don't know user tap or background,
+  bypass shapes AH168-AH171 too: reflection AH168
+  setAccessible + getDeclared* same dex medium, alone low,
+  getDeclared* alone quiet, split dex stay low. vpn AH169
+  Builder.establish medium, prepare low. keyguard AH170
+  requestDismissKeyguard / disableKeyguard medium, reenable
+  quiet. key export AH171 PrivateKey/SecretKey.getEncoded
+  medium, raw key bytes out, PublicKey.getEncoded quiet
   don't pretend
   it parse string_ids/type_ids/field_ids/method_ids in every .dex,
   assets payload included. owner+name match, and subclass owner
@@ -543,7 +550,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-649 tests. they build own binary AXML (nsc/backup/fileprovider config
+664 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

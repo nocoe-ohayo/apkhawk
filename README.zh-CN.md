@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-129 条规则。id 从 AH001 到 AH167。每条 finding 有严重程度、
+133 条规则。id 从 AH001 到 AH171。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -273,6 +273,14 @@ pip install .
   low，getPackageInfo 查单个包没事。wifi/蓝牙扫描 AH155
   getScanResults medium，周围 BSSID 就是绕个弯的定位，
   connection info / startScan low。只是引用级，看不出是
+  绕过形状 AH168-AH171 也查：反射 AH168 setAccessible +
+  getDeclared* 同 dex medium，单有 low，只有 getDeclared*
+  没事，分开两个 dex 还是 low。vpn AH169
+  Builder.establish medium，prepare low。锁屏 AH170
+  requestDismissKeyguard / disableKeyguard medium，
+  reenable 没事。密钥导出 AH171
+  PrivateKey/SecretKey.getEncoded medium，原始密钥字节
+  就这么出来了，PublicKey.getEncoded 没事
   用户点的还是后台偷偷跑，不装
   它解析每个 .dex 的 string_ids/type_ids/field_ids/method_ids，
   assets 里的载荷也算。owner+name 匹配，子类 owner 通过
@@ -498,7 +506,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-649 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+664 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
 不需要样本二进制。
