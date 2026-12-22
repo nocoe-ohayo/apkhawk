@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-92 条规则。id 从 AH001 到 AH130。每条 finding 有严重程度、
+96 条规则。id 从 AH001 到 AH134。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -210,6 +210,18 @@ pip install .
   PackageManager.installPackage medium，createSession/abandon
   没事，SharedPreferences 的 commit 不是安装 commit，
   owner 匹配很重要
+  偷数据的形状 AH131-AH134 现在也查：剪贴板读 medium / 写
+  low AH131（EditText.getText 不是剪贴板，owner 匹配），录屏
+  AH132 MediaProjection createVirtualDisplay + 无障碍
+  takeScreenshot medium，光 createScreenCaptureIntent low，
+  DisplayManager 虚拟屏没事。敏感 content:// uri AH133：
+  sms/call_log/contacts/calendar 字符串 + 同一个 dex 里有
+  ContentResolver query/insert/update/delete 是 medium，光
+  uri 是 low，按 dex 配对，content://media 相册没事，证据只
+  写 authority 不带路径 id。用量/通知读取 AH134：
+  UsageStatsManager queryUsageStats/queryEvents 和
+  NotificationListenerService.getActiveNotifications medium，
+  发通知没事
   它解析每个 .dex 的 string_ids/type_ids/field_ids/method_ids，
   assets 里的载荷也算。owner+name 匹配，子类 owner 通过
   类层次解析，所以 MyWebView 的 bridge 也算。

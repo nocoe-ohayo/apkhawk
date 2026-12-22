@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-92 rules. ids AH001 to AH130. every finding got severity, evidence,
+96 rules. ids AH001 to AH134. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -238,6 +238,19 @@ inside) also sniffed.
   SmsManager sendTextMessage family medium, getDefault alone fine.
   mutable PendingIntent AH119: FLAG_MUTABLE + PendingIntent factory
   in same dex medium, flag alone low, FLAG_IMMUTABLE fine
+  data-stealing shapes AH131-AH134 now too: clipboard read
+  medium / write low AH131 (EditText.getText is not clipboard,
+  owner match), screen capture AH132 MediaProjection
+  createVirtualDisplay + accessibility takeScreenshot medium,
+  createScreenCaptureIntent alone low, DisplayManager virtual
+  display quiet. sensitive content:// uri AH133: sms/call_log/
+  contacts/calendar string + ContentResolver query/insert/
+  update/delete in same dex medium, uri alone low, pairing
+  per-dex, content://media gallery quiet, evidence authority
+  only no path id. usage/notification reading AH134:
+  UsageStatsManager queryUsageStats/queryEvents and
+  NotificationListenerService.getActiveNotifications medium,
+  posting notification quiet
   it parse string_ids/type_ids/field_ids/method_ids in every .dex,
   assets payload included. owner+name match, and subclass owner
   resolve through class hierarchy, so MyWebView bridge still count.

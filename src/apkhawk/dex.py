@@ -1,4 +1,5 @@
-"""DEX API-reference scanning (AH090-AH099, AH119, AH124-AH125).
+"""DEX API-reference scanning (AH090-AH099, AH119, AH124-AH125,
+AH131-AH134).
 
 This parses the dex id tables — string_ids, type_ids, field_ids,
 method_ids, plus class_defs for implemented interfaces — and matches
@@ -85,6 +86,16 @@ _RELEVANT_METHOD_NAMES = {
     # retaining the (owner, name) tuple is cheap, owner decides.
     "wipeData", "resetPassword", "lockNow", "setCameraDisabled",
     "commit", "installPackage",
+    # AH131 clipboard / AH132 screen capture / AH134 usage+notif.
+    # "getText"/"query" are everywhere; owner decides, as usual.
+    "getPrimaryClip", "getText", "setPrimaryClip", "setText",
+    "createScreenCaptureIntent", "createVirtualDisplay",
+    "takeScreenshot",
+    "queryUsageStats", "queryEvents", "queryAndAggregateUsageStats",
+    "getActiveNotifications",
+    # AH133 pairing: ContentResolver verbs next to a sensitive
+    # content:// string in the same dex.
+    "query", "insert", "update", "delete",
 }
 _RELEVANT_FIELD_NAMES = {
     "ALLOW_ALL_HOSTNAME_VERIFIER",
@@ -115,6 +126,10 @@ class DexRefs:
     interface_classes: set[str] = field(default_factory=set)
     # short strings that matched the weak-crypto watchlist, verbatim
     algo_strings: set[str] = field(default_factory=set)
+    # sensitive content:// authorities seen as string constants
+    # (AH133), normalized to scheme+authority — the path can
+    # carry ids and isn't evidence anyone needs.
+    content_uris: set[str] = field(default_factory=set)
     string_count: int = 0
     type_count: int = 0
     field_count: int = 0
@@ -338,8 +353,45 @@ def parse_dex(blob: bytes) -> DexRefs:
             raw = blob[pos:end]
             if _is_weak_algo_string(raw):
                 refs.algo_strings.add(raw.decode("ascii", errors="replace"))
+
+    # Sensitive content-provider URIs as string constants (AH133).
+    # Raw prefix check per string id, no decode unless it matches;
+    # a bad offset in an unreferenced string id must not turn a
+    # parseable dex into an error, so this scan skips instead of
+    # raising (the id tables above already validated what they
+    # actually reference).
+    for off in string_offsets:
+        if off >= len(blob):
+            continue
+        try:
+            _utf16_len, pos = _uleb128(blob, off)
+        except DexError:
+            continue
+        if blob[pos:pos + 10] != b"content://":
+            continue
+        end = blob.find(b"\x00", pos, pos + 160)
+        if end == -1:
+            continue
+        uri = blob[pos:end].decode("utf-8", errors="replace")
+        authority = uri[len("content://"):].split("/", 1)[0] \
+            .split("?", 1)[0].lower()
+        if authority in _SENSITIVE_AUTHORITIES:
+            refs.content_uris.add("content://" + authority)
     return refs
 
+
+# Content-provider authorities whose rows are other people's
+# private data: SMS/MMS, call log, contacts, calendar, browser
+# history, system settings. content://media is deliberately not
+# here — gallery access is a normal feature with its own
+# permission story. AH133.
+_SENSITIVE_AUTHORITIES = {
+    "sms", "mms", "mms-sms", "call_log",
+    "com.android.contacts", "contacts",
+    "com.android.calendar", "calendar",
+    "browser", "com.android.browser",
+    "settings", "com.android.providers.telephony",
+}
 
 # ---- weak-crypto string watchlist ----------------------------------------
 # Exact transformation/algorithm names. "RSA/ECB/PKCS1Padding" is the
@@ -501,6 +553,48 @@ _INSTALL_APIS = {
      "commit"): "medium",
     ("Landroid/content/pm/PackageManager;",
      "installPackage"): "medium",
+}
+
+
+# Clipboard. Reading is the steal (passwords, OTPs, wallet
+# addresses people copied); writing is the swap (replace a copied
+# crypto address with the attacker's). Android 10+ restricts
+# background reads, foreground reads still work fine.
+_CLIPBOARD_APIS = {
+    ("Landroid/content/ClipboardManager;", "getPrimaryClip"): "medium",
+    ("Landroid/content/ClipboardManager;", "getText"): "medium",
+    ("Landroid/text/ClipboardManager;", "getText"): "medium",
+    ("Landroid/content/ClipboardManager;", "setPrimaryClip"): "low",
+    ("Landroid/content/ClipboardManager;", "setText"): "low",
+    ("Landroid/text/ClipboardManager;", "setText"): "low",
+}
+# Screen capture. createScreenCaptureIntent is just asking;
+# MediaProjection.createVirtualDisplay is the capture running.
+# DisplayManager.createVirtualDisplay is casting/virtual-display
+# plumbing and deliberately not here. AccessibilityService.
+# takeScreenshot needs an enabled accessibility service (AH020
+# grades the declaration; this is the code actually grabbing).
+_SCREEN_CAPTURE_APIS = {
+    ("Landroid/media/projection/MediaProjectionManager;",
+     "createScreenCaptureIntent"): "low",
+    ("Landroid/media/projection/MediaProjection;",
+     "createVirtualDisplay"): "medium",
+    ("Landroid/accessibilityservice/AccessibilityService;",
+     "takeScreenshot"): "medium",
+}
+# App-usage + notification-content reading. PACKAGE_USAGE_STATS
+# (AH020) and the notification-listener declaration say the app
+# may; these refs say the code does. Which apps the user runs
+# and what their notifications say is profiling-grade data.
+_SURVEILLANCE_APIS = {
+    ("Landroid/app/usage/UsageStatsManager;",
+     "queryUsageStats"): "medium",
+    ("Landroid/app/usage/UsageStatsManager;",
+     "queryEvents"): "medium",
+    ("Landroid/app/usage/UsageStatsManager;",
+     "queryAndAggregateUsageStats"): "medium",
+    ("Landroid/service/notification/NotificationListenerService;",
+     "getActiveNotifications"): "medium",
 }
 
 # Public shared storage: anything written there is readable by
@@ -1091,6 +1185,99 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
         "Install only packages you fetched over pinned HTTPS and "
         "verified; expect Play policy questions.",
         _INSTALL_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+
+    finding = _method_rule(
+        "AH131", "Clipboard access APIs referenced in dex",
+        "The dex references ClipboardManager read/write APIs. "
+        "Reading the clipboard harvests whatever the user last "
+        "copied — passwords, OTPs, wallet addresses; writing it "
+        "is how copied crypto addresses get swapped. Paste "
+        "features and password managers have a reason, and "
+        "Android 10+ blocks background reads, but a foreground "
+        "read still sees everything.",
+        "Only touch the clipboard on an explicit user action "
+        "(paste button), and never read it on launch/resume.",
+        _CLIPBOARD_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    finding = _method_rule(
+        "AH132", "Screen capture APIs referenced in dex",
+        "The dex references MediaProjection / accessibility "
+        "screenshot APIs — code that can capture the screen, "
+        "other apps included. Screen recording and remote-"
+        "support apps do this on purpose (with the system "
+        "consent dialog); spyware does it too. Reference-level: "
+        "it doesn't show whether the consent flow is honoured.",
+        "Capture only behind the system consent dialog, show a "
+        "persistent indicator while capturing, and stop when "
+        "the feature ends.",
+        _SCREEN_CAPTURE_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    # AH133 sensitive content-provider URIs. The string alone is
+    # a constant somebody shipped (low); the same dex also
+    # referencing ContentResolver query/insert/update/delete is
+    # the shape of actually reading SMS/contacts/call-log rows
+    # (medium). Pairing is per-dex, same as AH093 — a URI in
+    # classes2.dex and a resolver call in classes.dex is not
+    # evidence about either.
+    uri_hits, uri_severities, uri_notes = _Hits(), [], []
+    _RESOLVER_VERBS = ("query", "insert", "update", "delete")
+    for where, refs in per_file.items():
+        if not refs.content_uris:
+            continue
+        verbs = sorted({
+            name for owner, name in refs.methods
+            if name in _RESOLVER_VERBS and hierarchy.resolve(
+                owner, name,
+                {("Landroid/content/ContentResolver;", name): None})})
+        for uri in sorted(refs.content_uris):
+            uri_hits.add(uri, where)
+        if verbs:
+            uri_severities.append("medium")
+            uri_notes.append(
+                "sensitive content:// authorities sit in the same "
+                "dex as ContentResolver."
+                + "/".join(verbs)
+                + " — that is code shaped to read/write SMS, "
+                "contacts, call log or similar provider rows")
+        else:
+            uri_severities.append("low")
+            uri_notes.append(
+                "sensitive content:// authority strings are "
+                "shipped in the dex (no ContentResolver call in "
+                "the same dex, so it may be a dead constant)")
+    if uri_hits:
+        findings.append(Finding(
+            "AH133", _max_severity(uri_severities),
+            "Sensitive content-provider URIs in dex",
+            "Provider access worth a look: "
+            + "; ".join(dict.fromkeys(uri_notes))
+            + ". The matching runtime permission still gates the "
+            "rows; this says the code path exists.",
+            uri_hits.evidence(),
+            "Read only the provider your feature needs, with "
+            "the permission declared and consented; drop dead "
+            "URI constants."))
+
+    finding = _method_rule(
+        "AH134", "App-usage / notification reading APIs in dex",
+        "The dex references UsageStatsManager queries or "
+        "NotificationListenerService.getActiveNotifications: "
+        "code that reads which apps the user runs, or the "
+        "content of their notifications (OTPs included). "
+        "Digital-wellbeing and notification-mirroring apps have "
+        "a reason; ad SDKs quietly profiling app usage are the "
+        "other common story.",
+        "Collect usage/notification data only for a feature "
+        "the user turned on, keep it on-device where possible, "
+        "and say so in the privacy policy.",
+        _SURVEILLANCE_APIS, per_file, hierarchy)
     if finding:
         findings.append(finding)
 
