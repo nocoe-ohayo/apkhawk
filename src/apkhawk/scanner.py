@@ -861,6 +861,7 @@ def _extra_manifest_findings(archive, infos, primary, scan_secrets):
     nsc_reference = None
     backup_refs = []
     backup_active = False
+    fp_refs = []
     for n, info in enumerate(copies):
         if n >= 32 or spent + info.file_size > 32 * 1024 * 1024:
             findings.append(Finding(
@@ -895,7 +896,10 @@ def _extra_manifest_findings(archive, infos, primary, scan_secrets):
                 backup_refs.append(pair)
         if as_bool(other.application.get("allowBackup")) is not False:
             backup_active = True
-    return findings, nsc_reference, backup_refs, backup_active
+        for ref in other.file_provider_refs:
+            if ref not in fp_refs:
+                fp_refs.append(ref)
+    return findings, nsc_reference, backup_refs, backup_active, fp_refs
 
 
 def _scan_apk(path: Path, *, scan_secrets: bool,
@@ -944,6 +948,7 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
             result.findings.extend(_manifest_secret_findings(manifest))
         extra_nsc = None
         extra_backup_refs, extra_backup_active = [], False
+        extra_fp_refs = []
         if dup_names:
             sample = ", ".join(_safe_name(n) for n in dup_names[:5])
             result.findings.append(Finding(
@@ -955,7 +960,8 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
                 sample,
                 "Rebuild the APK without duplicate entries."))
             (extra_findings, extra_nsc, extra_backup_refs,
-             extra_backup_active) = _extra_manifest_findings(
+             extra_backup_active, extra_fp_refs) = \
+                _extra_manifest_findings(
                 archive, infos, manifest_info, scan_secrets)
             result.findings.extend(extra_findings)
             result.findings = _dedupe_findings(result.findings)
@@ -1001,6 +1007,10 @@ def _scan_apk(path: Path, *, scan_secrets: bool,
             extra_active=extra_backup_active)
         result.findings.extend(backup_findings)
         result.metadata["backup_rules"] = backup_meta
+        fp_findings, fp_meta = _file_provider_findings(
+            archive, infos, manifest, extra_refs=extra_fp_refs)
+        result.findings.extend(fp_findings)
+        result.metadata["file_provider_paths"] = fp_meta
         result.findings.extend(_signing_findings(result.metadata["signing"]))
         native_findings, native_meta, hardening_meta = \
             _native_findings(path, archive, infos, manifest)
@@ -1856,6 +1866,124 @@ def _extension_findings(archive: zipfile.ZipFile,
     return findings, detail
 
 
+# ---- privacy manifest (AH126) ---------------------------------------------
+# PrivacyInfo.xcprivacy is the app's own declaration of tracking
+# and collected data. Nobody read it: an app could declare
+# NSPrivacyTracking=true (and list the tracking domains) while
+# the Info.plist had no NSUserTrackingUsageDescription for the
+# ATT prompt, and the scan said nothing. Missing manifest is NOT
+# flagged — only certain SDKs/apps are required to ship one, and
+# offline we can't know if this one is.
+
+_PRIVACY_SENSITIVE_SUFFIXES = (
+    "PreciseLocation", "Health", "PaymentInfo", "CreditInfo",
+    "OtherFinancialInfo", "SensitiveInfo", "BrowsingHistory")
+_MAX_PRIVACY_MANIFESTS = 32
+
+
+def _privacy_manifest_findings(archive, infos, primary_plist):
+    """AH126 over every PrivacyInfo.xcprivacy in the bundle
+    (main app, frameworks, extensions — SDK manifests count)."""
+    entries = [i for i in infos
+               if i.filename.startswith("Payload/")
+               and i.filename.rsplit("/", 1)[-1]
+               == "PrivacyInfo.xcprivacy"]
+    findings: list[Finding] = []
+    meta: list[dict] = []
+    if len(entries) > _MAX_PRIVACY_MANIFESTS:
+        findings.append(Finding(
+            "AH080", "medium",
+            "Scan incomplete: extra privacy manifests not checked",
+            f"{len(entries)} PrivacyInfo.xcprivacy files; only "
+            f"the first {_MAX_PRIVACY_MANIFESTS} were checked.",
+            "Payload/",
+            "Inspect the extra privacy manifests separately."))
+        entries = entries[:_MAX_PRIVACY_MANIFESTS]
+    has_att_string = bool(
+        primary_plist.get("NSUserTrackingUsageDescription"))
+    seen_paths: set[str] = set()
+    for info in entries:
+        shown = _safe_name(info.filename)
+        try:
+            blob = _read_bounded(archive, info, _MAX_MANIFEST_BYTES)
+            doc = _plist_dict(blob, info.filename)
+        except (ValueError, *_ZIP_ERRORS):
+            findings.append(Finding(
+                "AH080", "medium",
+                "Scan incomplete: privacy manifest unreadable",
+                f"{shown} could not be read/parsed, so its "
+                "tracking/data declarations went unchecked.",
+                shown, "Rebuild the IPA and rescan."))
+            continue
+        tracking = as_bool(doc.get("NSPrivacyTracking")) is True
+        domains = [d for d in doc.get("NSPrivacyTrackingDomains")
+                   or [] if isinstance(d, str)]
+        collected = []
+        sensitive_linked = []
+        for item in doc.get("NSPrivacyCollectedDataTypes") or []:
+            if not isinstance(item, dict):
+                continue
+            dtype = str(item.get("NSPrivacyCollectedDataType")
+                        or "")
+            short = dtype.rsplit("NSPrivacyCollectedDataType", 1)[-1] \
+                or dtype
+            if short:
+                collected.append(short)
+            if short.endswith(_PRIVACY_SENSITIVE_SUFFIXES) and (
+                    as_bool(item.get(
+                        "NSPrivacyCollectedDataTypeLinked"))
+                    or as_bool(item.get(
+                        "NSPrivacyCollectedDataTypeTracking"))):
+                sensitive_linked.append(short)
+        accessed = doc.get("NSPrivacyAccessedAPITypes")
+        if shown not in seen_paths:
+            seen_paths.add(shown)
+            meta.append({
+                "path": shown, "tracking": tracking,
+                "tracking_domains": [_safe_name(d)
+                                     for d in domains[:20]],
+                "collected_data_types": sorted(set(collected))[:30],
+                "accessed_api_categories":
+                    len(accessed) if isinstance(accessed, list)
+                    else 0,
+            })
+        if tracking:
+            findings.append(Finding(
+                "AH126", "low" if has_att_string else "medium",
+                "Privacy manifest declares tracking",
+                f"{shown} sets NSPrivacyTracking=true"
+                + (f" with {len(domains)} tracking domain(s): "
+                   + ", ".join(_safe_name(d) for d in domains[:5])
+                   if domains else "")
+                + (". NSUserTrackingUsageDescription is present, "
+                   "so the ATT prompt has its string; the question "
+                   "is whether tracking is really needed."
+                   if has_att_string else
+                   ", but Info.plist has no "
+                   "NSUserTrackingUsageDescription — the ATT "
+                   "prompt has no explanation string, which is "
+                   "both a review rejection shape and a sign the "
+                   "tracking declaration and the app disagree."),
+                shown,
+                "Drop tracking (and the domains) or declare it "
+                "properly with an ATT usage string."))
+        elif sensitive_linked:
+            findings.append(Finding(
+                "AH126", "low",
+                "Privacy manifest: sensitive data collected, "
+                "linked/tracked",
+                f"{shown} declares collecting "
+                + ", ".join(sorted(set(sensitive_linked)))
+                + " linked to the user or used for tracking. "
+                "That's the app's own declaration, not a guess — "
+                "make sure the privacy label and the actual "
+                "network traffic agree with it.",
+                shown,
+                "Collect less, unlink it, or make sure consent "
+                "and the privacy label cover it."))
+    return findings, meta
+
+
 def _scan_ipa(path: Path, *, scan_secrets: bool,
               include_sdks: bool = False,
               include_endpoints: bool = False) -> ScanResult:
@@ -1935,6 +2063,9 @@ def _scan_ipa(path: Path, *, scan_secrets: bool,
         extension_findings, extension_detail = _extension_findings(
             archive, infos, names)
         findings.extend(extension_findings)
+        privacy_findings, privacy_meta = \
+            _privacy_manifest_findings(archive, infos, primary_plist)
+        findings.extend(privacy_findings)
 
         manifest = Manifest(
             package=str(primary_plist.get("CFBundleIdentifier") or ""),
@@ -2038,6 +2169,7 @@ def _scan_ipa(path: Path, *, scan_secrets: bool,
             "frameworks": [_safe_name(f) for f in frameworks[:50]],
             "app_extensions": [_safe_name(e) for e in extensions[:50]],
             "app_extension_checks": extension_detail,
+            "privacy_manifests": privacy_meta,
             "provisioning_profiles": profiles,
             "code_signature_present": (
                 f"Payload/{primary_app}/_CodeSignature/CodeResources"
@@ -3485,6 +3617,104 @@ def _backup_rule_findings(archive, infos, manifest,
                     "them in noBackupFilesDir / encrypted "
                     "storage) and re-check both channels."))
     meta["sensitive_includes"] = meta["sensitive_includes"][:20]
+    return findings, meta
+
+
+
+# ---- FileProvider paths (AH120) -------------------------------------------
+# grantUriPermissions on an exported provider is AH031, but the
+# normal setup (exported=false + grants) is only as scoped as the
+# paths file: <root-path path="."> makes every file on the device
+# grantable, <external-path path="."> the whole shared storage,
+# and a "../" segment walks out of the base the tag names. The
+# referenced file is opened like NSC/backup; an unreferenced
+# paths sample in res/xml is inactive and not graded.
+
+_FP_BROAD = {
+    # tag -> severity when path is the whole base ("." / "" / "/")
+    "root-path": "high",
+    "external-path": "medium",
+    "external-media-path": "low",
+    "external-files-path": "low",
+    "external-cache-path": "low",
+    "files-path": "low",
+    "cache-path": "low",
+}
+_FP_WHY = {
+    "root-path": "the root of the device filesystem",
+    "external-path": "the whole shared external storage",
+    "external-media-path": "the app's whole media directory",
+    "external-files-path": "the app's whole external files dir",
+    "external-cache-path": "the app's whole external cache dir",
+    "files-path": "the app's whole internal files dir",
+    "cache-path": "the app's whole cache dir",
+}
+
+
+def _file_provider_findings(archive, infos, manifest,
+                            extra_refs=()):
+    """AH120 over the referenced FileProvider paths file(s)."""
+    refs = list(manifest.file_provider_refs)
+    for ref in extra_refs:
+        if ref not in refs:
+            refs.append(ref)
+    meta = {"referenced": bool(refs), "files": [], "checked": False,
+            "entries": []}
+    if not refs:
+        return [], meta
+    roots, findings, load_meta = _referenced_xml(
+        archive, infos, refs, ("paths",),
+        label="FileProvider paths",
+        likely_words=("file", "path", "provider"))
+    meta["files"] = load_meta["files"]
+    meta["checked"] = load_meta["checked"]
+    reported: set[tuple] = set()
+    for name, root in roots:
+        shown = _safe_name(name)
+        for node in root.children:
+            tag = node.name
+            if tag not in _FP_BROAD:
+                continue
+            raw_path = str(node.attrs.get("path") or "")
+            path = raw_path.strip().replace("\\", "/")
+            if len(meta["entries"]) < 50:
+                meta["entries"].append(
+                    {"file": shown, "tag": tag,
+                     "path": _safe_name(path)})
+            broad = path in ("", ".", "./", "/")
+            traversal = ".." in path.split("/")
+            if tag == "root-path" and not broad and not traversal:
+                severity, why = "medium", (
+                    "root-path reaches outside the app sandbox "
+                    f"({path}); anything under it is grantable")
+            elif traversal:
+                severity, why = "medium", (
+                    f"path {path!r} contains a '..' segment, so "
+                    f"the grantable root walks out of the "
+                    f"{tag} base it names")
+            elif broad:
+                severity, why = _FP_BROAD[tag], (
+                    f"{tag} with path={raw_path or '(empty)'!r} "
+                    f"makes {_FP_WHY[tag]} grantable")
+            else:
+                continue  # scoped subdir: the recommended shape
+            key = (shown, tag, path)
+            if key in reported:
+                continue
+            reported.add(key)
+            findings.append(Finding(
+                "AH120", severity,
+                f"FileProvider path too broad: {tag}",
+                f"{shown}: {why}. FileProvider grants are "
+                "supposed to hand out one file at a time; a root "
+                "this wide means any URI the app can be talked "
+                "into granting (intent extras, deep links) can "
+                "reach far more than the one file it meant to "
+                "share.",
+                f"{shown} <{tag} path={raw_path!r}/>",
+                "Scope the path to the subdirectory you actually "
+                "share (e.g. path=\"shared/\"), and never use "
+                "root-path."))
     return findings, meta
 
 

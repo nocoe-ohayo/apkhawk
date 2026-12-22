@@ -1,4 +1,4 @@
-"""DEX API-reference scanning (AH090-AH099, AH119).
+"""DEX API-reference scanning (AH090-AH099, AH119, AH124-AH125).
 
 This parses the dex id tables — string_ids, type_ids, field_ids,
 method_ids, plus class_defs for implemented interfaces — and matches
@@ -80,6 +80,11 @@ _RELEVANT_METHOD_NAMES = {
     "sendTextMessage", "sendMultipartTextMessage", "sendDataMessage",
     "getActivity", "getActivities", "getService", "getBroadcast",
     "getForegroundService",
+    # AH124 device admin / AH125 package installer. "commit" is a
+    # common name (SharedPreferences.Editor.commit in every app);
+    # retaining the (owner, name) tuple is cheap, owner decides.
+    "wipeData", "resetPassword", "lockNow", "setCameraDisabled",
+    "commit", "installPackage",
 }
 _RELEVANT_FIELD_NAMES = {
     "ALLOW_ALL_HOSTNAME_VERIFIER",
@@ -475,6 +480,29 @@ _SMS_APIS = {
      "sendMultipartTextMessage"): "medium",
     ("Landroid/telephony/gsm/SmsManager;", "sendDataMessage"): "medium",
 }
+# Device-admin actions. isAdminActive and friends are reads and
+# stay out; these change the device. wipe/reset are the ones that
+# ruin someone's day, lock/camera are policy enforcement.
+_DEVICE_ADMIN_APIS = {
+    ("Landroid/app/admin/DevicePolicyManager;", "wipeData"): "medium",
+    ("Landroid/app/admin/DevicePolicyManager;",
+     "resetPassword"): "medium",
+    ("Landroid/app/admin/DevicePolicyManager;", "lockNow"): "low",
+    ("Landroid/app/admin/DevicePolicyManager;",
+     "setCameraDisabled"): "low",
+}
+# Actually installing a package, as opposed to asking nicely with
+# REQUEST_INSTALL_PACKAGES (AH020). Session.commit is the modern
+# PackageInstaller path; installPackage is the deprecated
+# signature-level one that only works for privileged builds.
+# createSession/abandon alone are setup/cleanup, not graded.
+_INSTALL_APIS = {
+    ("Landroid/content/pm/PackageInstaller$Session;",
+     "commit"): "medium",
+    ("Landroid/content/pm/PackageManager;",
+     "installPackage"): "medium",
+}
+
 # Public shared storage: anything written there is readable by
 # every app with storage access (and survives uninstall). The
 # app-specific getExternalFilesDir is the safe one and stays out.
@@ -1038,5 +1066,32 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
             pi_hits.evidence(),
             "Use FLAG_IMMUTABLE unless the holder must fill in the "
             "intent, and scope mutable ones to explicit components."))
+
+    finding = _method_rule(
+        "AH124", "Device-admin action APIs referenced in dex",
+        "The dex references DevicePolicyManager actions (wipe, "
+        "password reset, lock, camera disable). These only work "
+        "for an active device/profile admin, so the code path is "
+        "either an MDM feature or dead weight — but if the user "
+        "ever grants admin, this is what it can do to the device.",
+        "Keep only the policies the product enforces; wipe/reset "
+        "deserve an explicit user-facing explanation.",
+        _DEVICE_ADMIN_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    finding = _method_rule(
+        "AH125", "Package-install APIs referenced in dex",
+        "The dex references PackageInstaller session commit / "
+        "PackageManager.installPackage: code that installs other "
+        "packages, not just a permission asking to. App stores, "
+        "MDM agents and self-updaters do this on purpose; "
+        "droppers do it too. Reference-level: it doesn't show "
+        "where the APK being installed comes from.",
+        "Install only packages you fetched over pinned HTTPS and "
+        "verified; expect Play policy questions.",
+        _INSTALL_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
 
     return findings

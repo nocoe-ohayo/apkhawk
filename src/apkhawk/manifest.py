@@ -71,6 +71,10 @@ def manifest_from_tree(root: ElementNode) -> Manifest:
     for el in root.find_all("permission"):
         m.defined_permissions.append({k: str(v) for k, v in el.attrs.items()})
 
+    for el in root.find_all("instrumentation"):
+        m.instrumentations.append(
+            {k: str(v) for k, v in el.attrs.items()})
+
     for el in root.find_all("uses-feature"):
         name = str(el.attrs.get("name") or "")
         if name and name not in m.features:
@@ -112,6 +116,8 @@ def manifest_from_tree(root: ElementNode) -> Manifest:
         app_permission = app.attrs.get("permission")
         app_enabled = as_bool(app.attrs.get("enabled"))
         for child in app.children:
+            if child.name == "profileable":
+                m.profileable_entries.append(dict(child.attrs))
             if child.name in _COMPONENT_TAGS:
                 comp = _component(child)
                 # Per-copy context: a component from a disabled or
@@ -140,6 +146,13 @@ def manifest_from_tree(root: ElementNode) -> Manifest:
             # can't be resolved without resources.arsc.
             if isinstance(value, str) and value:
                 m.meta_data_entries.append({"name": name, "value": value})
+            # FileProvider paths live in a res/xml file the meta-data
+            # points at with android:resource, not android:value.
+            # AndroidX kept the old support-library meta-data name.
+            if name == "android.support.FILE_PROVIDER_PATHS":
+                ref = el.attrs.get("resource")
+                if ref and str(ref) not in m.file_provider_refs:
+                    m.file_provider_refs.append(str(ref))
     return m
 
 

@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-81 rules. ids AH001 to AH119. every finding got severity, evidence,
+88 rules. ids AH001 to AH126. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -144,6 +144,22 @@ inside) also sniffed.
   and private data, can't remove later without breaking updates.
   sharedUserMaxSdkVersion phase-out cap is low, cap below minSdk
   never apply so not flagged. persistent=true low too
+- fileprovider paths AH120, file actually opened: root-path
+  path="." high (whole filesystem grantable), root-path subdir
+  and external-path "." medium, files/cache-path "." low,
+  "../" segment walking out of the named base medium. scoped
+  subdir quiet, unreferenced paths sample not graded, missing
+  referenced file AH080. json metadata file_provider_paths
+- shipped dev surface AH121/AH122: <profileable shell="true">
+  medium, shell can profile release build without debuggable,
+  shell=false quiet. <instrumentation> in shipped apk low,
+  targeting another package medium, it still take adb to run,
+  hygiene not remote hole
+- signature-only permission request AH123: INSTALL_PACKAGES /
+  READ_LOGS / BIND_* in uses-permission, third-party never
+  granted those, system build or copy-paste. REQUEST_ versions
+  obtainable, not this rule. usage access + write-settings
+  special permission now counted too
 - network config AH070-AH075, deep now: cleartext per scope (domains
   named in evidence, loopback-only is low), trusting user CA,
   pin-set expired / expiring in 30 days / unreadable expiration
@@ -251,6 +267,14 @@ which extension. broken extension plist is AH080, not dead scan:
 - UIFileSharingEnabled documents exposed, custom URL scheme anyone
   can claim, privacy usage keys inventory
 - key files in bundle: .p12/.pfx, .key, .pem
+- privacy manifest AH126: PrivacyInfo.xcprivacy actually read,
+  main app + frameworks + extensions. NSPrivacyTracking=true
+  medium when no NSUserTrackingUsageDescription for ATT prompt,
+  low when string present, tracking domains named. sensitive
+  collected type (precise location, health, payment...) linked
+  or tracked low. no privacy manifest not flagged, only some
+  apps/sdk required ship one, offline can't know. broken one
+  AH080. json metadata privacy_manifests
 - plus same secret grep + http endpoint + --endpoints pass over
   every bundle file. GoogleService-Info.plist key downgraded low,
   same as google-services.json, it ship by design
@@ -394,7 +418,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-412 tests. they build own binary AXML (nsc/backup config
+448 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

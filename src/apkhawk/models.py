@@ -113,6 +113,14 @@ class Manifest:
     # dict holds one value, the other copy's rules file still exists
     # and still gets parsed by the scanner (AH076/AH079).
     backup_rule_refs: list[tuple[str, str]] = field(default_factory=list)
+    # <profileable> children of <application> (AH121) and root
+    # <instrumentation> elements (AH122): neither is a component,
+    # so both used to fall out of the parse entirely.
+    profileable_entries: list[dict[str, Any]] = field(default_factory=list)
+    instrumentations: list[dict[str, Any]] = field(default_factory=list)
+    # android:resource refs from FILE_PROVIDER_PATHS meta-data
+    # (AH120); the paths file itself is opened by the scanner.
+    file_provider_refs: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {

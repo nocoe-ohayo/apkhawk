@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-81 条规则。id 从 AH001 到 AH119。每条 finding 有严重程度、
+88 条规则。id 从 AH001 到 AH126。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -120,6 +120,20 @@ pip install .
 - sharedUserId AH008：早废弃了，同签名 app 共享进程和私有数据，
   之后想删还会断更新。sharedUserMaxSdkVersion 退出上限是 low，
   上限低于 minSdk 永远不生效就不报。persistent=true 也是 low
+- fileprovider 路径 AH120，文件真打开了：root-path
+  path="." high（整个文件系统可授权），root-path 子目录和
+  external-path "." medium，files/cache-path "." low，
+  "../" 走出命名 base 是 medium。 scoped 子目录没事，
+  没被引用的 paths 样例不查，引用的文件缺失是 AH080。
+  json 元数据 file_provider_paths
+- 出厂 dev 表面 AH121/AH122：<profileable shell="true">
+  medium，不 debuggable 也能被 shell profile，shell=false
+  没事。出厂 apk 里带 <instrumentation> low，指向别的包
+  medium，还得 adb 才能跑，是卫生问题不是远程洞
+- 签名级权限申请 AH123：uses-permission 里写
+  INSTALL_PACKAGES / READ_LOGS / BIND_*，第三方永远拿不到，
+  要么系统版要么复制粘贴。REQUEST_ 版本拿得到，不算这条。
+  usage access + write-settings 特殊权限现在也算了
 - 网络配置 AH070-AH075，现在深查：按 scope 报明文（证据里写
   域名，只放 loopback 是 low）、信任用户 CA、pin-set 过期 /
   30 天内到期 / expiration 读不懂（pin 过期 app 不会坏，
@@ -176,7 +190,13 @@ pip install .
   目录没事。发短信 AH099：SmsManager sendTextMessage 一家
   medium，光 getDefault 没事。可变 PendingIntent AH119：
   FLAG_MUTABLE + PendingIntent 工厂在同一个 dex 是 medium，
-  光 flag 是 low，FLAG_IMMUTABLE 没事
+  光 flag 是 low，FLAG_IMMUTABLE 没事。设备管理员 AH124：
+  DevicePolicyManager wipeData/resetPassword medium，
+  lockNow/setCameraDisabled low，isAdminActive 只读没事。
+  安装代码 AH125：PackageInstaller Session.commit /
+  PackageManager.installPackage medium，createSession/abandon
+  没事，SharedPreferences 的 commit 不是安装 commit，
+  owner 匹配很重要
   它解析每个 .dex 的 string_ids/type_ids/field_ids/method_ids，
   assets 里的载荷也算。owner+name 匹配，子类 owner 通过
   类层次解析，所以 MyWebView 的 bridge 也算。
@@ -220,6 +240,13 @@ finding 标题会写是哪个 extension。extension 的 plist
 - UIFileSharingEnabled 文档暴露、谁都能抢的自定义 URL scheme、
   隐私 usage key 清单
 - bundle 里的 key 文件：.p12/.pfx、.key、.pem
+- 隐私清单 AH126：PrivacyInfo.xcprivacy 真读了，主 app +
+  frameworks + extensions。NSPrivacyTracking=true 且没有
+  NSUserTrackingUsageDescription 给 ATT 弹窗是 medium，
+  有字符串 low，tracking 域名会点名。敏感收集类型
+  （精确位置、健康、支付……）linked 或 tracked 是 low。
+  没有隐私清单不报，只有部分 app/sdk 必须带，离线判断不了。
+  坏了是 AH080。json 元数据 privacy_manifests
 - 外加对每个 bundle 文件同样的密钥 grep + http endpoint +
   --endpoints。GoogleService-Info.plist 的 key 降到 low，
   跟 google-services.json 一样，它本来就该发
@@ -359,7 +386,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-412 个测试。它们自己搭二进制 AXML（nsc/backup 配置也算）、
+448 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
 不需要样本二进制。

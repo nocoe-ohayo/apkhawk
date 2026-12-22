@@ -82,6 +82,43 @@ SPECIAL_PERMISSIONS = {
         "medium",
         "Full-screen intents can hijack the lock screen experience.",
     ),
+    # App-op specials: no runtime prompt, user flips them in
+    # Settings, which is exactly why they were easy to miss here.
+    "android.permission.PACKAGE_USAGE_STATS": (
+        "medium",
+        "Usage access: can see which apps the user runs and when.",
+    ),
+    "android.permission.WRITE_SETTINGS": (
+        "low",
+        "Can modify system settings (brightness, timeouts, ...).",
+    ),
+}
+
+# Signature/development-level platform permissions. An ordinary
+# third-party app is never granted these at install or runtime
+# (a few development ones can be adb-granted), so asking for them
+# in <uses-permission> is either a system/privileged build, dead
+# copy-paste, or someone hoping. AH123. BIND_* requested the same
+# way is the same story and handled by prefix there — as a
+# service's android:permission they are legit and not this rule.
+_SIGNATURE_ONLY_REQUESTS = {
+    "android.permission.INSTALL_PACKAGES",
+    "android.permission.DELETE_PACKAGES",
+    "android.permission.CLEAR_APP_CACHE",
+    "android.permission.READ_LOGS",
+    "android.permission.WRITE_SECURE_SETTINGS",
+    "android.permission.DUMP",
+    "android.permission.MASTER_CLEAR",
+    "android.permission.UPDATE_DEVICE_STATS",
+    "android.permission.MANAGE_USERS",
+    "android.permission.INTERACT_ACROSS_USERS",
+    "android.permission.INTERACT_ACROSS_USERS_FULL",
+    "android.permission.READ_PRIVILEGED_PHONE_STATE",
+    "android.permission.BATTERY_STATS",
+    "android.permission.DEVICE_POWER",
+    "android.permission.SET_TIME",
+    "android.permission.ACCESS_CHECKIN_PROPERTIES",
+    "android.permission.ACCOUNT_MANAGER",
 }
 
 # Signature-level BIND_* permissions: meaningless in <uses-permission>
@@ -1017,6 +1054,73 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
                     "permission (and the specialUse subtype "
                     "property), or drop the type.",
                 ))
+
+    # ---- shipped test/dev surface (AH121/AH122) ------------------------------
+    # <profileable android:shell="true"> lets the shell profile a
+    # release build (perfetto/simpleperf) without debuggable.
+    # shell=false/absent is app-only profiling, normal. enabled
+    # defaults true; an explicit false switches the element off.
+    for entry in m.profileable_entries:
+        if as_bool(entry.get("shell")) and \
+                as_bool(entry.get("enabled")) is not False:
+            findings.append(_f(
+                "AH121", "medium",
+                "Release build is shell-profileable",
+                "<profileable android:shell=\"true\"> lets anyone "
+                "with adb shell access profile this build "
+                "(CPU traces, heap activity) even though it isn't "
+                "debuggable. Useful while chasing a jank bug, not "
+                "something to ship by accident.",
+                "application/profileable/@shell=true",
+                "Remove the profileable element (or set "
+                "android:shell=\"false\") in release builds.",
+            ))
+            break
+    # <instrumentation> is the test harness declaration. In a
+    # shipped APK it means test code (or a runner aimed at
+    # another package) rode along; running it still needs adb,
+    # so this is a hygiene signal, not a remote hole.
+    for inst in m.instrumentations:
+        target = str(inst.get("targetPackage") or "")
+        name = str(inst.get("name") or "(unnamed)")
+        foreign = bool(target) and bool(m.package) \
+            and target != m.package
+        findings.append(_f(
+            "AH122", "medium" if foreign else "low",
+            f"Instrumentation declared: {name}",
+            "This APK declares an <instrumentation> test harness"
+            + (f" targeting {target}, a different package than "
+               f"this app ({m.package})." if foreign else
+               f" targeting {target or 'its own package'}.")
+            + " Instrumentation normally lives in a separate test "
+            "APK; in the shipped build it's leftover test surface "
+            "(it still takes adb to run it).",
+            f"instrumentation {name} targetPackage={target or '-'}",
+            "Move instrumentation to the test APK; don't ship it "
+            "in the release build.",
+        ))
+
+    # ---- signature-only permission requests (AH123) -------------------------
+    sig_only = sorted(
+        p for p in perms
+        if p in _SIGNATURE_ONLY_REQUESTS
+        or p.startswith("android.permission.BIND_"))
+    if sig_only:
+        findings.append(_f(
+            "AH123", "low",
+            "Signature-only permissions requested",
+            "These are signature/development-level platform "
+            "permissions; an ordinary third-party app is never "
+            "granted them at install or runtime: "
+            + ", ".join(p.rsplit(".", 1)[-1] for p in sig_only)
+            + ". Either this is a system/privileged build (fine, "
+            "say so), dead copy-paste, or the app is hoping. "
+            "REQUEST_INSTALL_PACKAGES and friends are the "
+            "obtainable versions and are graded separately.",
+            ", ".join(sig_only),
+            "Drop them, or document that this build is meant to "
+            "be preinstalled as a privileged app.",
+        ))
 
     # ---- odds and ends -------------------------------------------------------
     if not m.package:
