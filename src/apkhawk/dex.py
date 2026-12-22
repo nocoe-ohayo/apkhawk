@@ -1,5 +1,5 @@
 """DEX API-reference scanning (AH090-AH099, AH119, AH124-AH125,
-AH131-AH134, AH144-AH147).
+AH131-AH134, AH144-AH147, AH152-AH155).
 
 This parses the dex id tables — string_ids, type_ids, field_ids,
 method_ids, plus class_defs for implemented interfaces — and matches
@@ -106,6 +106,16 @@ _RELEVANT_METHOD_NAMES = {
     "getPassword", "peekAuthToken", "getAuthToken",
     "getAccounts", "getAccountsByType",
     "getAccountsByTypeAndFeatures",
+    # AH152-AH155 tracking ids / capture / package enumeration /
+    # wifi+bluetooth scan. "start" is already retained for
+    # ProcessBuilder; owner decides which start it is.
+    "getAdvertisingIdInfo", "getAppSetIdInfo",
+    "getPropertyByteArray",
+    "startRecording", "setAudioSource", "openCamera", "open",
+    "getInstalledPackages", "getInstalledApplications",
+    "queryIntentActivities", "queryIntentServices",
+    "getScanResults", "getConnectionInfo", "getBSSID",
+    "startScan", "startDiscovery",
 }
 _RELEVANT_FIELD_NAMES = {
     "ALLOW_ALL_HOSTNAME_VERIFIER",
@@ -114,6 +124,8 @@ _RELEVANT_FIELD_NAMES = {
     "FLAG_MUTABLE",
     # AH146 overlay window types (WindowManager.LayoutParams).
     "TYPE_APPLICATION_OVERLAY", "TYPE_SYSTEM_ALERT", "TYPE_PHONE",
+    # AH152 Settings.Secure.ANDROID_ID constant.
+    "ANDROID_ID",
 }
 
 
@@ -656,6 +668,66 @@ _ACCOUNT_APIS = {
      "getAccountsByType"): "low",
     ("Landroid/accounts/AccountManager;",
      "getAccountsByTypeAndFeatures"): "low",
+}
+
+# Tracking identifiers AH095 walked past: it grades telephony /
+# hardware ids, not the advertising id, the app-set id, or the
+# Widevine device id people reach for when IMEI got gated.
+# ANDROID_ID is a field constant, handled next to this table.
+# MediaDrm.getPropertyByteArray is medium because the property
+# name isn't visible — "deviceUniqueId" is the fingerprinting
+# one, "vendor"/"version" are not, and reference level can't
+# tell them apart. The finding says so.
+_TRACKING_ID_APIS = {
+    ("Lcom/google/android/gms/ads/identifier/"
+     "AdvertisingIdClient;", "getAdvertisingIdInfo"): "low",
+    ("Lcom/google/android/gms/appset/AppSetIdClient;",
+     "getAppSetIdInfo"): "low",
+    ("Landroid/media/MediaDrm;", "getPropertyByteArray"): "medium",
+}
+# Actually recording, as opposed to holding CAMERA/RECORD_AUDIO
+# (AH021 grades the declaration). AudioRecord.startRecording and
+# MediaRecorder.start are capture running; setAudioSource is
+# wiring it up. Opening a camera is low — preview is a feature,
+# and the permission prompt still gates it. MediaRecorder.start
+# is also how video recording starts, same story either way.
+_CAPTURE_APIS = {
+    ("Landroid/media/AudioRecord;", "startRecording"): "medium",
+    ("Landroid/media/MediaRecorder;", "start"): "medium",
+    ("Landroid/media/MediaRecorder;", "setAudioSource"): "low",
+    ("Landroid/hardware/camera2/CameraManager;",
+     "openCamera"): "low",
+    ("Landroid/hardware/Camera;", "open"): "low",
+}
+# Enumerating what's installed. QUERY_ALL_PACKAGES (AH020) says
+# the app may look; these say the code does. Full list is
+# medium (banking-app detection, competitor sniffing, target
+# selection), intent queries are low — a share sheet does that.
+# getPackageInfo for one named package is ordinary and stays out.
+_PACKAGE_ENUM_APIS = {
+    ("Landroid/content/pm/PackageManager;",
+     "getInstalledPackages"): "medium",
+    ("Landroid/content/pm/PackageManager;",
+     "getInstalledApplications"): "medium",
+    ("Landroid/content/pm/PackageManager;",
+     "queryIntentActivities"): "low",
+    ("Landroid/content/pm/PackageManager;",
+     "queryIntentServices"): "low",
+}
+# Wifi / bluetooth scan results are location by another name:
+# the BSSIDs around you place you within metres, which is why
+# Android gates scans behind location permission. Connected
+# SSID/BSSID is the softer version. startDiscovery/startScan
+# alone is low, results are where the data is.
+_SCAN_APIS = {
+    ("Landroid/net/wifi/WifiManager;", "getScanResults"): "medium",
+    ("Landroid/net/wifi/WifiManager;",
+     "getConnectionInfo"): "low",
+    ("Landroid/net/wifi/WifiInfo;", "getBSSID"): "low",
+    ("Landroid/bluetooth/le/BluetoothLeScanner;",
+     "startScan"): "low",
+    ("Landroid/bluetooth/BluetoothAdapter;",
+     "startDiscovery"): "low",
 }
 
 # Public shared storage: anything written there is readable by
@@ -1440,6 +1512,98 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
         "Touch only your own account type, and prefer a "
         "token flow over reading stored passwords.",
         _ACCOUNT_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    # AH152 tracking identifiers AH095 doesn't cover. The
+    # ANDROID_ID constant only counts on Settings.Secure — an
+    # app constant that shares the name is just a name (same
+    # discipline as ALLOW_ALL_HOSTNAME_VERIFIER). Method half
+    # goes through the usual owner+subclass resolution.
+    id_hits, id_severities = _Hits(), []
+    for where, refs in per_file.items():
+        for owner, name in refs.methods:
+            resolved = hierarchy.resolve(
+                owner, name, _TRACKING_ID_APIS)
+            if resolved is not None:
+                id_hits.add(_evidence_api(owner, name, resolved),
+                            where)
+                id_severities.append(
+                    _TRACKING_ID_APIS[(resolved, name)])
+        for owner, name in refs.fields:
+            if name == "ANDROID_ID" and \
+                    "Landroid/provider/Settings$Secure;" in \
+                    hierarchy.chain(owner):
+                id_hits.add(
+                    "android.provider.Settings.Secure.ANDROID_ID",
+                    where)
+                id_severities.append("low")
+    if id_hits:
+        findings.append(Finding(
+            "AH152", _max_severity(id_severities),
+            "Tracking identifier APIs referenced in dex",
+            "The dex references advertising / app-set / Widevine "
+            "or ANDROID_ID identifiers — the ids apps reach for "
+            "to recognise a device across installs and apps. "
+            "ANDROID_ID and the ad id are scoped and resettable, "
+            "hence low; MediaDrm.getPropertyByteArray is medium "
+            "because the property name isn't visible here and "
+            "\"deviceUniqueId\" is a persistent hardware id that "
+            "survives factory reset. Check which property is "
+            "actually read before treating it as proven.",
+            id_hits.evidence(),
+            "Use an app-scoped random id stored locally; if you "
+            "must use the ad id, honour limit-ad-tracking and "
+            "say so in the privacy label."))
+
+    finding = _method_rule(
+        "AH153", "Audio/camera capture APIs referenced in dex",
+        "The dex references capture APIs: AudioRecord."
+        "startRecording / MediaRecorder.start is recording "
+        "actually starting, setAudioSource is wiring it up, "
+        "openCamera is the camera opening. CAMERA/RECORD_AUDIO "
+        "(AH021) grade the permission declaration; this says "
+        "the code path exists. Voice notes and camera features "
+        "have a reason; an SDK recording in the background is "
+        "the other story. Reference-level: it doesn't show "
+        "whether capture runs only on a user tap.",
+        "Capture only on an explicit user action with the "
+        "system indicator visible, and stop when it ends.",
+        _CAPTURE_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    finding = _method_rule(
+        "AH154", "Installed-package enumeration APIs in dex",
+        "The dex references PackageManager enumeration: "
+        "getInstalledPackages/getInstalledApplications list "
+        "everything on the device (banking-app detection and "
+        "target selection look exactly like this), intent "
+        "queries are the softer share-sheet version. "
+        "QUERY_ALL_PACKAGES (AH020) says the app may look; "
+        "this says the code does. Since Android 11 the full "
+        "list is filtered unless that permission is held, so "
+        "check whether the two ship together.",
+        "Query only the packages/intents the feature needs "
+        "via <queries>; don't inventory the device.",
+        _PACKAGE_ENUM_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    finding = _method_rule(
+        "AH155", "Wi-Fi/Bluetooth scan APIs referenced in dex",
+        "The dex references Wi-Fi/Bluetooth scanning: "
+        "getScanResults returns nearby BSSIDs, which place "
+        "the user within metres — location by another name, "
+        "and why Android gates scans behind location "
+        "permission. Connected SSID/BSSID and starting a "
+        "scan are the softer version. Indoor positioning and "
+        "device pairing have a reason; quiet location "
+        "collection without ACCESS_FINE_LOCATION is the "
+        "other story.",
+        "Scan only for a feature the user turned on, and "
+        "don't upload BSSIDs as a location substitute.",
+        _SCAN_APIS, per_file, hierarchy)
     if finding:
         findings.append(finding)
 

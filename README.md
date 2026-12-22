@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-113 rules. ids AH001 to AH151. every finding got severity, evidence,
+117 rules. ids AH001 to AH155. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -274,6 +274,20 @@ inside) also sniffed.
   ViewGroup.addView not it. account credentials AH147
   getPassword/peekAuthToken/getAuthToken medium, enumerate
   accounts low, same name other owner quiet
+  collection shapes AH152-AH155 too: tracking id AH152 ad id /
+  app-set id / ANDROID_ID low (constant only count on
+  Settings.Secure, app constant same name quiet), MediaDrm
+  getPropertyByteArray medium, property name not visible,
+  deviceUniqueId is the bad one, vendor is not, finding say
+  check. capture AH153 AudioRecord.startRecording /
+  MediaRecorder.start medium, setAudioSource / openCamera low,
+  ProcessBuilder.start is AH090 not capture. package
+  enumeration AH154 getInstalledPackages/Applications medium,
+  intent query low, getPackageInfo one package quiet. wifi/
+  bluetooth scan AH155 getScanResults medium, BSSID around you
+  is location with extra steps, connection info / startScan
+  low. reference level only, don't know user tap or background,
+  don't pretend
   it parse string_ids/type_ids/field_ids/method_ids in every .dex,
   assets payload included. owner+name match, and subclass owner
   resolve through class hierarchy, so MyWebView bridge still count.
@@ -494,7 +508,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-586 tests. they build own binary AXML (nsc/backup/fileprovider config
+605 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.
