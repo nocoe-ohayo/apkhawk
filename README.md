@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-101 rules. ids AH001 to AH139. every finding got severity, evidence,
+105 rules. ids AH001 to AH143. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -175,6 +175,19 @@ inside) also sniffed.
   READ dead 33+, no maxSdkVersion cap mean platform ignore it and
   storage code never migrated. capped below cutoff quiet, that the
   right pattern
+- declarations that don't do what they say AH140-AH143:
+  autoVerify=true but filter missing VIEW/DEFAULT/BROWSABLE/
+  https/host is AH140, verification never even run, https+
+  browsable one medium because it look verified, http/custom
+  scheme is AH033 story not double. inert <data> AH141:
+  host/port/path with no scheme, or port/path with no host,
+  android ignore the restriction, browsable one medium.
+  scheme in one <data>, host in sibling same filter merge,
+  quiet. mimeType-only quiet. two providers claim same
+  authority AH142 medium, semicolon list count per entry,
+  same provider twice quiet. activity-alias targetActivity
+  point at no declared activity AH143 medium, target disabled
+  low, relative .Main resolve against package quiet
 - network config AH070-AH075, deep now: cleartext per scope (domains
   named in evidence, loopback-only is low), trusting user CA,
   pin-set expired / expiring in 30 days / unreadable expiration
@@ -459,7 +472,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-448 tests. they build own binary AXML (nsc/backup/fileprovider config
+547 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

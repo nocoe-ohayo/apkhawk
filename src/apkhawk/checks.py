@@ -1336,6 +1336,225 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
             "be preinstalled as a privileged app.",
         ))
 
+    # ---- declarations that don't do what they say (AH140-AH143) -------
+    # AH140: autoVerify=true is not an App Link by itself. Android
+    # only verifies a filter that has VIEW + DEFAULT + BROWSABLE,
+    # an https scheme and a host. AH033 takes a complete-looking
+    # https+autoVerify filter at face value, so the incomplete
+    # one — https, browsable, but no DEFAULT category or no host —
+    # used to read as "verified" while verification never even
+    # runs. http/custom-scheme with VIEW+BROWSABLE is AH033's
+    # story already; don't tell it twice.
+    _DEFAULT = "android.intent.category.DEFAULT"
+    if app_enabled:
+        for comp in m.components:
+            if comp.kind not in ("activity", "activity-alias") \
+                    or as_bool(comp.attrs.get("enabled")) is False \
+                    or comp.exported_attr is False:
+                continue
+            seen_broken: set[tuple[str, ...]] = set()
+            for filt in comp.intent_filters:
+                if not filt.get("auto_verify"):
+                    continue
+                actions = filt.get("actions") or []
+                categories = filt.get("categories") or []
+                schemes = [str(s).lower()
+                           for s in filt.get("schemes") or []]
+                hosts = filt.get("hosts") or []
+                browsable_view = _VIEW in actions \
+                    and _BROWSABLE in categories
+                if schemes and "https" not in schemes \
+                        and browsable_view:
+                    continue  # AH033 already graded this link
+                missing = []
+                if _VIEW not in actions:
+                    missing.append("VIEW action")
+                if _BROWSABLE not in categories:
+                    missing.append("BROWSABLE category")
+                if _DEFAULT not in categories:
+                    missing.append("DEFAULT category")
+                if "https" not in schemes:
+                    missing.append("https scheme")
+                elif not hosts:
+                    missing.append("host")
+                if not missing:
+                    continue
+                key = tuple(missing)
+                if key in seen_broken:
+                    continue
+                seen_broken.add(key)
+                looks_verified = "https" in schemes and browsable_view
+                findings.append(_f(
+                    "AH140",
+                    "medium" if looks_verified else "low",
+                    f"autoVerify app link won't verify: {comp.name}",
+                    f"{comp.name} declares android:autoVerify=true "
+                    "but the filter is missing "
+                    + ", ".join(missing)
+                    + ". App Link verification only runs on a "
+                    "VIEW + DEFAULT + BROWSABLE filter with an "
+                    "https scheme and a host, so this link is "
+                    "unverified no matter what assetlinks.json "
+                    "says — any app can claim it, same as AH033.",
+                    f"activity {comp.name} autoVerify=true "
+                    f"schemes={schemes or '-'} hosts={hosts or '-'} "
+                    f"missing={missing}",
+                    "Add the missing pieces (VIEW, DEFAULT, "
+                    "BROWSABLE, https scheme, host) or drop "
+                    "autoVerify and treat the link as unverified.",
+                ))
+
+    # AH141: inert <data> restrictions. Host only means anything
+    # next to a scheme, port/path only next to scheme+host
+    # (platform matching rules). A browsable filter that writes
+    # android:host="bank.example" but forgets the scheme looks
+    # scoped and isn't: the host is ignored and the filter
+    # matches far more than the author thinks. Sibling <data>
+    # elements in one filter merge, so scheme in one element and
+    # host in the next is fine and stays quiet. mimeType-only
+    # filters are a normal shape, not this.
+    if app_enabled:
+        for comp in m.components:
+            if comp.kind == "provider" \
+                    or as_bool(comp.attrs.get("enabled")) is False:
+                continue
+            seen_inert: set[tuple[str, ...]] = set()
+            for filt in comp.intent_filters:
+                data = filt.get("data") or []
+                if not data:
+                    continue
+                schemes = filt.get("schemes") or []
+                hosts = filt.get("hosts") or []
+                inert = []
+                for entry in data:
+                    for attr in ("host", "port", "path",
+                                 "pathPrefix", "pathPattern"):
+                        value = entry.get(attr)
+                        if value in (None, ""):
+                            continue
+                        if not schemes or (attr != "host"
+                                           and not hosts):
+                            inert.append(f"{attr}={value}")
+                if not inert:
+                    continue
+                key = tuple(sorted(set(inert)))
+                if key in seen_inert:
+                    continue
+                seen_inert.add(key)
+                browsable_view = _VIEW in (filt.get("actions") or []) \
+                    and _BROWSABLE in (filt.get("categories") or [])
+                findings.append(_f(
+                    "AH141",
+                    "medium" if browsable_view else "low",
+                    f"Ignored <data> restriction: {comp.name}",
+                    f"{comp.name} declares "
+                    + ", ".join(key)
+                    + " in an intent-filter with "
+                    + ("no android:scheme at all. Android ignores "
+                       "host/port/path without a scheme"
+                       if not schemes else
+                       "a scheme but no android:host. Android "
+                       "ignores port/path without scheme+host")
+                    + ", so the restriction the author wrote does "
+                    "not narrow what this filter matches.",
+                    f"{comp.kind} {comp.name} inert data "
+                    + ", ".join(key),
+                    "Declare scheme (and host, for port/path) in "
+                    "the same intent-filter, or delete the inert "
+                    "attributes so nobody trusts them.",
+                ))
+
+    # AH142: two providers claiming one authority. Authorities
+    # are the provider's address; a second enabled provider in
+    # the same APK claiming the same one (semicolon lists count
+    # per entry) is an install-time conflict / ambiguous routing
+    # the merge produced, not a feature. The same provider
+    # listing its own authority twice is just a duplicate.
+    if app_enabled:
+        by_authority: dict[str, list[str]] = {}
+        for comp in m.components:
+            if comp.kind != "provider" \
+                    or as_bool(comp.attrs.get("enabled")) is False:
+                continue
+            raw = str(comp.attrs.get("authorities") or "")
+            for authority in {a.strip() for a in raw.split(";")
+                              if a.strip()}:
+                by_authority.setdefault(authority, []).append(comp.name)
+        for authority in sorted(by_authority):
+            owners = by_authority[authority]
+            if len(owners) < 2:
+                continue
+            findings.append(_f(
+                "AH142", "medium",
+                f"Provider authority claimed twice: {authority}",
+                f"Authority {authority} is declared by "
+                + ", ".join(owners)
+                + ". One authority, one provider: Android "
+                "resolves content://"
+                + authority
+                + " to a single provider, so this is a manifest-"
+                "merge collision that fails or misroutes at "
+                "install/use time.",
+                f"authorities={authority} providers={owners}",
+                "Give each provider its own authority (usually "
+                "package-prefixed), or delete the duplicate.",
+            ))
+
+    # AH143: activity-alias pointing at nothing. targetActivity
+    # must name an <activity> declared in the same manifest
+    # (relative ".Main" / bare "Main" resolve against the
+    # package). An alias to a renamed/deleted activity — or to a
+    # service/provider — is a launcher entry that crashes, and
+    # an exported one is a door to nowhere anyone can knock on.
+    # No targetActivity attribute at all is not claimed here: a
+    # hand-built Component may simply not carry it.
+    if app_enabled:
+        def _resolve(name: str) -> str:
+            name = str(name).strip()
+            if name.startswith("."):
+                return (m.package or "") + name
+            if "." not in name and m.package:
+                return f"{m.package}.{name}"
+            return name
+
+        activities = {}
+        for comp in m.components:
+            if comp.kind == "activity":
+                activities.setdefault(_resolve(comp.name), comp)
+        for comp in m.components:
+            if comp.kind != "activity-alias" \
+                    or as_bool(comp.attrs.get("enabled")) is False:
+                continue
+            target = comp.attrs.get("targetActivity")
+            if not target:
+                continue
+            hit = activities.get(_resolve(str(target)))
+            if hit is None:
+                findings.append(_f(
+                    "AH143", "medium",
+                    f"Activity-alias target not declared: {comp.name}",
+                    f"{comp.name} is an alias for {target}, but no "
+                    "<activity> with that name is declared in "
+                    "this manifest. Launching the alias fails; "
+                    "if it's the launcher entry, the app has no "
+                    "working front door.",
+                    f"activity-alias {comp.name} "
+                    f"targetActivity={target}",
+                    "Point targetActivity at a declared activity, "
+                    "or delete the alias.",
+                ))
+            elif as_bool(hit.attrs.get("enabled")) is False:
+                findings.append(_f(
+                    "AH143", "low",
+                    f"Activity-alias target is disabled: {comp.name}",
+                    f"{comp.name} aliases {target}, which is "
+                    "declared android:enabled=false. The alias "
+                    "shows up, the target can't run.",
+                    f"activity-alias {comp.name} "
+                    f"targetActivity={target} (disabled)",
+                    "Enable the target or delete the alias.",
+                ))
+
     # ---- odds and ends -------------------------------------------------------
     if not m.package:
         findings.append(_f(

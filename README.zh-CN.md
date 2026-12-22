@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-101 条规则。id 从 AH001 到 AH139。每条 finding 有严重程度、
+105 条规则。id 从 AH001 到 AH143。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -147,6 +147,18 @@ pip install .
   WRITE_EXTERNAL_STORAGE targetSdk 30+ 就死了，READ 33+ 死，
   没写 maxSdkVersion 上限就是平台根本不理它、存储代码没迁移。
   上限卡在截止线下面没事，那才是对的写法
+- 写了却不生效的声明 AH140-AH143：autoVerify=true 但 filter
+  缺 VIEW/DEFAULT/BROWSABLE/https/host 是 AH140，验证根本
+  不会跑，https+browsable 那种 medium，因为它看起来已验证，
+  http/自定义 scheme 是 AH033 的事不重复报。死的 <data>
+  AH141：host/port/path 没 scheme，或 port/path 没 host，
+  android 直接忽略这个限制，browsable 的 medium。scheme 在
+  一个 <data>、host 在同 filter 的兄弟元素里会合并，没事。
+  只有 mimeType 没事。两个 provider 抢同一个 authority
+  AH142 medium，分号列表逐个算，同一个 provider 写两遍
+  没事。activity-alias 的 targetActivity 指向没声明的
+  activity AH143 medium，target 被禁用 low，相对的 .Main
+  按包名解析没事
 - 网络配置 AH070-AH075，现在深查：按 scope 报明文（证据里写
   域名，只放 loopback 是 low）、信任用户 CA、pin-set 过期 /
   30 天内到期 / expiration 读不懂（pin 过期 app 不会坏，
@@ -422,7 +434,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-448 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+547 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
 不需要样本二进制。

@@ -172,7 +172,7 @@ def _component(el: ElementNode) -> Component:
     for filt in el.find_all("intent-filter"):
         comp.has_intent_filter = True
         entry: dict = {"actions": [], "categories": [],
-                       "schemes": [], "hosts": [],
+                       "schemes": [], "hosts": [], "data": [],
                        # android:priority on the filter itself
                        # (AH128): OTP-stealer receivers race the
                        # real SMS app with priority=999.
@@ -188,6 +188,13 @@ def _component(el: ElementNode) -> Component:
                 comp.categories.append(str(category.attrs["name"]))
                 entry["categories"].append(str(category.attrs["name"]))
         for data in filt.find_all("data"):
+            # Whole <data> element, not just scheme/host: AH141
+            # grades host/port/path attributes Android ignores
+            # when the filter never declares a scheme (or host).
+            # Sibling <data> elements in one filter merge, so the
+            # check needs every element, not the flat lists.
+            entry["data"].append(
+                {k: str(v) for k, v in data.attrs.items()})
             if data.attrs.get("scheme"):
                 comp.data_schemes.append(str(data.attrs["scheme"]))
                 entry["schemes"].append(str(data.attrs["scheme"]))
