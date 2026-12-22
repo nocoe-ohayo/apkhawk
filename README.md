@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-153 rules. ids AH001 to AH191. every finding got severity, evidence,
+157 rules. ids AH001 to AH195. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -327,6 +327,18 @@ inside) also sniffed.
   requestDismissKeyguard / disableKeyguard medium, reenable
   quiet. key export AH171 PrivateKey/SecretKey.getEncoded
   medium, raw key bytes out, PublicKey.getEncoded quiet
+  root/read/hide/grant AH192-AH195 too: exact su string
+  ("/system/bin/su", "su -c ...") + exec same dex AH192
+  medium, su string alone low, root-check probe shape,
+  substring su in longer word quiet. accessibility tree
+  reading AH193 medium getRootInActiveWindow /
+  findAccessibilityNodeInfos*, AH145 was injection half,
+  this read half. package hide/disable AH194:
+  setComponentEnabledSetting low, hide own icon shape,
+  alias switching do it too. disable/delete other package
+  medium. grantUriPermission AH195 + write flag same dex
+  medium, grant alone low, flag alone quiet, pairing
+  per-dex not call site
   don't pretend
   it parse string_ids/type_ids/field_ids/method_ids in every .dex,
   assets payload included. owner+name match, and subclass owner

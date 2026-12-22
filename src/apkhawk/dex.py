@@ -1,5 +1,6 @@
 """DEX API-reference scanning (AH090-AH099, AH119, AH124-AH125,
-AH131-AH134, AH144-AH147, AH152-AH155).
+AH131-AH134, AH144-AH147, AH152-AH155, AH168-AH171,
+AH192-AH195).
 
 This parses the dex id tables — string_ids, type_ids, field_ids,
 method_ids, plus class_defs for implemented interfaces — and matches
@@ -122,6 +123,12 @@ _RELEVANT_METHOD_NAMES = {
     "setAccessible", "getDeclaredField", "getDeclaredMethod",
     "getDeclaredConstructor", "establish", "prepare",
     "requestDismissKeyguard", "disableKeyguard", "getEncoded",
+    # AH193 accessibility screen reading / AH194 package
+    # hide+disable / AH195 uri-permission granting.
+    "getRootInActiveWindow", "findAccessibilityNodeInfosByText",
+    "findAccessibilityNodeInfosByViewId",
+    "setComponentEnabledSetting", "setApplicationEnabledSetting",
+    "deletePackage", "grantUriPermission",
 }
 _RELEVANT_FIELD_NAMES = {
     "ALLOW_ALL_HOSTNAME_VERIFIER",
@@ -132,6 +139,8 @@ _RELEVANT_FIELD_NAMES = {
     "TYPE_APPLICATION_OVERLAY", "TYPE_SYSTEM_ALERT", "TYPE_PHONE",
     # AH152 Settings.Secure.ANDROID_ID constant.
     "ANDROID_ID",
+    # AH195 write-grant flag pairing with grantUriPermission.
+    "FLAG_GRANT_WRITE_URI_PERMISSION",
 }
 
 
@@ -160,6 +169,8 @@ class DexRefs:
     # (AH133), normalized to scheme+authority — the path can
     # carry ids and isn't evidence anyone needs.
     content_uris: set[str] = field(default_factory=set)
+    # exact su/root command strings (AH192), verbatim short forms
+    root_strings: set[str] = field(default_factory=set)
     string_count: int = 0
     type_count: int = 0
     field_count: int = 0
@@ -397,6 +408,17 @@ def parse_dex(blob: bytes) -> DexRefs:
             _utf16_len, pos = _uleb128(blob, off)
         except DexError:
             continue
+        # AH192: exact su shapes only. "su" as a substring of
+        # some longer word/string is not root; a whole string
+        # constant that is a su path or "su -c ..." command is.
+        end = blob.find(b"\x00", pos, pos + 96)
+        if end != -1:
+            raw = blob[pos:end]
+            if raw in _ROOT_STRINGS or raw.startswith(
+                    (b"su -c ", b"/system/bin/su -c ",
+                     b"/system/xbin/su -c ")):
+                refs.root_strings.add(
+                    raw.decode("ascii", errors="replace"))
         if blob[pos:pos + 10] != b"content://":
             continue
         end = blob.find(b"\x00", pos, pos + 160)
@@ -415,6 +437,12 @@ def parse_dex(blob: bytes) -> DexRefs:
 # history, system settings. content://media is deliberately not
 # here — gallery access is a normal feature with its own
 # permission story. AH133.
+_ROOT_STRINGS = {
+    b"su", b"/system/bin/su", b"/system/xbin/su", b"/sbin/su",
+    b"/data/local/su", b"/data/local/bin/su", b"su -c",
+    b"/system/bin/su -c", b"/system/xbin/su -c",
+}
+
 _SENSITIVE_AUTHORITIES = {
     "sms", "mms", "mms-sms", "call_log",
     "com.android.contacts", "contacts",
@@ -783,6 +811,48 @@ _KEYGUARD_APIS = {
 _KEY_EXPORT_APIS = {
     ("Ljava/security/PrivateKey;", "getEncoded"): "medium",
     ("Ljavax/crypto/SecretKey;", "getEncoded"): "medium",
+}
+
+# Accessibility screen reading. AH145 grades injection
+# (performGlobalAction/dispatchGesture); this is the read half:
+# walking the active window's node tree and searching it by
+# text/view-id is how OTPs and chat content get harvested.
+# Needs an enabled accessibility service (AH020 grades the
+# declaration); this says the code actually reads.
+_ACCESSIBILITY_READ_APIS = {
+    ("Landroid/accessibilityservice/AccessibilityService;",
+     "getRootInActiveWindow"): "medium",
+    ("Landroid/view/accessibility/AccessibilityNodeInfo;",
+     "findAccessibilityNodeInfosByText"): "medium",
+    ("Landroid/view/accessibility/AccessibilityNodeInfo;",
+     "findAccessibilityNodeInfosByViewId"): "medium",
+}
+# Package hide/disable. setComponentEnabledSetting on the
+# launcher alias is how an app hides its own icon (icon-pack /
+# alias switching does it too, hence low); disabling or
+# deleting other packages needs privileged permissions most
+# apps never get, so those refs are medium intent signals.
+_PACKAGE_TAMPER_APIS = {
+    ("Landroid/content/pm/PackageManager;",
+     "setComponentEnabledSetting"): "low",
+    ("Landroid/content/pm/PackageManager;",
+     "setApplicationEnabledSetting"): "medium",
+    ("Landroid/content/pm/PackageManager;",
+     "deletePackage"): "medium",
+}
+# URI permission granting (AH195, pairing handled in
+# dex_findings): grantUriPermission alone is low -- sharing a
+# file with a picker result is normal. Paired in one dex with
+# FLAG_GRANT_WRITE_URI_PERMISSION it hands another app write
+# access to a provider URI, medium. The flag constant alone
+# (intent flags for a share sheet) is not graded.
+_GRANT_URI_APIS = {
+    ("Landroid/content/Context;", "grantUriPermission"): "low",
+    # refs compile against the receiver type the code held,
+    # which is usually a wrapper/activity, not Context itself
+    ("Landroid/content/ContextWrapper;",
+     "grantUriPermission"): "low",
+    ("Landroid/app/Activity;", "grantUriPermission"): "low",
 }
 
 # Public shared storage: anything written there is readable by
@@ -1756,5 +1826,117 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
         _KEY_EXPORT_APIS, per_file, hierarchy)
     if finding:
         findings.append(finding)
+
+    # AH192 root/su shape: an exact su string constant paired
+    # in one dex with command execution (AH090's APIs) is
+    # medium; the string alone is low (root-check libraries
+    # probe for su without running it). Substring "su" inside
+    # a longer string never reaches root_strings.
+    root_hits, root_severities, root_notes = _Hits(), [], []
+    for where, refs in per_file.items():
+        if not refs.root_strings:
+            continue
+        for text in sorted(refs.root_strings):
+            root_hits.add(f'string "{text}"', where)
+        executes = any(
+            hierarchy.resolve(owner, name, _EXEC_APIS)
+            for owner, name in refs.methods)
+        if executes:
+            root_severities.append("medium")
+            root_notes.append(
+                "su string and command execution sit in the "
+                "same dex")
+        else:
+            root_severities.append("low")
+            root_notes.append(
+                "su string with no execution API in the same "
+                "dex (root detection probes look like this)")
+    if root_hits:
+        findings.append(Finding(
+            "AH192", _max_severity(root_severities),
+            "Root (su) command strings in dex",
+            "Root-execution surface: "
+            + "; ".join(dict.fromkeys(root_notes))
+            + ". Reference-level: it doesn't show the command "
+            "actually ran, or that the device is rooted.",
+            root_hits.evidence(),
+            "Drop su execution; if this is a root check, keep "
+            "it read-only and say so in the privacy label."))
+
+    finding = _method_rule(
+        "AH193", "Accessibility screen-reading APIs in dex",
+        "The dex references accessibility tree reading "
+        "(getRootInActiveWindow / findAccessibilityNodeInfos*): "
+        "walking other apps' UI and searching it by text or "
+        "view-id. That is the read half of the accessibility "
+        "abuse shape -- OTPs, balances, chat content -- and "
+        "needs an enabled accessibility service (AH020 grades "
+        "declaring one; AH145 grades injecting input).",
+        "Read the tree only for a user-enabled accessibility "
+        "feature, and never harvest other apps' content.",
+        _ACCESSIBILITY_READ_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    finding = _method_rule(
+        "AH194", "Package hide/disable APIs in dex",
+        "The dex references PackageManager state changes: "
+        "setComponentEnabledSetting can hide the launcher "
+        "icon (alias/icon switching does this too), while "
+        "setApplicationEnabledSetting/deletePackage disable "
+        "or remove other packages and need privileged "
+        "permissions ordinary apps don't get. Hiding after "
+        "install is a stalkerware/dropper shape; reference-"
+        "level, it doesn't show which package was targeted.",
+        "Don't hide the icon or touch other packages' state "
+        "outside a device-owner feature the user enabled.",
+        _PACKAGE_TAMPER_APIS, per_file, hierarchy)
+    if finding:
+        findings.append(finding)
+
+    # AH195 uri-permission granting, paired per dex with the
+    # write flag (see table comment).
+    grant_hits, grant_severities, grant_notes = _Hits(), [], []
+    for where, refs in per_file.items():
+        apis = []
+        for owner, name in refs.methods:
+            resolved = hierarchy.resolve(
+                owner, name, _GRANT_URI_APIS)
+            if resolved is not None:
+                apis.append(_evidence_api(owner, name, resolved))
+        if not apis:
+            continue
+        for api in apis:
+            grant_hits.add(api, where)
+        write_flag = any(
+            name == "FLAG_GRANT_WRITE_URI_PERMISSION"
+            and owner in ("Landroid/content/Intent;",
+                          "Landroid/content/Context;")
+            for owner, name in refs.fields)
+        if write_flag:
+            grant_hits.add(
+                "Intent.FLAG_GRANT_WRITE_URI_PERMISSION", where)
+            grant_severities.append("medium")
+            grant_notes.append(
+                "grantUriPermission paired with the write flag "
+                "in the same dex: another app gets write access "
+                "to a provider URI")
+        else:
+            grant_severities.append("low")
+            grant_notes.append(
+                "grantUriPermission without the write flag in "
+                "the same dex (read sharing is ordinary)")
+    if grant_hits:
+        findings.append(Finding(
+            "AH195", _max_severity(grant_severities),
+            "URI permission granting APIs in dex",
+            "Provider access handed to other apps: "
+            + "; ".join(dict.fromkeys(grant_notes))
+            + ". Reference-level: pairing is per-dex, not a "
+            "call site, and the URI/mode arguments aren't "
+            "visible here.",
+            grant_hits.evidence(),
+            "Grant read-only, per-URI, short-lived access; "
+            "revoke with revokeUriPermission when done."))
 
     return findings

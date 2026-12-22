@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-153 条规则。id 从 AH001 到 AH191。每条 finding 有严重程度、
+157 条规则。id 从 AH001 到 AH195。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -291,6 +291,16 @@ pip install .
   reenable 没事。密钥导出 AH171
   PrivateKey/SecretKey.getEncoded medium，原始密钥字节
   就这么出来了，PublicKey.getEncoded 没事
+  root/读屏/藏包/授权 AH192-AH195 也查：精确 su 字符串
+  （"/system/bin/su"、"su -c ..."）+ exec 同 dex AH192
+  medium，只有 su 字符串 low，root 检测探针就长这样，
+  长单词里带 su 子串没事。无障碍读树 AH193 medium
+  getRootInActiveWindow / findAccessibilityNodeInfos*，
+  AH145 是注入那半，这个是读那半。藏包/禁用 AH194：
+  setComponentEnabledSetting low，藏自己图标形状，换
+  alias 图标也这么干。禁用/删别人包 medium。
+  grantUriPermission AH195 + 写 flag 同 dex medium，
+  单有授权 low，单有 flag 没事，配对按 dex 不是调用点
   用户点的还是后台偷偷跑，不装
   它解析每个 .dex 的 string_ids/type_ids/field_ids/method_ids，
   assets 里的载荷也算。owner+name 匹配，子类 owner 通过
