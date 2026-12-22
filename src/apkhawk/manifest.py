@@ -80,6 +80,27 @@ def manifest_from_tree(root: ElementNode) -> Manifest:
         m.instrumentations.append(
             {k: str(v) for k, v in el.attrs.items()})
 
+    for queries in root.find_all("queries"):
+        for intent in queries.find_all("intent"):
+            entry = {"actions": [], "categories": [],
+                     "schemes": [], "hosts": []}
+            for action in intent.find_all("action"):
+                if action.attrs.get("name"):
+                    entry["actions"].append(
+                        str(action.attrs["name"]))
+            for category in intent.find_all("category"):
+                if category.attrs.get("name"):
+                    entry["categories"].append(
+                        str(category.attrs["name"]))
+            for data in intent.find_all("data"):
+                if data.attrs.get("scheme"):
+                    entry["schemes"].append(
+                        str(data.attrs["scheme"]).lower())
+                if data.attrs.get("host"):
+                    entry["hosts"].append(
+                        str(data.attrs["host"]))
+            m.queries_intents.append(entry)
+
     for el in root.find_all("uses-feature"):
         name = str(el.attrs.get("name") or "")
         if name and name not in m.features:

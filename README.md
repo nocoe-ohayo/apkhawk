@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-149 rules. ids AH001 to AH187. every finding got severity, evidence,
+153 rules. ids AH001 to AH191. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -209,6 +209,18 @@ inside) also sniffed.
   own package low, foreign prefix medium. impossible sdk
   window AH167 medium, maxSdk or targetSdk below minSdk,
   equal pin quiet
+- visibility / capture AH188-AH191: forceQueryable=true
+  AH188, application medium component low, every app can
+  find you and read version, package visibility opt-out.
+  allowAudioPlaybackCapture=true AH189 low, explicit only,
+  unset already allow capture targetSdk 29+ so absent quiet,
+  capturing side still need RECORD_AUDIO + projection prompt.
+  broad <queries> AH190: MAIN+LAUNCHER medium, that see
+  every launchable app. browsable https no host low, host
+  scoped quiet, named package quiet. exported provider
+  multiprocess=true AH191 medium, instance can run in
+  client process, process-local check mean nothing there.
+  not exported quiet
 - network config AH070-AH075, deep now: cleartext per scope (domains
   named in evidence, loopback-only is low), trusting user CA,
   pin-set expired / expiring in 30 days / unreadable expiration

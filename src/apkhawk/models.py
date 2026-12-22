@@ -134,6 +134,10 @@ class Manifest:
     # <permission-tree> root elements (AH166): a declared tree
     # lets the app add permissions dynamically under that prefix.
     permission_trees: list[dict[str, Any]] = field(default_factory=list)
+    # <queries><intent> signatures (AH190): actions/categories/
+    # schemes/hosts per intent. <package>/<provider> queries name
+    # one target and stay quiet, so only intents are kept.
+    queries_intents: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {

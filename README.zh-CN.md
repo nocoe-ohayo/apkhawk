@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-149 条规则。id 从 AH001 到 AH187。每条 finding 有严重程度、
+153 条规则。id 从 AH001 到 AH191。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -177,6 +177,16 @@ pip install .
   app 能在那个前缀下运行时动态加权限，自己包名 low，
   别人前缀 medium。不可能的 sdk 窗口 AH167 medium，
   maxSdk 或 targetSdk 低于 minSdk，相等钉住没事
+- 可见性 / 捕获 AH188-AH191：forceQueryable=true AH188，
+  application 级 medium 组件 low，哪个 app 都能找到你读
+  版本，包可见性直接 opt-out。allowAudioPlaybackCapture
+  =true AH189 low，只报明确写的，没写 targetSdk 29+ 本来
+  就允许捕获，报了全是噪音，捕获方还要 RECORD_AUDIO +
+  投屏确认。宽 <queries> AH190：MAIN+LAUNCHER medium，
+  能看见所有可启动 app。browsable https 没 host low，
+  有 host 没事，点名包名没事。导出 provider 还
+  multiprocess=true AH191 medium，实例能在 client 进程
+  里跑，进程内检查在那儿不算数。不导出没事
 - 网络配置 AH070-AH075，现在深查：按 scope 报明文（证据里写
   域名，只放 loopback 是 low）、信任用户 CA、pin-set 过期 /
   30 天内到期 / expiration 读不懂（pin 过期 app 不会坏，

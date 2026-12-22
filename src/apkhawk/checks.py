@@ -1840,6 +1840,136 @@ def run_manifest_checks(m: Manifest) -> list[Finding]:
             "maxSdkVersion, it usually only causes harm).",
         ))
 
+    # ---- visibility / capture surface (AH188-AH191) -------------------
+    # AH188: forceQueryable opts out of Android 11 package
+    # visibility for everyone: any app can discover this package
+    # (and probe its version) without declaring <queries>.
+    # Application-level is the whole package, medium; a single
+    # component is low. Default/absent/false is the normal shape.
+    if app_enabled:
+        fq_where = []
+        if as_bool(app.get("forceQueryable")):
+            fq_where.append("application")
+        for comp in m.components:
+            if as_bool(comp.attrs.get("enabled")) is False:
+                continue
+            if as_bool(comp.attrs.get("forceQueryable")):
+                fq_where.append(f"{comp.kind} {comp.name}")
+        if fq_where:
+            findings.append(_f(
+                "AH188",
+                "medium" if "application" in fq_where else "low",
+                "Package force-queryable by every app",
+                "android:forceQueryable=true on "
+                + ", ".join(fq_where[:4])
+                + ": this package opts out of Android 11 package "
+                "visibility, so any installed app can discover it "
+                "and read its version without declaring <queries>. "
+                "That is a fingerprinting gift (banking/security "
+                "apps are the usual target) unless interop really "
+                "needs strangers to find you.",
+                "forceQueryable=true on " + ", ".join(fq_where[:4]),
+                "Drop forceQueryable; let partners declare "
+                "<queries> for you instead.",
+            ))
+
+    # AH189: allowAudioPlaybackCapture=true. Explicit opt-in
+    # only: unset already allows capture at targetSdk 29+ for
+    # MEDIA/GAME/UNKNOWN usage, so absent is not graded (that
+    # would fire on every modern app). Capture still needs
+    # RECORD_AUDIO + a MediaProjection prompt on the capturing
+    # side, and voice-communication usage is never capturable,
+    # so this is low, not a wiretap claim.
+    if app_enabled and as_bool(
+            app.get("allowAudioPlaybackCapture")):
+        findings.append(_f(
+            "AH189", "low",
+            "Audio playback capture explicitly allowed",
+            "android:allowAudioPlaybackCapture=true lets other "
+            "apps capture this app's media/game/unknown-usage "
+            "audio via AudioPlaybackCapture (they still need "
+            "RECORD_AUDIO and a MediaProjection consent prompt; "
+            "voice-call usage is never capturable). Fine for "
+            "games/music that want clipping; a media app "
+            "playing sensitive content should say false.",
+            "application/@allowAudioPlaybackCapture=true",
+            "Set android:allowAudioPlaybackCapture=false, or "
+            "scope it per-player with setAllowedCapturePolicy.",
+        ))
+
+    # AH190: broad <queries> intent. Naming a package/provider
+    # is scoped visibility and stays quiet. MAIN+LAUNCHER makes
+    # every launchable app visible (launcher shape, medium);
+    # browsable http/https with no host makes every browser/
+    # handler visible (low -- a host-scoped query is the
+    # Custom-Tabs shape and stays quiet). Custom actions quiet.
+    if app_enabled:
+        broad = []
+        for entry in m.queries_intents:
+            actions = set(entry.get("actions") or [])
+            categories = set(entry.get("categories") or [])
+            schemes = set(entry.get("schemes") or [])
+            hosts = entry.get("hosts") or []
+            if _MAIN in actions and _LAUNCHER in categories:
+                broad.append(("medium",
+                              "MAIN+LAUNCHER (every launchable "
+                              "app visible)"))
+            elif _VIEW in actions and _BROWSABLE in categories \
+                    and schemes & {"http", "https"} and not hosts:
+                broad.append(("low",
+                              "VIEW+BROWSABLE http/https with "
+                              "no host (every handler visible)"))
+        if broad:
+            severity = "medium" if any(
+                sev == "medium" for sev, _ in broad) else "low"
+            shapes = sorted({shape for _sev, shape in broad})
+            findings.append(_f(
+                "AH190", severity,
+                "Broad <queries> intent visibility",
+                "<queries> declares " + "; ".join(shapes)
+                + ". Package visibility is supposed to be "
+                "need-to-know; a signature this broad enumerates "
+                "what else is installed (banking apps included) "
+                "without QUERY_ALL_PACKAGES ever showing up. "
+                "Launchers/browsers have a reason; most apps "
+                "should name the package they integrate with.",
+                "queries intent: " + "; ".join(shapes),
+                "Scope <queries> to named packages, provider "
+                "authorities, or a host-specific intent.",
+            ))
+
+    # AH191: exported provider with multiprocess=true. The
+    # provider instance can be created inside each client
+    # process instead of only the owner's, so provider code
+    # runs in a process the caller controls -- process-local
+    # checks, caches and identity assumptions stop meaning
+    # much. Non-exported multiprocess is the own-processes
+    # shape and stays quiet; disabled too.
+    if app_enabled:
+        for comp in m.components:
+            if comp.kind != "provider" \
+                    or as_bool(comp.attrs.get("enabled")) is False:
+                continue
+            if not as_bool(comp.attrs.get("multiprocess")):
+                continue
+            if not _effectively_exported(comp):
+                continue
+            findings.append(_f(
+                "AH191", "medium",
+                f"Exported multiprocess provider: {comp.name}",
+                f"{comp.name} is exported with "
+                "android:multiprocess=true, so an instance can "
+                "be created inside each client process. "
+                "Provider code then runs in a process the "
+                "caller controls: don't trust process-local "
+                "state or identity checks in it, and expect "
+                "per-process copies of whatever it caches.",
+                f"provider {comp.name} multiprocess=true "
+                f"authorities={comp.attrs.get('authorities', '')}",
+                "Drop multiprocess (one instance in your own "
+                "process), or set android:exported=false.",
+            ))
+
     # ---- odds and ends -------------------------------------------------------
     if not m.package:
         findings.append(_f(
