@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-141 rules. ids AH001 to AH179. every finding got severity, evidence,
+145 rules. ids AH001 to AH183. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -425,6 +425,18 @@ which extension. broken extension plist is AH080, not dead scan:
   claim open-any-file, specific UTI quiet. query schemes
   AH175 low, probing cydia/social/payment scheme or 10+
   list is installed-app fingerprinting, one partner quiet
+- mach-o deeper AH180-AH183: segment initprot read, W+X segment
+  or writable __TEXT AH180 medium, normal __TEXT r-x / __DATA
+  rw- quiet, maxprot not graded. LC_BUILD_VERSION platform
+  AH181 medium when slice built for simulator/macos/driverkit
+  inside ios bundle, ios/watchos/catalyst quiet. code signature
+  superblob actually parsed now, seek to EOF blob header window
+  never see: ad-hoc CodeDirectory AH182 medium, linker-signed
+  low. embedded entitlements AH183, the grant kernel enforce,
+  present on app store build too so no profile blind spot:
+  get-task-allow high, powerful entitlement / aps development
+  medium, clean quiet. profile copy stop double-count when
+  embedded one read. DER entitlements slot recorded not parsed
 - plus same secret grep + http endpoint + --endpoints pass over
   every bundle file. GoogleService-Info.plist key downgraded low,
   same as google-services.json, it ship by design
@@ -553,7 +565,8 @@ for finding in result.findings:
 - ipa: main app + .appex + Watch app plists checked. frameworks
   listed in json metadata but not scanned one by one (their
   Info.plist ATS don't even apply, host app rules win).
-  mach-o check is header flags + load-command paths only,
+  mach-o check is header flags + load commands + segments +
+  code-signature superblob/entitlements, no hash verification,
   no disassembly, framework binaries not mach-o checked,
   encrypted app store binary strings stay encrypted so secret grep
   see less there. that's real limit, not bug i hide
@@ -573,7 +586,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-692 tests. they build own binary AXML (nsc/backup/fileprovider config
+706 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), resources.arsc table, real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

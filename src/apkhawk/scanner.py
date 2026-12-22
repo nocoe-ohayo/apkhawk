@@ -1930,6 +1930,57 @@ def _plist_findings(plist: dict, where: str) -> list[Finding]:
     return findings
 
 
+
+def _powerful_entitlements(entitlements: dict) -> list:
+    """[(severity, label)] for the entitlements that need Apple
+    approval for a reason (AH162 profile / AH183 embedded).
+    Normal keychain groups (TEAM.bundle) and ordinary
+    capabilities stay quiet; wildcard keychain access is the
+    risky shape."""
+    powerful: list[tuple[str, str]] = []  # (severity, label)
+    if as_bool(entitlements.get(
+            "com.apple.developer.usernotifications"
+            ".critical-alerts")):
+        powerful.append((
+            "medium",
+            "critical-alerts (bypasses silent mode / "
+            "Do Not Disturb)"))
+    if as_bool(entitlements.get(
+            "com.apple.developer.family-controls")):
+        powerful.append((
+            "medium",
+            "family-controls (Screen Time control over "
+            "other apps)"))
+    vpn_api = entitlements.get(
+        "com.apple.developer.networking.vpn.api")
+    if isinstance(vpn_api, list) and vpn_api:
+        powerful.append((
+            "medium",
+            "networking.vpn.api (can configure a VPN)"))
+    net_ext = entitlements.get(
+        "com.apple.developer.networking.networkextension")
+    if isinstance(net_ext, list) and net_ext:
+        kinds = [str(k) for k in net_ext]
+        tunnel = any("packet-tunnel" in k
+                     or "app-proxy" in k for k in kinds)
+        powerful.append((
+            "medium" if tunnel else "low",
+            "networkextension (" + ", ".join(
+                _safe_name(k) for k in kinds[:4]) + ")"))
+    keychain = entitlements.get("keychain-access-groups")
+    if isinstance(keychain, list):
+        wild = [str(g) for g in keychain
+                if str(g).strip() == "*"
+                or str(g).strip().endswith(".*")]
+        if wild:
+            powerful.append((
+                "medium",
+                "keychain-access-groups wildcard ("
+                + ", ".join(_safe_name(g) for g in wild[:3])
+                + ")"))
+    return powerful
+
+
 def _profile_findings(blob: bytes, where: str,
                       bundle_id: str = "") -> tuple[list[Finding], dict]:
     """embedded.mobileprovision is a CMS-signed plist; the plist is
@@ -2031,53 +2082,7 @@ def _profile_findings(blob: bytes, where: str,
                     f"{_safe_name(bundle_id)}",
                     "Re-sign with the profile issued for this "
                     "bundle id."))
-        # AH162: powerful entitlements beyond get-task-allow /
-        # aps-environment. Only visible when a profile ships
-        # (App Store builds carry none, so absence here says
-        # nothing — the detail says so). Normal keychain
-        # groups (TEAM.bundle) and ordinary capabilities stay
-        # quiet; wildcard keychain access is the risky shape.
-        powerful: list[tuple[str, str]] = []  # (severity, label)
-        if as_bool(entitlements.get(
-                "com.apple.developer.usernotifications"
-                ".critical-alerts")):
-            powerful.append((
-                "medium",
-                "critical-alerts (bypasses silent mode / "
-                "Do Not Disturb)"))
-        if as_bool(entitlements.get(
-                "com.apple.developer.family-controls")):
-            powerful.append((
-                "medium",
-                "family-controls (Screen Time control over "
-                "other apps)"))
-        vpn_api = entitlements.get(
-            "com.apple.developer.networking.vpn.api")
-        if isinstance(vpn_api, list) and vpn_api:
-            powerful.append((
-                "medium",
-                "networking.vpn.api (can configure a VPN)"))
-        net_ext = entitlements.get(
-            "com.apple.developer.networking.networkextension")
-        if isinstance(net_ext, list) and net_ext:
-            kinds = [str(k) for k in net_ext]
-            tunnel = any("packet-tunnel" in k
-                         or "app-proxy" in k for k in kinds)
-            powerful.append((
-                "medium" if tunnel else "low",
-                "networkextension (" + ", ".join(
-                    _safe_name(k) for k in kinds[:4]) + ")"))
-        keychain = entitlements.get("keychain-access-groups")
-        if isinstance(keychain, list):
-            wild = [str(g) for g in keychain
-                    if str(g).strip() == "*"
-                    or str(g).strip().endswith(".*")]
-            if wild:
-                powerful.append((
-                    "medium",
-                    "keychain-access-groups wildcard ("
-                    + ", ".join(_safe_name(g) for g in wild[:3])
-                    + ")"))
+        powerful = _powerful_entitlements(entitlements)
         if powerful:
             info["powerful_entitlements"] = [
                 label for _sev, label in powerful]
@@ -2147,9 +2152,23 @@ def _macho_path_risk(path: str) -> str | None:
     return "medium"  # relative: resolved against cwd/search
 
 
+_MACHO_PLATFORMS = {
+    1: "macos", 2: "ios", 3: "tvos", 4: "watchos",
+    5: "bridgeos", 6: "mac-catalyst", 7: "ios-simulator",
+    8: "tvos-simulator", 9: "watchos-simulator",
+    10: "driverkit", 11: "visionos", 12: "visionos-simulator"}
+# LC_VERSION_MIN_* command -> platform id, for slices built
+# before LC_BUILD_VERSION existed.
+_VERSION_MIN_PLATFORMS = {0x24: 1, 0x25: 2, 0x2F: 3, 0x30: 4}
+_MAX_CODESIG_BYTES = 8 * 1024 * 1024
+
+
 def _macho_slice(head: bytes, offset: int) -> dict | None:
     """One thin Mach-O header at `offset`: arch, PIE/stack-exec
-    flags, cryptid, LC_RPATH + dylib load paths (AH160/AH161).
+    flags, cryptid, LC_RPATH + dylib load paths (AH160/AH161),
+    segments + sections, build-version platform (AH180/AH181)
+    and the LC_CODE_SIGNATURE location (AH182/AH183; the blob
+    itself is read by _macho_findings, it lives at EOF).
     None if the bytes there aren't a Mach-O header we can read."""
     if offset < 0 or offset + 28 > len(head):
         return None
@@ -2165,6 +2184,10 @@ def _macho_slice(head: bytes, offset: int) -> dict | None:
     cryptid = None
     rpaths: list[str] = []
     dylib_paths: list[str] = []
+    segments: list[dict] = []
+    platform = None
+    min_os = ""
+    code_signature = None
     pos = offset + (32 if is64 else 28)
     end = min(len(head), pos + sizeofcmds)
     for _ in range(min(ncmds, 4096)):
@@ -2176,6 +2199,60 @@ def _macho_slice(head: bytes, offset: int) -> dict | None:
             break
         if cmd in (0x21, 0x2C) and pos + 20 <= len(head):  # LC_ENCRYPTION_INFO(_64)
             cryptid = struct.unpack_from(endian + "I", head, pos + 16)[0]
+        # LC_SEGMENT_64 / LC_SEGMENT: name, protections, section
+        # names. initprot is what the segment maps as; maxprot
+        # alone would false-positive on JIT-shaped segments.
+        if cmd in (0x19, 0x01) and pos + cmdsize <= end:
+            seg64 = cmd == 0x19
+            fixed = 72 if seg64 else 56
+            if cmdsize >= fixed:
+                segname = head[pos + 8:pos + 24].split(
+                    b"\x00", 1)[0].decode("utf-8", "replace")
+                if seg64:
+                    maxprot, initprot = struct.unpack_from(
+                        endian + "ii", head, pos + 56)
+                    nsects = struct.unpack_from(
+                        endian + "I", head, pos + 64)[0]
+                else:
+                    maxprot, initprot = struct.unpack_from(
+                        endian + "ii", head, pos + 40)
+                    nsects = struct.unpack_from(
+                        endian + "I", head, pos + 48)[0]
+                sect_size = 80 if seg64 else 68
+                sections = []
+                for s in range(min(nsects, 256)):
+                    at = pos + fixed + s * sect_size
+                    if at + 16 > pos + cmdsize:
+                        break
+                    sections.append(head[at:at + 16].split(
+                        b"\x00", 1)[0].decode("utf-8", "replace"))
+                segments.append({
+                    "name": segname, "initprot": initprot,
+                    "maxprot": maxprot,
+                    "sections": sections[:64]})
+        # LC_BUILD_VERSION: platform is the truth about what
+        # this slice was built for — a simulator slice in an
+        # .ipa is a dev build that escaped (AH181).
+        if cmd == 0x32 and pos + 24 <= end:
+            plat, minos = struct.unpack_from(
+                endian + "II", head, pos + 8)
+            platform = plat
+            min_os = (f"{minos >> 16}."
+                      f"{(minos >> 8) & 0xFF}.{minos & 0xFF}")
+        elif cmd in _VERSION_MIN_PLATFORMS \
+                and platform is None and pos + 16 <= end:
+            platform = _VERSION_MIN_PLATFORMS[cmd]
+            minos = struct.unpack_from(
+                endian + "I", head, pos + 8)[0]
+            min_os = (f"{minos >> 16}."
+                      f"{(minos >> 8) & 0xFF}.{minos & 0xFF}")
+        # LC_CODE_SIGNATURE: linkedit_data (dataoff, datasize),
+        # offset relative to this slice in a fat binary.
+        if cmd == 0x1D and pos + 16 <= end:
+            dataoff, datasize = struct.unpack_from(
+                endian + "II", head, pos + 8)
+            code_signature = {"dataoff": dataoff,
+                              "datasize": datasize}
         # LC_RPATH / dylib commands carry a string offset at +8;
         # the string must sit inside this command, not wander
         # into whatever follows it.
@@ -2197,11 +2274,114 @@ def _macho_slice(head: bytes, offset: int) -> dict | None:
             # MH_ALLOW_STACK_EXECUTION: stack pages executable.
             "stack_exec": bool(flags & 0x20000),
             "cryptid": cryptid,
+            "segments": segments[:32],
+            "platform": _MACHO_PLATFORMS.get(platform)
+            if platform is not None else None,
+            "platform_id": platform,
+            "min_os": min_os,
+            "code_signature": code_signature,
+            "slice_offset": offset,
             "rpaths": rpaths[:32],
             "dylib_paths": dylib_paths[:64]}
 
 
-def _macho_findings(head: bytes, where: str) -> tuple[list[Finding], dict]:
+
+def _code_signature_info(blob: bytes) -> dict:
+    """Parse an LC_CODE_SIGNATURE superblob (all big-endian).
+
+    Returns CodeDirectory flags/ident and the embedded
+    entitlements dict when the XML slot is present. This is
+    the signature the kernel actually enforces — unlike the
+    provisioning profile, an App Store IPA still carries it,
+    so get-task-allow / powerful entitlements stop being
+    invisible on store builds (AH182/AH183). Presence/shape
+    only, same as everywhere: no hash verification."""
+    info: dict = {"parsed": False}
+    if len(blob) < 12:
+        info["error"] = "superblob too small"
+        return info
+    magic, length, count = struct.unpack_from(">III", blob, 0)
+    if magic != 0xFADE0CC0:
+        info["error"] = f"bad superblob magic {magic:#x}"
+        return info
+    if length > len(blob) or count > 64 \
+            or 12 + count * 8 > len(blob):
+        info["error"] = "superblob index past blob"
+        return info
+    slots: dict[int, tuple[int, int]] = {}
+    for i in range(count):
+        slot_type, slot_off = struct.unpack_from(
+            ">II", blob, 12 + i * 8)
+        if slot_off + 8 > length:
+            info["error"] = "superblob slot past blob"
+            return info
+        _magic, slot_len = struct.unpack_from(
+            ">II", blob, slot_off)
+        if slot_len < 8 or slot_off + slot_len > length:
+            info["error"] = "superblob slot size past blob"
+            return info
+        slots.setdefault(slot_type, (slot_off, slot_len))
+    info["parsed"] = True
+    info["slots"] = sorted(slots)
+    # Primary CodeDirectory (slot 0): flags at +12, ident
+    # offset at +20. Alternate CDs (0x1000+) say the same.
+    if 0 in slots:
+        off, slot_len = slots[0]
+        cd_magic = struct.unpack_from(">I", blob, off)[0]
+        if cd_magic == 0xFADE0C02 and slot_len >= 44:
+            flags = struct.unpack_from(">I", blob, off + 12)[0]
+            ident_off = struct.unpack_from(
+                ">I", blob, off + 20)[0]
+            info["flags"] = flags
+            info["adhoc"] = bool(flags & 0x0002)        # CS_ADHOC
+            info["linker_signed"] = bool(
+                flags & 0x20000)                        # CS_LINKER_SIGNED
+            info["get_task_allow_flag"] = bool(
+                flags & 0x0004)                         # CS_GET_TASK_ALLOW
+            info["hardened_runtime"] = bool(
+                flags & 0x10000)                        # CS_RUNTIME
+            if 0 < ident_off < slot_len:
+                raw = blob[off + ident_off:off + slot_len]
+                info["ident"] = _safe_name(raw.split(
+                    b"\x00", 1)[0][:256].decode(
+                        "utf-8", "replace"))
+    # Embedded entitlements: slot 5 is an XML plist behind an
+    # 8-byte blob header; slot 7 is the DER form (recorded,
+    # not parsed — no DER entitlement reader here).
+    if 7 in slots:
+        info["entitlements_der_present"] = True
+    if 5 in slots:
+        off, slot_len = slots[5]
+        ent_magic = struct.unpack_from(">I", blob, off)[0]
+        if ent_magic == 0xFADE7171 and slot_len > 8:
+            try:
+                entitlements = plistlib.loads(
+                    blob[off + 8:off + slot_len])
+            except Exception:
+                entitlements = None
+            if isinstance(entitlements, dict):
+                info["entitlements"] = entitlements
+                info["entitlement_keys"] = sorted(
+                    _safe_name(str(k))
+                    for k in entitlements)[:64]
+    return info
+
+
+def _entry_reader(archive, info):
+    """Bounded random read of one zip entry, for the code
+    signature blob at EOF that the header window never sees."""
+    def read_at(offset: int, size: int) -> bytes:
+        try:
+            with archive.open(info) as fh:
+                fh.seek(offset)
+                return fh.read(size)
+        except (*_ZIP_ERRORS, OSError, ValueError):
+            return b""
+    return read_at
+
+
+def _macho_findings(head: bytes, where: str, read_at=None,
+                    file_size: int | None = None) -> tuple[list[Finding], dict]:
     findings: list[Finding] = []
     slices: list[dict] = []
     unchecked = 0
@@ -2323,6 +2503,175 @@ def _macho_findings(head: bytes, where: str) -> tuple[list[Finding], dict]:
             "Distribute the App Store / TestFlight build; "
             "treat decrypted IPAs from elsewhere as "
             "repackaged until proven otherwise."))
+    # AH180: writable+executable segment / writable __TEXT.
+    # Segment initprot is what dyld maps; a W+X segment is
+    # shellcode housing, writable __TEXT means code pages can
+    # be patched in place. Normal shapes (__TEXT r-x, __DATA
+    # rw-) stay quiet; maxprot is not graded.
+    wx_segments: list[str] = []
+    for s in slices:
+        for seg in s.get("segments") or []:
+            prot = seg["initprot"]
+            if prot & 0x2 and prot & 0x4:      # VM_PROT_WRITE|EXECUTE
+                wx_segments.append(
+                    f"{seg['name']} initprot={prot} [{s['arch']}]")
+            elif seg["name"] == "__TEXT" and prot & 0x2:
+                wx_segments.append(
+                    f"__TEXT writable initprot={prot} "
+                    f"[{s['arch']}]")
+    if wx_segments:
+        shown = "; ".join(_safe_name(x)
+                          for x in wx_segments[:6])
+        findings.append(Finding(
+            "AH180", "medium",
+            "Mach-O segment is writable and executable",
+            f"{_safe_name(where)}: {shown}. Writable memory "
+            "that also executes (or a writable __TEXT) is "
+            "where injected code lives; a normal Xcode link "
+            "maps __TEXT r-x and __DATA rw-, never both. "
+            "Usually a hand-rolled linker flag or a "
+            "protector/packer segment.",
+            f"{_safe_name(where)} {shown}",
+            "Drop the segment protection override; let "
+            "__TEXT stay r-x and data stay non-executable."))
+    # AH181: simulator / non-iOS platform slice. The bundle
+    # claims to be an iOS app; LC_BUILD_VERSION says the
+    # slice was built for the simulator (or macOS/driverkit),
+    # which won't run on a device — dev build provenance.
+    wrong_platform = [
+        f"{s['platform']} [{s['arch']}]" for s in slices
+        if s.get("platform_id") in (1, 7, 8, 9, 10, 12)]
+    if wrong_platform:
+        shown = ", ".join(wrong_platform)
+        findings.append(Finding(
+            "AH181", "medium",
+            "Executable slice built for simulator / wrong "
+            "platform",
+            f"{_safe_name(where)} LC_BUILD_VERSION platform "
+            f"is {shown}, inside an iOS app bundle. A "
+            "simulator slice doesn't run on a device and a "
+            "macOS/driverkit slice isn't an iOS binary at "
+            "all — this is a development build or a "
+            "repackage with the wrong binary inside.",
+            f"{_safe_name(where)} platform={shown}",
+            "Ship the device (ios) slice from an archive "
+            "build; check what produced this IPA."))
+    # AH182/AH183: code signature superblob. Read each
+    # slice's blob (at EOF, past the header window — read_at
+    # seeks there) and parse CodeDirectory flags + embedded
+    # entitlements.
+    embedded_checked = False
+    for s in slices:
+        sig = s.get("code_signature")
+        if not sig or not sig.get("datasize"):
+            continue
+        absolute = s.get("slice_offset", 0) + sig["dataoff"]
+        size = min(sig["datasize"], _MAX_CODESIG_BYTES)
+        if file_size is not None \
+                and absolute + sig["datasize"] > file_size:
+            blob = b""
+        elif absolute + size <= len(head):
+            blob = head[absolute:absolute + size]
+        elif read_at is not None:
+            blob = read_at(absolute, size)
+        else:
+            blob = b""
+        if len(blob) < min(size, 12):
+            findings.append(Finding(
+                "AH080", "info",
+                "Scan incomplete: code signature not read",
+                f"{_safe_name(where)} [{s['arch']}] declares "
+                f"LC_CODE_SIGNATURE at {absolute} "
+                f"({sig['datasize']} bytes) but it could not "
+                "be read, so embedded entitlements and "
+                "ad-hoc signing went unchecked.",
+                f"{_safe_name(where)} LC_CODE_SIGNATURE "
+                f"off={absolute} size={sig['datasize']}",
+                "Check with codesign -dvvv --entitlements - "
+                "separately."))
+            continue
+        sig_info = _code_signature_info(blob)
+        # entitlements dict itself stays out of metadata
+        # (values can be group ids); keys + flags are enough
+        entitlements = sig_info.pop("entitlements", None)
+        s["code_signature_info"] = sig_info
+        if not sig_info.get("parsed"):
+            findings.append(Finding(
+                "AH080", "info",
+                "Scan incomplete: code signature unreadable",
+                f"{_safe_name(where)} [{s['arch']}] code "
+                f"signature superblob did not parse "
+                f"({sig_info.get('error', 'malformed')}), so "
+                "embedded entitlements went unchecked.",
+                f"{_safe_name(where)} superblob "
+                f"{sig_info.get('error', 'malformed')}",
+                "Check with codesign -dvvv separately; a "
+                "malformed superblob is tamper-shaped."))
+            continue
+        if sig_info.get("adhoc") or sig_info.get(
+                "linker_signed"):
+            findings.append(Finding(
+                "AH182",
+                "medium" if sig_info.get("adhoc") else "low",
+                "Code signature is ad-hoc / linker-signed",
+                f"{_safe_name(where)} [{s['arch']}] "
+                "CodeDirectory flags "
+                f"{sig_info.get('flags', 0):#x} set "
+                + ("CS_ADHOC" if sig_info.get("adhoc")
+                   else "CS_LINKER_SIGNED")
+                + ". Ad-hoc signing is what a local dev "
+                "build gets; it vouches for nothing about "
+                "who built this, and App Store/TestFlight "
+                "builds are never ad-hoc. Repackaged IPAs "
+                "look exactly like this.",
+                f"{_safe_name(where)} CS flags="
+                f"{sig_info.get('flags', 0):#x} [{s['arch']}]",
+                "Distribute a properly signed build; treat "
+                "ad-hoc IPAs from elsewhere as repackaged."))
+        # AH183: embedded entitlements, the enforced grant.
+        grants: list[tuple[str, str]] = []
+        if isinstance(entitlements, dict):
+            embedded_checked = True
+            if as_bool(entitlements.get("get-task-allow")):
+                grants.append((
+                    "high",
+                    "get-task-allow=true (debugger attach)"))
+            aps = entitlements.get("aps-environment")
+            if isinstance(aps, str) \
+                    and aps.strip() == "development":
+                grants.append((
+                    "medium",
+                    "aps-environment=development"))
+            grants.extend(_powerful_entitlements(entitlements))
+        elif sig_info.get("get_task_allow_flag"):
+            grants.append((
+                "high",
+                "CS_GET_TASK_ALLOW flag (debugger attach)"))
+        if grants:
+            severity = ("high" if any(g[0] == "high"
+                                      for g in grants)
+                        else "medium" if any(
+                            g[0] == "medium" for g in grants)
+                        else "low")
+            shown = "; ".join(label for _sev, label in grants)
+            findings.append(Finding(
+                "AH183", severity,
+                "Embedded entitlements grant powerful access"
+                if severity != "high" else
+                "App is debuggable (embedded get-task-allow)",
+                f"{_safe_name(where)} [{s['arch']}] embedded "
+                f"entitlements (LC_CODE_SIGNATURE, the grant "
+                f"the kernel enforces) include: {shown}. "
+                "Unlike the provisioning profile this is "
+                "present on App Store builds too, so there "
+                "is no 'profile not shipped' blind spot.",
+                f"{_safe_name(where)} embedded entitlements: "
+                f"{shown} [{s['arch']}]",
+                "Remove the entitlement or confirm the "
+                "shipped feature + Apple approval behind it; "
+                "get-task-allow never belongs in a "
+                "distributed build."))
+    info["embedded_entitlements_checked"] = embedded_checked
     if unchecked:
         findings.append(Finding(
             "AH080", "info",
@@ -2464,7 +2813,9 @@ def _extension_findings(archive: zipfile.ZipFile,
                 except _ZIP_ERRORS:
                     head = bytearray()
                 macho_findings, macho_info = _macho_findings(
-                    bytes(head), exe_path)
+                    bytes(head), exe_path,
+                    read_at=_entry_reader(archive, info),
+                    file_size=info.file_size)
                 for finding in macho_findings:
                     finding.title += f" ({label})"
                     findings.append(finding)
@@ -2756,7 +3107,22 @@ def _scan_ipa(path: Path, *, scan_secrets: bool,
             except _ZIP_ERRORS:
                 head = bytearray()
             macho_findings, macho_info = _macho_findings(
-                bytes(head), exe_path)
+                bytes(head), exe_path,
+                read_at=_entry_reader(archive, info),
+                file_size=info.file_size)
+            if macho_info.get("embedded_entitlements_checked"):
+                # Embedded entitlements are the enforced grant
+                # for the main app; the profile copies of
+                # AH103/AH104/AH162 would double-count (or
+                # contradict) it. AH183 carries the verdict.
+                main_profile = (f"Payload/{primary_app}/"
+                                "embedded.mobileprovision")
+                result.findings = [
+                    f for f in result.findings
+                    if not (f.rule_id in ("AH103", "AH104",
+                                          "AH162")
+                            and f.evidence.startswith(
+                                main_profile))]
             result.findings.extend(macho_findings)
         elif exe_name:
             result.findings.append(Finding(

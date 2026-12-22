@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-141 条规则。id 从 AH001 到 AH179。每条 finding 有严重程度、
+145 条规则。id 从 AH001 到 AH183。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -383,6 +383,18 @@ finding 标题会写是哪个 extension。extension 的 plist
   没事。查询 scheme AH175 low，探 cydia/社交/支付
   scheme 或 10 个以上列表就是已装 app 指纹，一个合作
   方没事
+- mach-o 再深一层 AH180-AH183：读 segment initprot，W+X 段
+  或可写 __TEXT 是 AH180 medium，正常 __TEXT r-x / __DATA
+  rw- 没事，maxprot 不评。LC_BUILD_VERSION 平台 AH181：
+  ios bundle 里塞 simulator/macos/driverkit 的 slice 是
+  medium，ios/watchos/catalyst 没事。代码签名 superblob
+  现在真解析，seek 到文件尾那个头窗口永远看不见的 blob：
+  ad-hoc CodeDirectory AH182 medium，linker-signed low。
+  内嵌 entitlements AH183，内核真正执行的授权，app store
+  包也有，没有 profile 盲区：get-task-allow high，强
+  entitlement / aps development medium，干净没事。读到
+  内嵌版后 profile 那份不再重复计数。DER entitlements
+  slot 只记录不解析
 - 外加对每个 bundle 文件同样的密钥 grep + http endpoint +
   --endpoints。GoogleService-Info.plist 的 key 降到 low，
   跟 google-services.json 一样，它本来就该发
@@ -507,7 +519,8 @@ for finding in result.findings:
 - ipa：主 app + .appex + Watch app 的 plist 都查。
   framework 在 json 元数据里列了但不逐个扫（它的
   Info.plist 里 ATS 也不生效，主 app 的规则说了算）。
-  mach-o 检查只有头标志 + load command 路径，没反汇编，
+  mach-o 检查是头标志 + load command + segment + 代码签名
+  superblob/entitlements，不验哈希，没反汇编，
   framework 二进制不做 mach-o 检查，加密的 app store 二进制
   字符串还是加密的，所以那儿密钥 grep 看得少。
   这是真限制，不是我藏的 bug
@@ -526,7 +539,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-692 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+706 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 resources.arsc 表、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，
