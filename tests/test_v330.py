@@ -78,7 +78,7 @@ class LaunchDraftTests(unittest.TestCase):
             encoding="utf-8")
         self.assertIn("DRAFT, not posted", text)
         self.assertIn("NOT verified on a real device", text)
-        self.assertIn("165 rules", text)
+        self.assertIn("169 rules", text)
 
     def test_readmes_quote_demo_numbers(self):
         for name in ("README.md", "README.zh-CN.md"):

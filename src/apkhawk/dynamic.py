@@ -240,6 +240,41 @@ _cat("AH203",
      "android.telephony.PhoneStateListener.onCallStateChanged",
      "android.media.MediaRecorder.start",
      "android.media.AudioRecord.startRecording")
+_cat("AH204",
+     "android.content.Intent.getParcelableExtra",
+     "android.content.Intent.getSerializableExtra",
+     "android.content.Context.startActivity",
+     "android.content.ContextWrapper.startActivity",
+     "android.app.Activity.startActivity",
+     "androidx.appcompat.app.AppCompatActivity.startActivity",
+     "androidx.activity.ComponentActivity.startActivity",
+     "android.content.Context.startService",
+     "android.content.ContextWrapper.startService",
+     "android.app.Activity.startService",
+     "androidx.appcompat.app.AppCompatActivity.startService",
+     "androidx.activity.ComponentActivity.startService",
+     "android.content.Context.sendBroadcast",
+     "android.content.ContextWrapper.sendBroadcast",
+     "android.app.Activity.sendBroadcast",
+     "androidx.appcompat.app.AppCompatActivity.sendBroadcast",
+     "androidx.activity.ComponentActivity.sendBroadcast",
+     "android.app.Activity.startActivityForResult",
+     "androidx.appcompat.app.AppCompatActivity"
+     ".startActivityForResult",
+     "androidx.activity.ComponentActivity.startActivityForResult")
+_cat("AH205",
+     "android.widget.EditText.getText",
+     "android.content.SharedPreferences$Editor.putString",
+     "androidx.security.crypto.EncryptedSharedPreferences.create",
+     "androidx.security.crypto.MasterKey$Builder.<init>")
+_cat("AH206",
+     "android.app.DownloadManager.enqueue",
+     "android.app.DownloadManager$Request.addRequestHeader",
+     "android.app.DownloadManager$Request"
+     ".setDestinationInExternalPublicDir")
+_cat("AH207",
+     "androidx.biometric.BiometricPrompt.authenticate",
+     "android.hardware.biometrics.BiometricPrompt.authenticate")
 
 # AH146 evidence names the WindowManager.addView ref and/or the
 # overlay LayoutParams type constant. Only addView is hookable;
@@ -790,6 +825,17 @@ _sig("AH202", r"WebView.*loadUrl|\bloadUrl\b|"
 _sig("AH203", r"onCallStateChanged|registerTelephonyCallback|"
               r"TelephonyManager.*\blisten\b|VOICE_CALL",
      "call-state watching")
+_sig("AH204", r"getParcelableExtra|getSerializableExtra|"
+              r"intent redirection",
+     "intent-object forwarding")
+_sig("AH205", r"SharedPreferences.*\bputString\b|"
+              r"EncryptedSharedPreferences",
+     "sharedpreferences write")
+_sig("AH206", r"DownloadManager|addRequestHeader|"
+              r"setDestinationInExternalPublicDir",
+     "download manager")
+_sig("AH207", r"BiometricPrompt|onAuthenticationSucceeded",
+     "biometric authentication")
 
 # Rules a logcat capture can plausibly confirm or leave
 # unobserved. Everything else (manifest flags, signing, native

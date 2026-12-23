@@ -79,7 +79,7 @@ stdlib so still zero deps), ATS exceptions, provisioning profile +
 entitlements inside it, Mach-O header flags, then same secret grep
 over the whole bundle.
 
-165 rules. ids AH001 to AH203. every finding got severity, evidence,
+169 rules. ids AH001 to AH207. every finding got severity, evidence,
 fix. score 0-100 is just for sorting. clean run mean "nothing
 obvious". not mean safe. remember that.
 
@@ -351,6 +351,21 @@ inside) also sniffed.
   listen + recorder start same dex AH203 medium,
   call-recording shape, listen alone low, recording alone
   is AH153, audio source arg not visible
+  more paired shapes AH204-AH207, same deal: parcelable/
+  serializable intent extra read + startActivity/startService/
+  sendBroadcast same dex AH204 medium, intent-redirection
+  shape, either half quiet, string extra is not this rule.
+  EditText.getText + SharedPreferences putString same dex
+  AH205 medium, typed password into plaintext prefs shape,
+  EncryptedSharedPreferences/MasterKey in same dex drop it
+  low, search box + theme name look same, finding say so.
+  DownloadManager.enqueue + addRequestHeader (credentialed
+  download) or public-dir destination same dex AH206 medium,
+  enqueue alone low, header alone quiet. BiometricPrompt.
+  authenticate with no CryptoObject built in same dex AH207
+  medium, success is just boolean app check, hook callback
+  skip finger. CryptoObject present quiet. that one absence
+  shape, crypto built in other dex still fire, detail say so
   don't pretend
   it parse string_ids/type_ids/field_ids/method_ids in every .dex,
   assets payload included. owner+name match, and subclass owner
@@ -631,7 +646,7 @@ and token don't belong in shared log. your own app and you
 need whole string, `--full-args`. `--all` hook whole catalog,
 noisy, your call. `--rule AH090` narrow it. `--stack` log
 java call stack per hit, noisy but say which call site.
-AH200-AH203 in catalog too, SHA1PRNG hook filtered like
+AH200-AH207 in catalog too, SHA1PRNG hook filtered like
 weak crypto. same method named by two rules (MediaRecorder
 .start is AH153+AH203) hook once, label merged, logcat map
 it back to both. no double log.
@@ -760,7 +775,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-856 tests. they build own binary AXML (nsc/backup/fileprovider config
+883 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), resources.arsc table, real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

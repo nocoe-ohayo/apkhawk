@@ -60,7 +60,7 @@ ipa 那边一个思路：解析 Info.plist（二进制的也行，plistlib 是
 里面的 entitlements、Mach-O 头标志，然后对整个 bundle 做
 同样的密钥 grep。
 
-165 条规则。id 从 AH001 到 AH203。每条 finding 有严重程度、
+169 条规则。id 从 AH001 到 AH207。每条 finding 有严重程度、
 证据、修法。0-100 分只是用来排序。干净的意思是「没明显的」。
 不是「安全」。记住这点。
 
@@ -312,6 +312,20 @@ pip install .
   数据流。监听通话状态 + 录音器启动同 dex AH203
   medium，通话录音形状，单监听 low，单录音是 AH153，
   音频源参数看不见
+  更多配对形状 AH204-AH207，同个套路：parcelable/
+  serializable intent extra 读取 + startActivity/
+  startService/sendBroadcast 同 dex AH204 medium，intent
+  转发形状，哪个单独出现都没事，string extra 不是这条。
+  EditText.getText + SharedPreferences putString 同 dex
+  AH205 medium，输入的密码进明文 prefs 形状，同 dex 有
+  EncryptedSharedPreferences/MasterKey 就降 low，搜索框 +
+  主题名长一样，finding 里会说。DownloadManager.enqueue
+  + addRequestHeader（带凭据下载）或公共目录目的地同 dex
+  AH206 medium，单 enqueue low，单 header 没事。
+  BiometricPrompt.authenticate 同 dex 没建 CryptoObject
+  AH207 medium，成功只是 app 检查的 boolean，hook 回调就
+  跳过指纹。有 CryptoObject 没事。这条是缺席形状，
+  crypto 建在别的 dex 照样报，detail 里会说
   用户点的还是后台偷偷跑，不装
   它解析每个 .dex 的 string_ids/type_ids/field_ids/method_ids，
   assets 里的载荷也算。owner+name 匹配，子类 owner 通过
@@ -578,7 +592,7 @@ authority。su 字符串 hook exec 的门，只记 su 形状的
 命令和 token 不该进共享日志。自己的 app、真需要整串，
 `--full-args`。`--all` hook 整个目录，吵，你自己选。
 `--rule AH090` 缩小范围。`--stack` 每次命中打 java 调用
-栈，吵，但能看出是哪个调用点。AH200-AH203 也进目录了，
+栈，吵，但能看出是哪个调用点。AH200-AH207 也进目录了，
 SHA1PRNG 的 hook 跟弱加密一样带过滤。同一个方法被两条
 规则点名（MediaRecorder.start 是 AH153+AH203）只 hook
 一次，标签合并，logcat 能对回两条。不重复打日志。
@@ -701,7 +715,7 @@ docs/benchmark.md。小 apk 0.07-0.09s 对 ~3s，大胖 apk
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-856 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
+883 个测试。它们自己搭二进制 AXML（nsc/backup/fileprovider 配置也算）、
 resources.arsc 表、
 真 dex fixture、假 ipa（plist + mach-o 头，.appex 也算）、DER 签名证书 / PKCS#7 和合成 ELF .so
 （好的、坏的、可执行栈的、畸形的）在临时目录里，

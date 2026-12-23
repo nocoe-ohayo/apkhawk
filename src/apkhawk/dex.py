@@ -1,6 +1,6 @@
 """DEX API-reference scanning (AH090-AH099, AH119, AH124-AH125,
 AH131-AH134, AH144-AH147, AH152-AH155, AH168-AH171,
-AH192-AH195, AH200-AH203).
+AH192-AH195, AH200-AH207).
 
 This parses the dex id tables — string_ids, type_ids, field_ids,
 method_ids, plus class_defs for implemented interfaces — and matches
@@ -137,6 +137,14 @@ _RELEVANT_METHOD_NAMES = {
     "loadUrl", "loadDataWithBaseURL",
     "getStringExtra", "getData", "getDataString", "getIntent",
     "listen", "registerTelephonyCallback", "onCallStateChanged",
+    # AH204-AH207 intent forwarding / plaintext prefs / download
+    # manager / biometric without crypto. "create"/"authenticate"/
+    # "putString" are common names; owner decides, as usual.
+    "getParcelableExtra", "getSerializableExtra",
+    "startActivity", "startActivityForResult", "startService",
+    "sendBroadcast", "putString", "create", "enqueue",
+    "addRequestHeader", "setDestinationInExternalPublicDir",
+    "authenticate",
 }
 _RELEVANT_FIELD_NAMES = {
     "ALLOW_ALL_HOSTNAME_VERIFIER",
@@ -931,6 +939,99 @@ _CALL_STATE_APIS = {
 _RECORD_START_APIS = {
     ("Landroid/media/MediaRecorder;", "start"): None,
     ("Landroid/media/AudioRecord;", "startRecording"): None,
+}
+# Intent forwarding (AH204): reading a whole object out of an
+# intent extra and launching components are both ordinary. In
+# one dex it's the intent-redirection shape -- an exported
+# activity that takes an Intent (or a component name wrapped in
+# one) from the caller and startActivity()s it hands the caller
+# its own identity, non-exported components included. The extra
+# may just be the app's own parcelable model and the launch its
+# own screen; reference level can't tell, finding says check.
+# getStringExtra is AH202's half, not this one: a string extra
+# alone doesn't carry a component.
+_INTENT_OBJECT_READ_APIS = {
+    ("Landroid/content/Intent;", "getParcelableExtra"): None,
+    ("Landroid/content/Intent;", "getSerializableExtra"): None,
+}
+_COMPONENT_LAUNCH_APIS = {
+    (owner, name): None
+    for owner in ("Landroid/content/Context;",
+                  "Landroid/content/ContextWrapper;",
+                  "Landroid/app/Activity;",
+                  "Landroidx/appcompat/app/AppCompatActivity;",
+                  "Landroidx/activity/ComponentActivity;")
+    for name in ("startActivity", "startService", "sendBroadcast")
+}
+_COMPONENT_LAUNCH_APIS.update({
+    (owner, "startActivityForResult"): None
+    for owner in ("Landroid/app/Activity;",
+                  "Landroidx/appcompat/app/AppCompatActivity;",
+                  "Landroidx/activity/ComponentActivity;")
+})
+# Plaintext credential storage shape (AH205): an EditText read
+# and a SharedPreferences string write in one dex is how a
+# password/token typed by the user ends up in a plaintext xml
+# file (backup rules AH076 grade whether it then leaves).
+# Either half alone is every settings screen ever, quiet. The
+# EditText may be a search box and the putString a theme name,
+# so medium with the caveat spelled out. EncryptedShared-
+# Preferences/MasterKey in the same dex downgrades to low: the
+# editor ref looks identical either way, and that may well be
+# the sink doing the right thing.
+_TEXT_INPUT_APIS = {
+    ("Landroid/widget/EditText;", "getText"): None,
+}
+_PREFS_WRITE_APIS = {
+    ("Landroid/content/SharedPreferences$Editor;",
+     "putString"): None,
+}
+_ENCRYPTED_PREFS_APIS = {
+    ("Landroidx/security/crypto/EncryptedSharedPreferences;",
+     "create"): None,
+    ("Landroidx/security/crypto/MasterKey$Builder;",
+     "<init>"): None,
+}
+# DownloadManager (AH206): enqueue alone is low -- a download
+# happening, destination not visible. Paired in one dex with
+# addRequestHeader it's the credentialed-download shape
+# (Authorization/Cookie header riding a system download, where
+# the url and headers sit in the downloads provider), and
+# paired with setDestinationInExternalPublicDir the file lands
+# in shared storage every app can read. Header/public-dir refs
+# with no enqueue in the dex stay quiet, no download runs.
+_DOWNLOAD_APIS = {
+    ("Landroid/app/DownloadManager;", "enqueue"): "low",
+}
+_DOWNLOAD_REQUEST_APIS = {
+    ("Landroid/app/DownloadManager$Request;",
+     "addRequestHeader"): None,
+    ("Landroid/app/DownloadManager$Request;",
+     "setDestinationInExternalPublicDir"): None,
+}
+# Biometric auth without a CryptoObject (AH207): authenticate()
+# with nothing cryptographic bound to the result is a boolean
+# the app checks -- hook onAuthenticationSucceeded (or flip the
+# branch) and the fingerprint never mattered. Bound to a
+# CryptoObject, success unlocks a keystore key and the check
+# can't be faked in-process. So: authenticate in a dex with no
+# CryptoObject construction in the same dex is medium, with
+# one it's quiet (the correct pattern, or at least present).
+# FingerprintManager.authenticate is deliberately out: its
+# signature always takes a CryptoObject, possibly null, and
+# reference level can't see the null. canAuthenticate is
+# plumbing and stays out too.
+_BIOMETRIC_AUTH_APIS = {
+    ("Landroidx/biometric/BiometricPrompt;",
+     "authenticate"): None,
+    ("Landroid/hardware/biometrics/BiometricPrompt;",
+     "authenticate"): None,
+}
+_CRYPTO_OBJECT_APIS = {
+    ("Landroidx/biometric/BiometricPrompt$CryptoObject;",
+     "<init>"): None,
+    ("Landroid/hardware/biometrics/BiometricPrompt$CryptoObject;",
+     "<init>"): None,
 }
 
 # Public shared storage: anything written there is readable by
@@ -2162,5 +2263,146 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
             "Record only with explicit consent and a visible "
             "indicator; drop call-state watching you don't "
             "need."))
+
+    # ---- AH204-AH207: same paired-shape deal. AH207 is the
+    # odd one: the second half is an absence (no CryptoObject
+    # next to authenticate), so its detail says exactly that.
+
+    # AH204 intent forwarding. Neither half alone fires.
+    fwd_hits = _Hits()
+    for where, refs in per_file.items():
+        reads = apis_in(refs, _INTENT_OBJECT_READ_APIS)
+        launches = apis_in(refs, _COMPONENT_LAUNCH_APIS)
+        if reads and launches:
+            for api in reads + launches:
+                fwd_hits.add(api, where)
+    if fwd_hits:
+        findings.append(Finding(
+            "AH204", "medium",
+            "Intent-object read + component launch in same dex",
+            "getParcelableExtra/getSerializableExtra and a "
+            "startActivity/startService/sendBroadcast sit in "
+            "the same dex: the intent-redirection shape, where "
+            "an exported component takes an Intent object from "
+            "the caller and launches it with its own identity, "
+            "non-exported targets included. Pairing is per-dex "
+            "co-occurrence, not data flow -- the extra may be "
+            "the app's own model object and the launch its own "
+            "screen. Check whether a caller-supplied intent or "
+            "component reaches the launch, and whether the "
+            "receiving component is exported.",
+            fwd_hits.evidence(),
+            "Never launch a caller-supplied intent as-is; "
+            "allowlist target components, or strip the "
+            "component/grant flags before forwarding."))
+
+    # AH205 plaintext credential storage shape.
+    prefs_hits, prefs_severities, prefs_notes = _Hits(), [], []
+    for where, refs in per_file.items():
+        typed = apis_in(refs, _TEXT_INPUT_APIS)
+        writes = apis_in(refs, _PREFS_WRITE_APIS)
+        if not (typed and writes):
+            continue
+        encrypted = apis_in(refs, _ENCRYPTED_PREFS_APIS)
+        for api in typed + writes + encrypted:
+            prefs_hits.add(api, where)
+        if encrypted:
+            prefs_severities.append("low")
+            prefs_notes.append(
+                "text input read and SharedPreferences write, "
+                "but EncryptedSharedPreferences/MasterKey is "
+                "in the same dex, so the sink may be the "
+                "encrypted one (the editor ref looks the same)")
+        else:
+            prefs_severities.append("medium")
+            prefs_notes.append(
+                "text input read and SharedPreferences string "
+                "write in the same dex, no "
+                "EncryptedSharedPreferences/MasterKey in that "
+                "dex (plaintext credential storage shape)")
+    if prefs_hits:
+        findings.append(Finding(
+            "AH205", _max_severity(prefs_severities),
+            "Text input + SharedPreferences write in dex",
+            "What the user typed, stored: "
+            + "; ".join(dict.fromkeys(prefs_notes))
+            + ". Reference-level: the EditText may be a search "
+            "box, the putString may store a theme name, and "
+            "pairing is per-dex, not a call site. If a password "
+            "or token goes through here it sits in a plaintext "
+            "xml file in the app sandbox.",
+            prefs_hits.evidence(),
+            "Keep credentials in EncryptedSharedPreferences / "
+            "AndroidKeyStore, or don't store them at all; "
+            "session tokens belong in encrypted storage."))
+
+    # AH206 DownloadManager with headers / public destination.
+    dl_hits, dl_severities, dl_notes = _Hits(), [], []
+    for where, refs in per_file.items():
+        enqueue = apis_in(refs, _DOWNLOAD_APIS)
+        if not enqueue:
+            continue
+        request = apis_in(refs, _DOWNLOAD_REQUEST_APIS)
+        for api in enqueue + request:
+            dl_hits.add(api, where)
+        if any("addRequestHeader" in api for api in request):
+            dl_severities.append("medium")
+            dl_notes.append(
+                "DownloadManager.enqueue and addRequestHeader "
+                "in the same dex (credentialed download shape; "
+                "the header name/value aren't visible here)")
+        if any("setDestinationInExternalPublicDir" in api
+               for api in request):
+            dl_severities.append("medium")
+            dl_notes.append(
+                "download destination is a public external "
+                "directory, readable by other apps")
+        if not request:
+            dl_severities.append("low")
+            dl_notes.append(
+                "DownloadManager.enqueue with no request "
+                "header or public destination in the same dex "
+                "(destination not visible here)")
+    if dl_hits:
+        findings.append(Finding(
+            "AH206", _max_severity(dl_severities),
+            "DownloadManager download in dex",
+            "System downloads: "
+            + "; ".join(dict.fromkeys(dl_notes))
+            + ". Reference-level: pairing is per-dex, and the "
+            "url, header values and exact destination aren't "
+            "visible here. A credential header on a download "
+            "also lands in the downloads provider database.",
+            dl_hits.evidence(),
+            "Download credentialed files yourself into "
+            "app-private storage; public directories are for "
+            "files meant to be shared."))
+
+    # AH207 biometric authenticate with no CryptoObject.
+    bio_hits = _Hits()
+    for where, refs in per_file.items():
+        auth = apis_in(refs, _BIOMETRIC_AUTH_APIS)
+        if auth and not apis_in(refs, _CRYPTO_OBJECT_APIS):
+            for api in auth:
+                bio_hits.add(api, where)
+    if bio_hits:
+        findings.append(Finding(
+            "AH207", "medium",
+            "Biometric authenticate with no CryptoObject in dex",
+            "BiometricPrompt.authenticate is referenced and "
+            "no CryptoObject is constructed in the same dex: "
+            "the prompt result is a boolean the app checks, "
+            "not a keystore key being unlocked, so hooking "
+            "the success callback (or flipping the branch) "
+            "skips the fingerprint entirely. Reference-level: "
+            "the CryptoObject may be built in another dex, "
+            "and a prompt that only gates a UI screen is a "
+            "smaller deal than one guarding keys or payments. "
+            "Check what success actually unlocks.",
+            bio_hits.evidence(),
+            "Bind authentication to a CryptoObject wrapping "
+            "an AndroidKeyStore key that requires user "
+            "authentication, so success is cryptographic, "
+            "not a callback."))
 
     return findings

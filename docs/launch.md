@@ -6,8 +6,8 @@ before actually posting, numbers move fast in this repo lol.
 
 real numbers, no inflation:
 
-- 165 rules, AH001-AH203
-- 856 tests, all passing at time of writing
+- 169 rules, AH001-AH207
+- 883 tests, all passing at time of writing
 - zero dependencies, python 3.10+, no network, no jvm
 - benchmark vs apkleaks in docs/benchmark.md, including where
   apkhawk loses. link it, don't hide it
@@ -55,7 +55,7 @@ dangerous api references, parses ELF headers of every .so for
 16 KB page-size alignment. ipa side too: Info.plist, ATS,
 provisioning profile, Mach-O flags.
 
-165 rules, every finding has severity + evidence + fix.
+169 rules, every finding has severity + evidence + fix.
 new bit: it generates frida hooks from the findings (only the
 apis the evidence named) and maps a logcat capture back to
 rules, observed vs static-only vs runtime-only. generated
@@ -80,7 +80,7 @@ runtime-only. runtime-only is the interesting pile, that's
 reflection/native/packed code waving at you.
 
 the scanner itself: zero-dep python apk/ipa checker, binary
-axml parser written from scratch, 165 rules, sarif output for
+axml parser written from scratch, 169 rules, sarif output for
 ci. not a MobSF replacement, it's the five-minute first pass.
 
 caveat up front: hooks are generated + syntax-checked, not
@@ -93,7 +93,7 @@ something breaks, issue with the log would help a lot.
    MobSF. that's why apkhawk exists. zero deps, no jvm, just
    python looking for the obvious stuff
 2. binary manifest parsing, signing certs, dex api refs,
-   16 KB page alignment, ipa side too. 165 rules, evidence
+   16 KB page alignment, ipa side too. 169 rules, evidence
    and fix on every finding
 3. new: frida hooks generated from the findings. only apis
    the evidence named. logcat capture mapped back to rules,
