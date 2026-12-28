@@ -775,7 +775,7 @@ basically tie. read it before quoting me.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-883 tests. they build own binary AXML (nsc/backup/fileprovider config
+897 tests. they build own binary AXML (nsc/backup/fileprovider config
 included), resources.arsc table, real dex fixture, fake ipa (plist + mach-o header, .appex included), DER signing certs / PKCS#7 and synthetic ELF
 .so (good, bad, exec-stack, malformed) in temp dir, no sample
 binary needed.

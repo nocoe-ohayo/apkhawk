@@ -849,24 +849,61 @@ def _sort(result: ScanResult) -> None:
     result.findings.sort(key=lambda f: (-SEVERITY_RANK[f.severity], f.rule_id, f.title))
 
 
+class _BoundedReadError(ValueError):
+    """_read_bounded refusal; bytes_read is how much actually got
+    decompressed before the refusal, for budget accounting."""
+
+    def __init__(self, message: str, bytes_read: int = 0):
+        super().__init__(message)
+        self.bytes_read = bytes_read
+
+
 def _read_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo,
                   limit: int) -> bytes:
     """Decompress one entry, refusing anything over `limit` — checked
     against the declared size first and again while streaming, since
-    the header can lie."""
+    the header can lie.
+
+    The read request itself is capped at the declared size + 1,
+    not just the accounting: zipfile truncates to the declared
+    size and then CRC-fails, but only after decompressing the
+    whole requested chunk -- an entry declaring 10 bytes with
+    8 MiB of zeros behind it cost a full 1 MiB chunk of
+    decompression per copy, charged to nobody. Callers with a
+    total budget charge len(blob) on success and the exception's
+    .bytes_read on failure."""
+    limit = max(limit, 0)
     if info.file_size > limit:
-        raise ValueError(
+        raise _BoundedReadError(
             f"entry {info.filename} decompresses to {info.file_size} "
             f"bytes (limit {limit})")
     out = bytearray()
-    with archive.open(info) as fh:
-        while True:
-            chunk = fh.read(min(_CHUNK, limit + 1 - len(out)))
-            if not chunk:
-                break
-            out += chunk
-            if len(out) > limit:
-                raise ValueError(f"entry {info.filename} exceeds {limit} bytes")
+    request = 0
+    try:
+        with archive.open(info) as fh:
+            while True:
+                request = min(_CHUNK, limit + 1 - len(out),
+                              info.file_size + 1 - len(out))
+                if request <= 0:
+                    break
+                chunk = fh.read(request)
+                if not chunk:
+                    break
+                out += chunk
+                if len(out) > limit:
+                    raise _BoundedReadError(
+                        f"entry {info.filename} exceeds {limit} bytes",
+                        len(out))
+    except _BoundedReadError:
+        raise
+    except Exception as exc:
+        # CRC/zlib failure still cost the decompression of the
+        # chunk that was asked for
+        try:
+            exc.bytes_read = len(out) + request  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        raise
     return bytes(out)
 
 
@@ -910,11 +947,14 @@ def _extra_manifest_findings(archive, infos, primary, scan_secrets):
                 "AndroidManifest.xml (duplicate copies)",
                 "Rebuild without duplicate entries and rescan."))
             break
-        spent += info.file_size
         try:
-            other = manifest_from_tree(parse_xml_bytes(
-                _read_bounded(archive, info, _MAX_MANIFEST_BYTES)))
-        except (AxmlError, ValueError, *_ZIP_ERRORS):
+            blob = _read_bounded(
+                archive, info,
+                min(_MAX_MANIFEST_BYTES, 32 * 1024 * 1024 - spent))
+            spent += len(blob)
+            other = manifest_from_tree(parse_xml_bytes(blob))
+        except (AxmlError, ValueError, *_ZIP_ERRORS) as exc:
+            spent += getattr(exc, "bytes_read", 0)
             findings.append(Finding(
                 "AH080", "medium",
                 "Scan incomplete: duplicate manifest unreadable",
@@ -1200,8 +1240,16 @@ def _entry_elf(archive: zipfile.ZipFile,
     with archive.open(info) as fh:
         head = _read_upto(fh, 64)
         ehdr = read_ehdr(head, info.file_size)
-        want = min(info.file_size,
-                   max(ehdr.table_end, _MAX_ELF_PREFIX))
+        if ehdr.table_end > _MAX_ELF_PREFIX:
+            # phoff is attacker-controlled: max(table_end, cap)
+            # here meant a header claiming phdrs at 400 MiB made
+            # the scanner decompress 400 MiB of "prefix" per .so.
+            # No real .so puts its phdr table past the prefix;
+            # AH115 (not checked) is the honest answer.
+            raise ElfError(
+                "program header table past the "
+                f"{_MAX_ELF_PREFIX // (1024 * 1024)} MiB read prefix")
+        want = min(info.file_size, _MAX_ELF_PREFIX)
         if want > len(head):
             head += _read_upto(fh, want - len(head))
     return elf_info(ehdr, read_segments(head, ehdr), head)
@@ -2630,12 +2678,19 @@ def _code_signature_info(blob: bytes) -> dict:
 
 def _entry_reader(archive, info):
     """Bounded random read of one zip entry, for the code
-    signature blob at EOF that the header window never sees."""
+    signature blob at EOF that the header window never sees.
+    Seeking inside a deflated entry decompresses everything
+    before the offset, so the offset is capped too -- a header
+    claiming its signature at 2 GiB in a zeros entry otherwise
+    costs 2 GiB of decompression for an 8 MiB blob. Past the cap
+    the caller reports the signature unread (AH080)."""
     def read_at(offset: int, size: int) -> bytes:
+        if offset < 0 or offset > 256 * 1024 * 1024:
+            return b""
         try:
             with archive.open(info) as fh:
                 fh.seek(offset)
-                return fh.read(size)
+                return fh.read(min(size, _MAX_CODESIG_BYTES))
         except (*_ZIP_ERRORS, OSError, ValueError):
             return b""
     return read_at
@@ -3012,6 +3067,12 @@ def _extension_findings(archive: zipfile.ZipFile,
             "Inspect the extra extensions separately."))
         ordered = ordered[:_MAX_EXTENSIONS]
     present = {i.filename for i in infos}
+    # Duplicate Info.plist copies are scanned (hiding place), but
+    # the copy count itself was uncapped: 10k copies x 16 MiB read
+    # cap is a decompression bomb with an AH080-shaped hat. One
+    # actual-bytes budget across all extension plists.
+    plist_spent = 0
+    plist_budget_hit = False
     for bundle_dir in ordered:
         label = _safe_name(bundles[bundle_dir])
         plist_name = f"{bundle_dir}/Info.plist"
@@ -3019,11 +3080,30 @@ def _extension_findings(archive: zipfile.ZipFile,
         detail.append(entry)
         plist: dict = {}
         for info in [i for i in infos if i.filename == plist_name]:
+            if plist_spent >= 32 * 1024 * 1024:
+                if not plist_budget_hit:
+                    plist_budget_hit = True
+                    findings.append(Finding(
+                        "AH080", "medium",
+                        "Scan incomplete: extension Info.plist "
+                        "copies not checked",
+                        "Duplicate extension Info.plist copies "
+                        "exceeded the read budget; not all copies "
+                        "were checked.",
+                        _safe_name(plist_name),
+                        "Rebuild the IPA without duplicate entries "
+                        "and rescan."))
+                entry["unreadable"] = True
+                break
             try:
-                blob = _read_bounded(archive, info,
-                                     _MAX_MANIFEST_BYTES)
+                blob = _read_bounded(
+                    archive, info,
+                    min(_MAX_MANIFEST_BYTES,
+                        32 * 1024 * 1024 - plist_spent))
+                plist_spent += len(blob)
                 plist = _plist_dict(blob, plist_name)
-            except (ValueError, *_ZIP_ERRORS):
+            except (ValueError, *_ZIP_ERRORS) as exc:
+                plist_spent += getattr(exc, "bytes_read", 0)
                 findings.append(Finding(
                     "AH080", "medium",
                     f"Scan incomplete: extension Info.plist "
@@ -3066,8 +3146,13 @@ def _extension_findings(archive: zipfile.ZipFile,
                 try:
                     with archive.open(info) as fh:
                         while len(head) < _MAX_MACHO_HEAD:
-                            chunk = fh.read(min(
-                                _CHUNK, _MAX_MACHO_HEAD - len(head)))
+                            # declared+1 cap: see _read_bounded
+                            want = min(
+                                _CHUNK, _MAX_MACHO_HEAD - len(head),
+                                info.file_size + 1 - len(head))
+                            if want <= 0:
+                                break
+                            chunk = fh.read(want)
                             if not chunk:
                                 break
                             head += chunk
@@ -3132,12 +3217,17 @@ def _privacy_manifest_findings(archive, infos, primary_plist):
     has_att_string = bool(
         primary_plist.get("NSUserTrackingUsageDescription"))
     seen_paths: set[str] = set()
+    spent = 0
     for info in entries:
         shown = _safe_name(info.filename)
         try:
-            blob = _read_bounded(archive, info, _MAX_MANIFEST_BYTES)
+            blob = _read_bounded(
+                archive, info,
+                min(_MAX_MANIFEST_BYTES, 32 * 1024 * 1024 - spent))
+            spent += len(blob)
             doc = _plist_dict(blob, info.filename)
-        except (ValueError, *_ZIP_ERRORS):
+        except (ValueError, *_ZIP_ERRORS) as exc:
+            spent += getattr(exc, "bytes_read", 0)
             findings.append(Finding(
                 "AH080", "medium",
                 "Scan incomplete: privacy manifest unreadable",
@@ -3257,6 +3347,22 @@ def _scan_ipa(path: Path, *, scan_secrets: bool,
         for app in apps[:8]:
             plist_name = f"Payload/{app}/Info.plist"
             copies = [i for i in infos if i.filename == plist_name]
+            if len(copies) > 32:
+                # Every copy gets checked, but the copy count was
+                # uncapped (16 MiB read cap each). Keep the first
+                # copies plus the last -- the last is the primary
+                # readers resolve to -- and say the middle went
+                # unchecked.
+                findings.append(Finding(
+                    "AH080", "medium",
+                    "Scan incomplete: extra Info.plist copies "
+                    "not checked",
+                    f"{plist_name} has {len(copies)} copies; "
+                    "only the first 31 and the last were checked.",
+                    _safe_name(plist_name),
+                    "Rebuild the IPA without duplicate entries "
+                    "and rescan."))
+                copies = copies[:31] + copies[-1:]
             for n, info in enumerate(copies):
                 try:
                     blob = _read_bounded(archive, info,
@@ -3360,8 +3466,12 @@ def _scan_ipa(path: Path, *, scan_secrets: bool,
             try:
                 with archive.open(info) as fh:
                     while len(head) < _MAX_MACHO_HEAD:
-                        chunk = fh.read(min(_CHUNK,
-                                            _MAX_MACHO_HEAD - len(head)))
+                        want = min(_CHUNK,
+                                   _MAX_MACHO_HEAD - len(head),
+                                   info.file_size + 1 - len(head))
+                        if want <= 0:
+                            break
+                        chunk = fh.read(want)
                         if not chunk:
                             break
                         head += chunk
@@ -3482,13 +3592,17 @@ def _dex_api_findings(archive: zipfile.ZipFile,
                 or info.file_size > _MAX_ENTRY_SCAN:
             skipped.append(_safe_name(name))
             continue
-        spent += info.file_size
         try:
-            blob = _read_bounded(archive, info, _MAX_ENTRY_SCAN)
-        except ValueError:
+            blob = _read_bounded(
+                archive, info,
+                min(_MAX_ENTRY_SCAN, _MAX_DEX_TOTAL - spent))
+            spent += len(blob)
+        except ValueError as exc:
+            spent += getattr(exc, "bytes_read", 0)
             skipped.append(_safe_name(name))  # header lied about size
             continue
-        except _ZIP_ERRORS:
+        except _ZIP_ERRORS as exc:
+            spent += getattr(exc, "bytes_read", 0)
             skipped.append(_safe_name(name))
             continue
         try:
@@ -3842,14 +3956,18 @@ def _signing_info(path: Path, infos: list[zipfile.ZipInfo],
         if spent + info.file_size > 16 * 1024 * 1024:
             unreadable.append(name)
             continue
-        spent += info.file_size
         try:
-            blob = _read_bounded(archive, info,
-                                 _MAX_SIGNING_FILE_BYTES)
-        except ValueError:
+            blob = _read_bounded(
+                archive, info,
+                min(_MAX_SIGNING_FILE_BYTES,
+                    16 * 1024 * 1024 - spent))
+            spent += len(blob)
+        except ValueError as exc:
+            spent += getattr(exc, "bytes_read", 0)
             oversized.append(name)  # over the read cap: not checked
             continue
-        except _ZIP_ERRORS:
+        except _ZIP_ERRORS as exc:
+            spent += getattr(exc, "bytes_read", 0)
             unreadable.append(name)  # corrupt != clean, say so
             continue
         if not blob:
@@ -4446,10 +4564,13 @@ def _referenced_xml(archive, infos, references, root_names, *,
                 skipped_candidate = shown
             continue
         scanned += 1
-        spent += info.file_size
         try:
-            blob = _read_bounded(archive, info, _MAX_NSC_BYTES)
-        except (ValueError, *_ZIP_ERRORS):
+            blob = _read_bounded(
+                archive, info,
+                min(_MAX_NSC_BYTES, _MAX_NSC_TOTAL_BYTES - spent))
+            spent += len(blob)
+        except (ValueError, *_ZIP_ERRORS) as exc:
+            spent += getattr(exc, "bytes_read", 0)
             if in_xml:
                 unreadable.append(shown)
             continue
@@ -5454,11 +5575,18 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
                  http_hosts: set[str], depth: int = 0,
                  endpoints: _EndpointCollector | None = None,
                  unreadable: list[str] | None = None,
-                 http_all: bool = False) -> None:
+                 http_all: bool = False,
+                 declared_size: int | None = None) -> None:
     """Stream one entry through the secret/http patterns. Findings are
     deduped per pattern per entry; nested archives recurse a few
     levels (zip-in-zip used to be a silent hiding place: the inner
-    archive was scanned as compressed bytes and nothing said so)."""
+    archive was scanned as compressed bytes and nothing said so).
+
+    declared_size caps each read request at declared+1 total:
+    zipfile truncates to the declared size and CRC-fails, but
+    decompresses the full requested chunk first, so a 10-byte
+    declaration over 8 MiB of zeros cost 1 MiB a copy, uncharged
+    (the exception meant budget.take never ran)."""
     if unreadable is None:
         unreadable = []
     found: set[str] = set()
@@ -5477,7 +5605,15 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
                 budget.exhausted = True
             break
         want = min(_CHUNK, _MAX_ENTRY_SCAN - scanned, budget.remaining)
-        chunk = stream.read(want)
+        if declared_size is not None:
+            want = min(want, declared_size + 1 - scanned)
+        if want <= 0:
+            break
+        try:
+            chunk = stream.read(want)
+        except Exception:
+            budget.take(want)  # the chunk decompressed, then failed
+            raise
         if not chunk:
             break
         budget.take(len(chunk))
@@ -5502,7 +5638,15 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
             if depth < 3 and chunk[:4] == b"PK\x03\x04":
                 extra = min(_MAX_NESTED_BYTES - len(chunk),
                             budget.remaining)
-                blob = chunk + (stream.read(extra) if extra > 0 else b"")
+                if declared_size is not None:
+                    extra = min(extra,
+                                declared_size + 1 - len(chunk))
+                try:
+                    blob = chunk + (stream.read(extra)
+                                    if extra > 0 else b"")
+                except Exception:
+                    budget.take(max(extra, 0))
+                    raise
                 budget.take(len(blob) - len(chunk))
                 truncated = bool(stream.read(1)) \
                     if len(blob) >= _MAX_NESTED_BYTES \
@@ -5536,7 +5680,8 @@ def _scan_stream(stream, name: str, *, scan_secrets: bool,
                                         depth=depth + 1,
                                         endpoints=endpoints,
                                         unreadable=unreadable,
-                                        http_all=http_all)
+                                        http_all=http_all,
+                                        declared_size=info.file_size)
                             except _ZIP_ERRORS:
                                 unreadable.append(
                                     f"{name}!{info.filename}")
@@ -5628,7 +5773,8 @@ def _secret_findings(archive: zipfile.ZipFile,
                 _scan_stream(fh, name, scan_secrets=scan_secrets,
                              budget=budget, findings=findings,
                              http_hosts=http_hosts, endpoints=endpoints,
-                             unreadable=unreadable, http_all=http_all)
+                             unreadable=unreadable, http_all=http_all,
+                             declared_size=info.file_size)
         except _ZIP_ERRORS:
             # corrupt/encrypted/unsupported entry. used to be a bare
             # `continue`, i.e. a perfect hiding spot with a clean

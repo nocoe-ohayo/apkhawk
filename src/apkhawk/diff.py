@@ -23,8 +23,14 @@ def fingerprint(finding: Finding) -> str:
     # low -> high between builds had the same fingerprint, so diff
     # showed nothing and --fail-on-new slept through the escalation
     # (same for baseline suppression, btw).
+    # clean() the title/evidence: baseline files and JSON reports
+    # store them scrubbed (secret shapes redacted, ANSI/bidi
+    # stripped), and load_baseline_doc recomputes from those stored
+    # fields. Hashing the raw strings meant a baseline could not
+    # suppress its own finding whenever the title carried a
+    # credential-shaped component name or a bidi mark.
     raw = (f"{finding.rule_id}|{finding.severity}|"
-           f"{finding.title}|{finding.evidence}")
+           f"{clean(finding.title)}|{clean(finding.evidence)}")
     return hashlib.sha256(" ".join(raw.split()).encode()).hexdigest()
 
 

@@ -273,7 +273,9 @@ def _trie_regex(strings: list[str]) -> bytes:
 
 
 def _scan_dex_stream(stream, descriptor_re, dotted_re, overlap: int,
-                     budget: int) -> tuple[set[str], int, bool]:
+                     budget: int,
+                     declared_size: int | None = None
+                     ) -> tuple[set[str], int, bool]:
     """Stream one dex entry; return (package prefixes hit, bytes read,
     truncated?). Chunk overlap keeps matches that straddle a boundary."""
     hits: set[str] = set()
@@ -284,8 +286,21 @@ def _scan_dex_stream(stream, descriptor_re, dotted_re, overlap: int,
         if read_total >= budget:
             truncated = bool(stream.read(1))
             break
-        # cap the read itself, not just the accounting afterwards
-        chunk = stream.read(min(_CHUNK, budget - read_total))
+        # cap the read itself, not just the accounting afterwards;
+        # declared+1 too -- zipfile decompresses the full request
+        # before truncating to the declared size and CRC-failing,
+        # so a lying header otherwise costs a chunk per copy,
+        # charged to nobody when the exception skips accounting
+        want = min(_CHUNK, budget - read_total)
+        if declared_size is not None:
+            want = min(want, declared_size + 1 - read_total)
+        if want <= 0:
+            break
+        try:
+            chunk = stream.read(want)
+        except Exception as exc:
+            exc.bytes_read = read_total + want  # type: ignore[attr-defined]
+            raise
         if not chunk:
             break
         read_total += len(chunk)
@@ -341,7 +356,8 @@ def detect_sdks_in_apk(path: str | Path) -> tuple[list[SdkMatch], str]:
                     with zf.open(info) as stream:
                         hits, read_total, truncated = _scan_dex_stream(
                             stream, descriptor_re, dotted_re, overlap,
-                            dex_budget)
+                            dex_budget,
+                            declared_size=info.file_size)
                     package_hits |= hits
                     dex_budget -= read_total
                     dex_truncated = dex_truncated or truncated
@@ -350,14 +366,24 @@ def detect_sdks_in_apk(path: str | Path) -> tuple[list[SdkMatch], str]:
                         manifest_truncated = True
                         continue
                     with zf.open(info) as stream:
-                        blob = stream.read(manifest_budget + 1)
+                        blob = stream.read(
+                            min(manifest_budget, info.file_size) + 1)
                     if len(blob) > manifest_budget:
                         manifest_truncated = True
                         blob = blob[:manifest_budget]
                     manifest_budget -= len(blob)
                     manifest_strings |= _manifest_strings(blob)
             except (zipfile.BadZipFile, RuntimeError, NotImplementedError,
-                    EOFError, OSError, zlib.error):
+                    EOFError, OSError, zlib.error) as exc:
+                # charge the failed read too, or lying headers
+                # decompress for free, copy after copy
+                charged = getattr(exc, "bytes_read", None)
+                if base.lower().endswith(".dex"):
+                    dex_budget -= charged if charged is not None \
+                        else min(dex_budget, info.file_size + 1)
+                elif base == "AndroidManifest.xml":
+                    manifest_budget -= min(manifest_budget,
+                                           info.file_size + 1)
                 unreadable += 1   # corrupt copy, keep going, note it
     if dex_truncated:
         source += f" (dex scan capped at {MAX_DEX_SCAN_BYTES // (1024 * 1024)}MB)"

@@ -142,7 +142,8 @@ _RELEVANT_METHOD_NAMES = {
     # "putString" are common names; owner decides, as usual.
     "getParcelableExtra", "getSerializableExtra",
     "startActivity", "startActivityForResult", "startService",
-    "sendBroadcast", "putString", "create", "enqueue",
+    "startForegroundService", "sendBroadcast",
+    "putString", "create", "enqueue",
     "addRequestHeader", "setDestinationInExternalPublicDir",
     "authenticate",
 }
@@ -399,11 +400,19 @@ def parse_dex(blob: bytes) -> DexRefs:
     # strings; the utf16 length prefix skips long ones cheaply.
     if any(name == "getInstance" for _owner, name in refs.methods):
         for off in string_offsets:
+            # Skip, don't raise, on a bad offset -- same deal as the
+            # content-URI scan below. One unreferenced string id
+            # pointing past EOF used to kill the whole dex (every
+            # API finding lost, AH080 medium) but only when a
+            # getInstance ref happened to be present.
             if off >= len(blob):
-                raise DexError(f"string offset {off} out of bounds")
+                continue
             # Length prefix not trusted here either (see string_at):
             # an inflated prefix in front of "DES" hid the string.
-            _utf16_len, pos = _uleb128(blob, off)
+            try:
+                _utf16_len, pos = _uleb128(blob, off)
+            except DexError:
+                continue
             end = blob.find(b"\x00", pos, pos + _MAX_ALGO_STRING + 1)
             if end == -1:
                 continue
@@ -868,12 +877,17 @@ _PACKAGE_TAMPER_APIS = {
 # access to a provider URI, medium. The flag constant alone
 # (intent flags for a share sheet) is not graded.
 _GRANT_URI_APIS = {
-    ("Landroid/content/Context;", "grantUriPermission"): "low",
+    (owner, "grantUriPermission"): "low"
     # refs compile against the receiver type the code held,
-    # which is usually a wrapper/activity, not Context itself
-    ("Landroid/content/ContextWrapper;",
-     "grantUriPermission"): "low",
-    ("Landroid/app/Activity;", "grantUriPermission"): "low",
+    # which is usually a wrapper/activity/service, not Context
+    # itself; platform classes aren't defined in the dex, so the
+    # hierarchy walk can't resolve them back to Context
+    for owner in ("Landroid/content/Context;",
+                  "Landroid/content/ContextWrapper;",
+                  "Landroid/view/ContextThemeWrapper;",
+                  "Landroid/app/Activity;",
+                  "Landroid/app/Service;",
+                  "Landroid/app/Application;")
 }
 
 # Predictable-random shape (AH200, pairing in dex_findings):
@@ -954,20 +968,38 @@ _INTENT_OBJECT_READ_APIS = {
     ("Landroid/content/Intent;", "getParcelableExtra"): None,
     ("Landroid/content/Intent;", "getSerializableExtra"): None,
 }
+# Launch owners are enumerated because platform classes aren't
+# defined in the dex: a ref owned by Service/Application/Fragment
+# never hierarchy-resolves back to Context/Activity, and those are
+# exactly the receivers real code launches from. Per-owner method
+# sets stay honest -- Fragment has no startService, ContextCompat
+# is static helpers only. startForegroundService is the modern
+# startService and was missing entirely (not even retained).
 _COMPONENT_LAUNCH_APIS = {
     (owner, name): None
     for owner in ("Landroid/content/Context;",
                   "Landroid/content/ContextWrapper;",
+                  "Landroid/view/ContextThemeWrapper;",
                   "Landroid/app/Activity;",
+                  "Landroid/app/Service;",
+                  "Landroid/app/Application;",
                   "Landroidx/appcompat/app/AppCompatActivity;",
                   "Landroidx/activity/ComponentActivity;")
-    for name in ("startActivity", "startService", "sendBroadcast")
+    for name in ("startActivity", "startService",
+                 "startForegroundService", "sendBroadcast")
 }
 _COMPONENT_LAUNCH_APIS.update({
-    (owner, "startActivityForResult"): None
+    (owner, name): None
     for owner in ("Landroid/app/Activity;",
                   "Landroidx/appcompat/app/AppCompatActivity;",
-                  "Landroidx/activity/ComponentActivity;")
+                  "Landroidx/activity/ComponentActivity;",
+                  "Landroidx/fragment/app/Fragment;",
+                  "Landroid/app/Fragment;")
+    for name in ("startActivity", "startActivityForResult")
+})
+_COMPONENT_LAUNCH_APIS.update({
+    ("Landroidx/core/content/ContextCompat;", name): None
+    for name in ("startActivity", "startForegroundService")
 })
 # Plaintext credential storage shape (AH205): an EditText read
 # and a SharedPreferences string write in one dex is how a
@@ -2281,7 +2313,8 @@ def dex_findings(per_file: dict[str, DexRefs]) -> list[Finding]:
             "AH204", "medium",
             "Intent-object read + component launch in same dex",
             "getParcelableExtra/getSerializableExtra and a "
-            "startActivity/startService/sendBroadcast sit in "
+            "startActivity/startService/startForegroundService/"
+            "sendBroadcast sit in "
             "the same dex: the intent-redirection shape, where "
             "an exported component takes an Intent object from "
             "the caller and launches it with its own identity, "

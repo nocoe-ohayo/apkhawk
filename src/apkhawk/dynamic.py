@@ -214,7 +214,10 @@ _cat("AH194",
 _cat("AH195",
      "android.content.Context.grantUriPermission",
      "android.content.ContextWrapper.grantUriPermission",
-     "android.app.Activity.grantUriPermission")
+     "android.view.ContextThemeWrapper.grantUriPermission",
+     "android.app.Activity.grantUriPermission",
+     "android.app.Service.grantUriPermission",
+     "android.app.Application.grantUriPermission")
 _cat("AH200", "java.security.SecureRandom.setSeed")
 _cat("AH201",
      "java.util.zip.ZipInputStream.getNextEntry",
@@ -242,26 +245,33 @@ _cat("AH203",
      "android.media.AudioRecord.startRecording")
 _cat("AH204",
      "android.content.Intent.getParcelableExtra",
-     "android.content.Intent.getSerializableExtra",
-     "android.content.Context.startActivity",
-     "android.content.ContextWrapper.startActivity",
-     "android.app.Activity.startActivity",
-     "androidx.appcompat.app.AppCompatActivity.startActivity",
-     "androidx.activity.ComponentActivity.startActivity",
-     "android.content.Context.startService",
-     "android.content.ContextWrapper.startService",
-     "android.app.Activity.startService",
-     "androidx.appcompat.app.AppCompatActivity.startService",
-     "androidx.activity.ComponentActivity.startService",
-     "android.content.Context.sendBroadcast",
-     "android.content.ContextWrapper.sendBroadcast",
-     "android.app.Activity.sendBroadcast",
-     "androidx.appcompat.app.AppCompatActivity.sendBroadcast",
-     "androidx.activity.ComponentActivity.sendBroadcast",
-     "android.app.Activity.startActivityForResult",
-     "androidx.appcompat.app.AppCompatActivity"
-     ".startActivityForResult",
-     "androidx.activity.ComponentActivity.startActivityForResult")
+     "android.content.Intent.getSerializableExtra")
+# Launch owners mirror dex.py's table: context-shaped receivers,
+# activity/fragment startActivityForResult, ContextCompat statics.
+for _owner in ("android.content.Context",
+               "android.content.ContextWrapper",
+               "android.view.ContextThemeWrapper",
+               "android.app.Activity",
+               "android.app.Service",
+               "android.app.Application",
+               "androidx.appcompat.app.AppCompatActivity",
+               "androidx.activity.ComponentActivity"):
+    _cat("AH204", *(_owner + "." + _name for _name in (
+        "startActivity", "startService",
+        "startForegroundService", "sendBroadcast")))
+for _owner in ("android.app.Activity",
+               "androidx.appcompat.app.AppCompatActivity",
+               "androidx.activity.ComponentActivity",
+               "androidx.fragment.app.Fragment",
+               "android.app.Fragment"):
+    _cat("AH204", _owner + ".startActivityForResult")
+_cat("AH204",
+     "androidx.fragment.app.Fragment.startActivity",
+     "android.app.Fragment.startActivity",
+     "androidx.core.content.ContextCompat.startActivity",
+     "androidx.core.content.ContextCompat"
+     ".startForegroundService")
+del _owner
 _cat("AH205",
      "android.widget.EditText.getText",
      "android.content.SharedPreferences$Editor.putString",
@@ -697,6 +707,14 @@ def frida_script(result: ScanResult, *, include_all: bool = False,
 _MAX_LOGCAT_LINES = 500_000
 _MAX_EXAMPLES = 5
 _EXAMPLE_CHARS = 240
+# logd truncates a line around 4 KiB, so anything past this is a
+# pasted blob, not a log line. The cap is load-bearing: several
+# signal patterns are `prefix.*suffix`, which is quadratic on a
+# long line full of the prefix (88 KiB of "PrivateKey " took
+# 0.7 s; a 1 MiB line would take ~90 s), and the threadtime tag
+# pattern is quadratic on a long run of spaces. Signals past the
+# cap in one line are missed, same trade as the line-count cap.
+_MAX_LOGCAT_LINE_CHARS = 8192
 
 # (rule_id, pattern, label). Order matters only for label choice
 # when two patterns of the same rule match one line.
@@ -848,9 +866,13 @@ _FRIDA_LINE = re.compile(
 
 # threadtime: 12-23 04:00:00.123  1234  5678 D Tag: message
 # (year-prefixed variant too: 2026-12-23 04:00:00.123 ...)
+# Prefix only: the tag/message split is done by hand in
+# parse_logcat_line. A `(.*?)\s*:` tag group is quadratic on a
+# line that is mostly spaces (every split of the space run
+# between the two groups gets tried), even at the 8 KiB cap.
 _THREADTIME = re.compile(
     r"^(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+"
-    r"(\d+)\s+(\d+)\s+([VDIWEFA])\s+(.*?)\s*:\s?(.*)$")
+    r"(\d+)\s+(\d+)\s+([VDIWEFA])\s+")
 # brief: D/Tag( 1234): message
 _BRIEF = re.compile(r"^([VDIWEFA])/(.+?)\(\s*(\d+)\):\s?(.*)$")
 # print: D/Tag: message (no pid)
@@ -895,11 +917,21 @@ class LogLine:
 
 
 def parse_logcat_line(number: int, raw: str) -> LogLine:
-    line = raw.rstrip("\r\n")
+    line = raw[:_MAX_LOGCAT_LINE_CHARS].rstrip("\r\n")
     match = _THREADTIME.match(line)
     if match:
-        pid, _tid, level, tag, message = match.groups()
-        return LogLine(number, pid, level, tag.strip(), message, True)
+        rest = line[match.end():]
+        # First colon separates tag from message; a tag longer
+        # than this isn't a tag, it's a pasted blob (the line
+        # still gets signal-scanned as unparsed below).
+        colon = rest.find(":", 0, 257)
+        if colon != -1:
+            pid, _tid, level = match.groups()
+            message = rest[colon + 1:]
+            if message.startswith(" "):
+                message = message[1:]
+            return LogLine(number, pid, level,
+                           rest[:colon].strip(), message, True)
     match = _BRIEF.match(line)
     if match:
         level, tag, pid, message = match.groups()

@@ -366,7 +366,14 @@ def _frida_main(argv: list[str]) -> int:
     args = build_frida_parser().parse_args(argv)
     if _refuse_overwrite(args.output, [args.target], what="script"):
         return 2
-    rules = {r.strip().upper() for r in args.rule if r.strip()} or None
+    # Same typo rule as --only-rule: --rule AH09O used to select
+    # zero hooks and exit 0 with a script that watches nothing.
+    parsed_rules = _parse_rule_list(args.rule)
+    if parsed_rules is None:
+        print("apkhawk: rule ids look like AH001 (--rule)",
+              file=sys.stderr)
+        return 2
+    rules = set(parsed_rules) or None
     try:
         result = scan_path(args.target)
     except _SCAN_ERRORS as exc:
